@@ -57,7 +57,11 @@ VERSION = 1
 MAX_ENTRIES = 60            # a couple of days of two-an-hour; bounded on purpose
 
 AIRED, SKIPPED, FAILED = "aired", "skipped", "failed"
-RESULTS = (AIRED, SKIPPED, FAILED)
+# A bulletin that reached the air and left it with no music following:
+# cut off part-way (INTERRUPTED), or ended with no proof it finished
+# (UNVERIFIED). Neither is an airing, and neither is a miss.
+INTERRUPTED, UNVERIFIED = "interrupted", "unverified"
+RESULTS = (AIRED, SKIPPED, FAILED, INTERRUPTED, UNVERIFIED)
 
 #: Fields an entry may carry. Closed so a caller cannot quietly file
 #: something the screen will never show.
@@ -175,8 +179,10 @@ def record(result: str, *, source_id: str | None = None,
                     # (a lost-handoff release, an expiry seen after the
                     # fact) must never rewrite what the listener heard.
                     return
-                if (existing.get("result") == FAILED
-                        and entry["result"] == SKIPPED):
+                if ((existing.get("result") == FAILED
+                        and entry["result"] == SKIPPED)
+                        or (existing.get("result") in (INTERRUPTED, UNVERIFIED)
+                            and entry["result"] in (SKIPPED, FAILED))):
                     # The diagnosis stands. Nothing is written: the row on
                     # file is already the more specific account of this
                     # event, and rewriting it would only move its timestamp.

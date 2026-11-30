@@ -181,11 +181,21 @@ WRITER_NO_MODEL = "no_model"
 WRITER_DISABLED = "switched_off"
 WRITER_PROVIDER_UNSUPPORTED = "provider_unsupported"
 
-#: The only provider the DJ runtime can speak. `openai_compatible` is a
-#: valid thing to SAVE and a valid thing to Test, and the runtime still
-#: cannot write a break with it -- so it resolves to the deterministic
-#: writer and says why, rather than being counted as a working model.
+#: The only provider the DJ runtime can speak, and the only one that can be
+#: chosen (settings.WRITER_PROVIDERS). A legacy provider still STORED by an
+#: upgraded install (settings.LEGACY_WRITER_PROVIDERS: OpenAI-compatible,
+#: offered by public alpha.3/alpha.4, never used to write a break) resolves
+#: to the deterministic writer and says why, is answered by Test Connection
+#: without a network call, and is never counted as a working model.
 RUNTIME_PROVIDER = "ollama"
+#: The sentence for a stored legacy provider (owner, Alpha 5 R-4).
+WRITER_LEGACY_DETAIL = ("This release writes breaks with Ollama only; the saved "
+                        "OpenAI-compatible model is not used.")
+
+
+def _legacy_provider(provider: Any) -> bool:
+    import settings as settings_mod
+    return provider in settings_mod.LEGACY_WRITER_PROVIDERS
 
 
 def generate_url(base: str) -> str:
@@ -340,6 +350,70 @@ def sanitize(text: Any) -> str:
     return s[:MAX_DETAIL_CHARS]
 
 
+def _origin(url: Any) -> tuple[str, str] | None:
+    """(scheme, host:port) of an http(s) address, lower-cased, with the
+    scheme's default port made explicit so `http://a` and `http://a:80`
+    are one origin. None for anything that is not a usable http(s) URL --
+    and None is never the same origin as anything."""
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, f"{host}:{port}"
+
+
+def same_origin(url_a: Any, url_b: Any) -> bool:
+    """Do two addresses name the same service endpoint (scheme, host and
+    port)? The rule a saved key travels by: it is a credential for ONE
+    service, and goes nowhere else."""
+    a = _origin(url_a)
+    return a is not None and a == _origin(url_b)
+
+
+class _KeyStaysHome(urllib.request.HTTPRedirectHandler):
+    """A redirect never carries the key to somebody else.
+
+    urllib's own handler copies every header -- Authorization included --
+    onto the redirected request, wherever it points. A service at the
+    saved address that answers 30x to another host would hand that host
+    our key. A redirect within the same origin keeps it (that is still the
+    service the key is for); any other loses it before it is sent."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and not same_origin(req.full_url, new.full_url):
+            for name in list(new.headers):
+                if name.lower() == "authorization":
+                    del new.headers[name]
+            for name in list(new.unredirected_hdrs):
+                if name.lower() == "authorization":
+                    del new.unredirected_hdrs[name]
+        return new
+
+
+def urlopen_safe(req: urllib.request.Request, timeout: float | None = None):
+    """urllib.request.urlopen, except that a redirect to any other origin
+    never carries the request's Authorization (_KeyStaysHome).
+
+    THE ONE CREDENTIAL-SAFE TRANSPORT (TASK-A5-01B, A5-01-F1): the Test
+    Connection probe here and every runtime call that sends the saved
+    writer or voice-engine key (providers._urlopen) open through it, with
+    no condition and no second path. Same handlers as urlopen otherwise
+    (proxies, HTTPS, errors); a fresh opener per call, so nothing is
+    shared between threads. Omitted, the timeout is urlopen's own default."""
+    opener = urllib.request.build_opener(_KeyStaysHome())
+    if timeout is None:
+        return opener.open(req)
+    return opener.open(req, timeout=timeout)
+
+
 def _request(url: str, *, api_key: str = "", payload: dict | None = None,
              timeout: float = PROBE_TIMEOUT_S) -> tuple[int, bytes]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -347,9 +421,11 @@ def _request(url: str, *, api_key: str = "", payload: dict | None = None,
     req.add_header("Accept", "application/json")
     if data is not None:
         req.add_header("Content-Type", "application/json")
-    if api_key:
-        req.add_header("Authorization", f"Bearer {api_key}")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    if not api_key:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read(MAX_PROBE_BYTES)
+    req.add_header("Authorization", f"Bearer {api_key}")
+    with urlopen_safe(req, timeout=timeout) as resp:
         return resp.status, resp.read(MAX_PROBE_BYTES)
 
 
@@ -407,6 +483,23 @@ def normalize_url(text: Any, *, default_port: int | None = None,
                                     parts.query, parts.fragment))
 
 
+def complete_saved_address(kind: str, base_url: Any,
+                           provider: str | None = None) -> Any:
+    """The address Save stores, completed by the SAME rule Test Connection
+    applies to the address on the screen (normalize_url): Settings tells
+    the listener that "a name or an IP on its own is enough", Test accepts
+    exactly that, and Save used to refuse it ("must be an http(s) URL").
+    Anything that is not a non-empty string is returned untouched, so the
+    section validator still judges it."""
+    if not isinstance(base_url, str) or not base_url.strip():
+        return base_url
+    return normalize_url(
+        base_url,
+        default_port=(OLLAMA_DEFAULT_PORT
+                      if kind == WRITER and not _legacy_provider(provider)
+                      else None))
+
+
 def probe(kind: str, override: dict[str, Any] | None = None, *,
           timeout: float | None = None) -> dict[str, Any]:
     """Can this service be reached and used, right now?
@@ -427,26 +520,56 @@ def probe(kind: str, override: dict[str, Any] | None = None, *,
     because asking to test it is asking to test it.
     """
     cfg = resolve(kind)
+    # A key's home is the address SAVED beside it. An address that came
+    # from the environment carries no key (as writer_runtime rules), so a
+    # key saved with no address of its own goes nowhere.
+    saved_url = cfg.get("base_url") if cfg.get("source") == "settings" else ""
+    if not saved_url:
+        cfg = {**cfg, "api_key": ""}
     if override:
-        typed = normalize_url(
-            override.get("base_url"),
-            default_port=(OLLAMA_DEFAULT_PORT
-                          if kind == WRITER and cfg.get("provider") != "openai_compatible"
-                          else None))
-        if typed:
-            cfg = {**cfg, "base_url": typed, "source": "typed", "enabled": True}
-        key = override.get("api_key")
-        if isinstance(key, str) and key:
-            cfg = {**cfg, "api_key": key}
+        # THE PROVIDER ON THE SCREEN COMPLETES THE ADDRESS ON THE SCREEN
+        # (A5-01-F2): applied before the address is normalised, so a bare
+        # address typed beside a newly chosen Ollama gets Ollama's port
+        # even when the saved provider was one that has no default port.
         for field in ("provider", "model", "voice"):
             if isinstance(override.get(field), str) and override[field]:
                 cfg = {**cfg, field: override[field]}
+        if override.get("base_url") is not None:
+            typed = normalize_url(
+                override.get("base_url"),
+                default_port=(OLLAMA_DEFAULT_PORT
+                              if kind == WRITER and not _legacy_provider(cfg.get("provider"))
+                              else None))
+            if typed:
+                cfg = {**cfg, "base_url": typed, "source": "typed", "enabled": True}
+                # THE SAVED KEY BELONGS TO THE SAVED ADDRESS (F-01-02). The
+                # panel sends the address on the screen and no key unless
+                # one was typed, so testing the saved service with an empty
+                # key box still uses the saved key -- but a typed address on
+                # any other scheme, host or port gets none: a Test must
+                # never be a way to post our credential to wherever
+                # somebody points it.
+                if not same_origin(typed, saved_url):
+                    cfg = {**cfg, "api_key": ""}
+            else:
+                # An address SENT EMPTY (or blank) is an empty address:
+                # nothing to test, and the saved service is not tested --
+                # with its key -- in its place (A5-01-F2). An override that
+                # carries no address at all still tests the saved one.
+                cfg = {**cfg, "base_url": "", "api_key": "", "source": "typed"}
+        key = override.get("api_key")
+        if isinstance(key, str) and key:
+            cfg = {**cfg, "api_key": key}
     if not cfg["base_url"]:
         return {"ok": False, "reason": NOT_CONFIGURED, "kind": kind,
                 "detail": "No address has been set."}
     if not cfg["enabled"] and cfg["source"] != "environment":
         return {"ok": False, "reason": DISABLED, "kind": kind,
                 "detail": "This service is switched off."}
+    if kind == WRITER and _legacy_provider(cfg.get("provider")):
+        # nothing to test: whatever answers, this release does not use it
+        return {"ok": False, "reason": WRITER_PROVIDER_UNSUPPORTED, "kind": kind,
+                "detail": WRITER_LEGACY_DETAIL, "source": cfg["source"]}
     deadline = PROBE_TIMEOUT_S if timeout is None else timeout
     try:
         if kind == VOICE_ENGINE:
@@ -526,10 +649,7 @@ def _voice_names(body: bytes) -> list[str] | None:
 def _probe_writer(cfg: dict[str, Any],
                   timeout: float = PROBE_TIMEOUT_S) -> dict[str, Any]:
     base = cfg["base_url"].rstrip("/")
-    if cfg.get("provider") == "openai_compatible":
-        url = base + ("/models" if base.endswith("/v1") else "/v1/models")
-    else:
-        url = base.split("/api/")[0] + "/api/tags"
+    url = base.split("/api/")[0] + "/api/tags"
     # The deadline is stated at the CALL SITE, not left to a default: a
     # bound nobody can see in the code that relies on it is a bound that
     # quietly changes.

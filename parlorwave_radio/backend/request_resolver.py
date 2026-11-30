@@ -20,7 +20,10 @@ Match contract (bounded -- not a semantic search engine):
                  token-superset/subset (or the request gave no artist)
     ambiguous    the intent matches several distinct tracks (remasters, or
                  the same title by different artists) -- never silently pick
-    artist_only  an artist with no title -- not a single-track intent
+    artist_only  an artist with no title -- not a single-track intent; also a
+                 title that matches no song but names exactly ONE library
+                 artist ("Play the Beatles"), carrying `artist` in the
+                 library's own spelling. A real song title always wins
     local_not_found  nothing local matches
 
 For Pandora (the only non-local source today) the capability truth is fixed:
@@ -66,6 +69,39 @@ def _track_artist(t: dict) -> str:
         return str(t["artist"])
     arts = t.get("artists") or []
     return ", ".join(a.get("name") for a in arts if a.get("name"))
+
+
+def _track_artist_names(t: dict) -> list[str]:
+    """Every artist a track names, one by one: the catalog's `artist`, or
+    each of MA's `artists`."""
+    if t.get("artist"):
+        return [str(t["artist"])]
+    return [str(a.get("name")) for a in t.get("artists") or [] if a.get("name")]
+
+
+def _artist_key(name: Any) -> str:
+    """An artist name for comparison: case, punctuation and spacing ignored,
+    and a leading "The" ("the Beatles" = "Beatles", "REM" = "R.E.M.")."""
+    n = _norm(name)
+    if n.startswith("the "):
+        n = n[4:]
+    return n.replace(" ", "")
+
+
+def named_artist(text: Any, tracks: list[dict]) -> str | None:
+    """The ONE library artist `text` names, in the library's own spelling;
+    None when it names none, or more than one artist is spelled that way.
+    Exact on the comparison key -- never a partial or fuzzy match ("Queens"
+    is neither Queen nor Queens of the Stone Age)."""
+    key = _artist_key(text)
+    if not key:
+        return None
+    found: dict[str, str] = {}
+    for t in tracks:
+        for name in _track_artist_names(t):
+            if _artist_key(name) == key:
+                found.setdefault(_norm(name), name)
+    return next(iter(found.values())) if len(found) == 1 else None
 
 
 def _track_title(t: dict) -> str:
@@ -176,6 +212,16 @@ def resolve_local(artist: str | None, title: str | None, *,
                 "candidates": [_track_view(t) for t in strong_d[:_AMBIGUITY_CAP]],
                 "ambiguity": _ambiguity(strong_d),
                 "query": query, "provider": None}
+
+    if na == "":
+        # "Play the Beatles": no song is called that, but ONE library artist
+        # is. An artist is not a single-track request -- say so, with the
+        # artist's own spelling, and let the caller play it its own way.
+        artist_named = named_artist(title, tracks)
+        if artist_named:
+            return {"status": ARTIST_ONLY, "confidence": None, "track": None,
+                    "candidates": [], "query": query, "provider": None,
+                    "artist": artist_named}
 
     return {"status": LOCAL_NOT_FOUND, "confidence": None, "track": None,
             "candidates": [], "query": query, "provider": _provider_fallback()}

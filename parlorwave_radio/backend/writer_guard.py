@@ -271,6 +271,27 @@ _RE_MOVE_NOUN = re.compile(
 # the "going from <X> to <Y>" construction
 _RE_GOING_FROM = re.compile(
     r"\b(?:going|moving|switching|jumping|stepping|drifting|sliding)\s+from\b")
+#: What a BARE handoff may contain besides the masked names: the move verb,
+#: "from"/"to", and filler. "Moving from §'s “§” to §'s “§.”" says only
+#: which record follows which -- the same handoff "Now, from § to §" makes,
+#: which has always passed (Lab 2026-11-08, F6: an observed break floored
+#: it). One word outside this set ("a softer", "into something darker",
+#: "gentle") makes it the relationship claim the rule exists for.
+_BARE_HANDOFF_WORDS = frozenset(
+    "going moving switching jumping stepping drifting sliding from to "
+    "now and so we we're were are let's lets it's its is it time right "
+    "straight over on here the s with".split())
+
+
+def _bare_handoff(sentence: str) -> bool:
+    """True when a "going/moving from" sentence names the two records and
+    nothing else: no characterization, no comparison, no move noun."""
+    if _RE_MOVE_NOUN.search(sentence) or _comparison_shape(sentence):
+        return False
+    words = re.findall(r"[a-z']+", re.sub(r"[§¤]", " ", sentence.lower()))
+    words = [w.strip("'") for w in words]
+    return bool(re.search(r"[§¤]", sentence)) and all(
+        not w or w in _BARE_HANDOFF_WORDS for w in words)
 
 # --- session-comparison claim SHAPES ----------------------------------------
 # The leak these close: characterize an earlier-session track from model
@@ -931,6 +952,8 @@ def check(text: str, flags: dict[str, Any]) -> str | None:
             if not (_RE_GOING_FROM.search(sentence)
                     or _RE_MOVE_NOUN.search(sentence)
                     or _comparison_shape(sentence)):
+                continue
+            if _bare_handoff(sentence):
                 continue
             if (not _music_referring(sentence)
                     and _service_scoped(sentence, t, subjects)):

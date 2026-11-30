@@ -37,6 +37,7 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -94,6 +95,14 @@ SLOT_EXPIRY_S = 600.0       # xx:40:00 -- the slot's last chance (fresh only)
 # xx:29 must still be able to check immediately, and one who starts at
 # xx:41 has simply missed this hour.
 CHECK_LEAD_S = 360.0
+# A GENERATED briefing (RSS Newsroom M6) opens earlier: its bulletin has to
+# be read, written and SPOKEN before it can air, not merely downloaded. Ten
+# minutes (prepare from :50 for a :00 slot) is the Lab's measured lead;
+# the producer refuses to start a render inside the last five
+# (news_producer.LAST_START_LEAD_S), so one failed attempt leaves room for
+# one retry and a slot never chases a render into its own window. The
+# window, the grace and the expiry are the same for every kind.
+GENERATED_LEAD_S = 600.0
 # A cached bulletin older than this at its intended airtime is not news.
 MAX_BULLETIN_AGE_MIN = 90.0
 
@@ -117,6 +126,20 @@ DISABLED = "disabled"       # reported only; never persisted
 # playing right now. The cached bulletin file must not be replaced under
 # any of them, and a restart must not re-queue the event.
 IN_FLIGHT = (QUEUED, INTRO_AIRING, BULLETIN_AIRING)
+
+# How an airing bulletin left the air. COMPLETED is the one terminal state
+# ("the bulletin left the air"); the outcome says what is actually known.
+# AIRED: music followed it (the existing evidence). INTERRUPTED: playback
+# ended while the bulletin was observed well short of its end. UNVERIFIED:
+# playback ended with no position evidence, or near the end -- not proven
+# complete, so never filed as aired.
+OUTCOME_AIRED = "aired"
+OUTCOME_INTERRUPTED = "interrupted"
+OUTCOME_UNVERIFIED = "ended_unverified"
+# An ending observed this close to the bulletin's end is not called
+# INTERRUPTED: the observer's last position can trail the true end by a
+# poll (ma_observer.POLL_S_DEFAULT) plus Cast reporting jitter.
+BULLETIN_END_SLACK_S = 20.0
 
 # One pass at a time. Planning is driven from playback events, which can
 # arrive on several threads; the render leg takes real seconds. The lock
@@ -185,6 +208,11 @@ def empty_state() -> dict[str, Any]:
         "intro_air_start": None,
         "bulletin_air_start": None,
         "bulletin_completed_at": None,
+        # How the last bulletin left the air (OUTCOME_*), when, and the
+        # playback evidence a non-aired ending was decided on.
+        "bulletin_outcome": None,
+        "bulletin_ended_at": None,
+        "bulletin_end_evidence": None,
         "last_result": None,
         "last_result_at": None,
         "last_aired_token": None,
@@ -362,8 +390,17 @@ def _utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt
 
 
-def check_open_at(target_at: datetime) -> datetime:
-    return target_at - timedelta(seconds=CHECK_LEAD_S)
+def lead_for(source: dict[str, Any] | None) -> float:
+    """How far before its target this source's check opens: the
+    generated lead for a briefing, the publisher lead for everything
+    else (and for a caller with no source in hand)."""
+    if (source or {}).get("kind") == news_sources.KIND_GENERATED:
+        return GENERATED_LEAD_S
+    return CHECK_LEAD_S
+
+
+def check_open_at(target_at: datetime, lead: float | None = None) -> datetime:
+    return target_at - timedelta(seconds=CHECK_LEAD_S if lead is None else lead)
 
 
 def _due_source(bulletins: dict[str, Any] | None, local_now: datetime
@@ -387,8 +424,8 @@ def _due_source(bulletins: dict[str, Any] | None, local_now: datetime
     for order, src in enumerate(news_sources.enabled_sources(bulletins)):
         if src["id"] == source["id"]:
             continue
-        other = active_target(local_now, src["target_minute"])
-        if other > target_at and check_open_at(other) <= local_now and (
+        other = news_sources.source_target(src, local_now, active_target)
+        if other > target_at and check_open_at(other, lead_for(src)) <= local_now and (
                 best is None or (other, order) < (best[0], best[1])):
             best = (other, order, src)
     if best is None:
@@ -396,13 +433,15 @@ def _due_source(bulletins: dict[str, Any] | None, local_now: datetime
     return best[2], best[0]
 
 
-def should_check_feed(local_now: datetime, target_at: datetime) -> bool:
+def should_check_feed(local_now: datetime, target_at: datetime,
+                      lead: float | None = None) -> bool:
     """Is the feed-check window open for this target?
 
-    Opens at target-6min and stays open until the slot expires, so a
-    listener who starts the station mid-window checks immediately rather
-    than missing an hour they could still have made."""
-    return check_open_at(target_at) <= local_now <= expiry_for(target_at)
+    Opens at target-6min (target-10min for a generated briefing) and
+    stays open until the slot expires, so a listener who starts the
+    station mid-window checks immediately rather than missing an hour
+    they could still have made."""
+    return check_open_at(target_at, lead) <= local_now <= expiry_for(target_at)
 
 
 def boundary_eligible(predicted_local: datetime,
@@ -652,7 +691,21 @@ def mark_target_skipped(state: dict[str, Any], hour_key: str, reason: str,
     state["last_result_at"] = _iso(now)
     state["intended_boundary_item_id"] = None
     state["estimated_air_at"] = None
+    # The SOURCE's own record too. It is what the Newsroom screen reads
+    # (news_bulletins.sources_status -> newsroom._briefing_view), and only an
+    # airing used to write it, so after a skip a briefing's card still said
+    # "Waiting for its next turn" with last night's "aired" underneath.
+    # Reporting only: no planner decision reads a source record's result.
+    _put_source_record(state, _slot_source(hour_key) or state.get("source_id"),
+                       last_result=reason, last_result_at=_iso(now))
     return state
+
+
+def _slot_source(hour_key: str | None) -> str | None:
+    """The source a slot key names ("YYYY-MM-DDTHH#<source id>"), or None
+    for a legacy key without one."""
+    key = str(hour_key or "")
+    return (key.split("#", 1)[1] or None) if "#" in key else None
 
 
 def source_record(state: dict[str, Any], source_id: str | None
@@ -759,6 +812,67 @@ def scheduler_pass(session: dict[str, Any] | None,
         return {"state": IDLE, "reason": "planner_error"}
 
 
+# --- a player that says "playing" and does not move ----------------------------
+#
+# Observed on a live station: every Cast device dropped at once. Minutes later
+# Music Assistant reported a group speaker's queue PLAYING the same item with
+# its elapsed_time frozen while it kept re-stamping elapsed_time_last_updated,
+# so dj_engine.estimated_air_at (now + duration - elapsed - drift) predicted
+# "the end of this track" ~5.6 minutes away on every pass, for hours.
+# The next bulletin was armed for a boundary "inside the window", was refused
+# at every pass because a DJ break already queued for that same
+# (never-arriving) boundary owned it, and was then skipped
+# boundary_too_late: the predicted end had slid past the window -- not because
+# a long track or a DJ break was in the way, but because the player had
+# stopped. Nothing detected a position that does not advance.
+#
+# This watch detects exactly that and nothing broader: the SAME queue item,
+# PLAYING at both observations, MA's own checkpoint advanced by at least
+# STALL_EVIDENCE_S, and elapsed_time moved by less than STALL_PROGRESS_TOL_S.
+# Healthy playback advances ~1 s per second and re-anchors on every pass; a
+# pause, a different item, a seek, a missing or stale checkpoint all
+# re-anchor or prove nothing. It is process memory (no state write), lost on
+# restart, which only means the stall is seen again 90 s later.
+#
+# What it changes is deliberately small: a stalled player's "boundary" is no
+# evidence about anything, so the planner neither ARMS on it (nothing is
+# rendered, revoked or handed to MA) nor SKIPS the hour as boundary_too_late
+# because of it. It keeps watching with reason playback_stalled -- if music
+# resumes inside the slot the ordinary rules take over at the next pass --
+# and a slot that runs out stalled is filed expired:playback_stalled.
+# No transport command, no queue mutation.
+STALL_EVIDENCE_S = 90.0
+STALL_PROGRESS_TOL_S = 2.0
+_position_watch: dict[str, dict[str, Any]] = {}
+
+
+def _playback_stalled(queue_id: str, q: dict[str, Any] | None,
+                      wall_now: float | None = None) -> bool:
+    """Has MA reported this queue PLAYING the same item, with its position
+    frozen, for STALL_EVIDENCE_S of its own clock? Observes every queue
+    read the planner makes; see the block comment above."""
+    import dj_engine
+    wall = time.time() if wall_now is None else wall_now
+    try:
+        if not isinstance(q, dict) or q.get("state") != "playing":
+            raise ValueError("not playing")
+        item = (q.get("current_item") or {}).get("queue_item_id")
+        elapsed = float(q.get("elapsed_time"))
+        stamp = float(q.get("elapsed_time_last_updated"))
+        if not item or not 0 <= wall - stamp <= dj_engine.TICK_LIVE_S:
+            raise ValueError("no fresh checkpoint")
+    except (TypeError, ValueError):
+        _position_watch.pop(queue_id, None)     # no evidence either way
+        return False
+    w = _position_watch.get(queue_id)
+    if (w is None or w["item"] != item or stamp < w["since"]
+            or abs(elapsed - w["elapsed"]) >= STALL_PROGRESS_TOL_S):
+        _position_watch[queue_id] = {"item": item, "elapsed": elapsed,
+                                     "since": stamp}
+        return False
+    return stamp - w["since"] >= STALL_EVIDENCE_S
+
+
 def _plan(session, queue_id, now_dt, deps, bulletins, db_path):
     import dj_context
     import dj_engine
@@ -785,7 +899,12 @@ def _plan(session, queue_id, now_dt, deps, bulletins, db_path):
     # see _in_flight_lost -- which must release the planner, or every later
     # hour is silently lost behind a bulletin that will never play.
     if state.get("state") in IN_FLIGHT:
-        lost = _in_flight_lost(state, local_now, now_dt, db_path)
+        # The radio moved to another speaker: a reservation left on the old
+        # one is released now, not after the 30-minute handoff TTL (Lab
+        # 11-25, F2 -- see _abandoned_by_handoff).
+        moved = _abandoned_by_handoff(state, session, queue_id, db_path)
+        lost = ("station_handoff" if moved
+                else _in_flight_lost(state, local_now, now_dt, db_path))
         if lost is None:
             return {"state": state["state"], "reason": "event_in_flight"}
         logger.warning("news event for %s never aired (%s): releasing it so "
@@ -803,6 +922,15 @@ def _plan(session, queue_id, now_dt, deps, bulletins, db_path):
                                     "never_aired:" + lost, now_dt)
         state["intro_break_id"] = None
         state["intro_state"] = None
+        if moved:
+            # The closed slot moves with the radio. Left under the old
+            # session, the session change below would reopen it for the new
+            # one: the bulletin handed to the old speaker is retired and
+            # cannot move with it, so a re-plan could only end in a second,
+            # less truthful row for the same slot. The radio's NEXT eligible
+            # slot is planned on the new speaker as usual.
+            state["session_id"] = session.get("session_id")
+            state["queue_id"] = queue_id
         save_state(state)
         _record_history(state, news_history.SKIPPED, now_dt,
                         reason="never_aired:" + lost, db_path=db_path)
@@ -815,6 +943,14 @@ def _plan(session, queue_id, now_dt, deps, bulletins, db_path):
         return {"state": IDLE, "reason": "no_bulletin_source"}
     source_cfg = news_sources.as_feed_config(source, bulletins)
     hour_key = target_hour_key(target_at, source["id"])
+    generated = source.get("kind") == news_sources.KIND_GENERATED
+    if generated:
+        # The producer's fetch needs the slot's identity and its target:
+        # the bulletin it writes is FOR this hour (its spoken clock, its
+        # stories' ages), and a bulletin prepared for another hour is
+        # never this one's. A publisher source's view is untouched.
+        source_cfg["slot"] = hour_key
+        source_cfg["target_at"] = target_at.isoformat()
 
     # A new session never inherits a previous session's CLAIM on an hour --
     # but it must still inherit what actually AIRED. Clearing everything
@@ -840,7 +976,7 @@ def _plan(session, queue_id, now_dt, deps, bulletins, db_path):
     state["queue_id"] = queue_id
 
     # 4. TIME. Outside the check window there is nothing to do but watch.
-    if local_now < check_open_at(target_at):
+    if local_now < check_open_at(target_at, lead_for(source)):
         state["state"] = WATCHING
         state["reason"] = "before_check_window"
         save_state(state)
@@ -859,6 +995,24 @@ def _plan(session, queue_id, now_dt, deps, bulletins, db_path):
         state["reason"] = "queue_unreadable"
         save_state(state)
         return {"state": REFRESHING, "reason": "queue_unreadable"}
+
+    stalled = _playback_stalled(queue_id, q, deps.get("wall_now"))
+
+    # A dynamic queue this MA cannot carry (queue_compat): no feed check, no
+    # intro, no insert. The slot keeps WATCHING, so a listener who moves to
+    # an album inside the window still gets this hour; one who does not gets
+    # the slot's 'expired:queue_incompatible' row. The bulletin is never
+    # fetched for it, marked aired or retired. After the stall watch, which
+    # observes every read the planner makes.
+    import queue_compat
+    incompatible = queue_compat.blocks(q, queue_id)
+    if incompatible:
+        state["state"] = WATCHING
+        state["reason"] = incompatible
+        state["intended_boundary_item_id"] = None
+        state["estimated_air_at"] = None
+        save_state(state)
+        return {"state": WATCHING, "reason": incompatible}
 
     air_at = dj_engine.estimated_air_at(q, None, now_dt)
     if air_at is None:
@@ -879,6 +1033,12 @@ def _plan(session, queue_id, now_dt, deps, bulletins, db_path):
     predicted_local = dj_context.station_project(local_now,
                                                   air_at - now_dt)
     eligible, why = boundary_eligible(predicted_local, target_at)
+    if not eligible and why == "boundary_too_late" and stalled:
+        # The "boundary" only looks late because the player is not moving:
+        # it is no evidence that this hour is gone. Keep watching; music
+        # that resumes inside the slot still gets its bulletin, and a slot
+        # that runs out stalled says so (expired:playback_stalled).
+        return _watch_stalled(state)
     if not eligible and why == "boundary_too_late":
         # Even the FIRST safe boundary lands past the slot's expiry (xx:40):
         # this hour is gone. Music continues untouched; nothing is
@@ -892,14 +1052,22 @@ def _plan(session, queue_id, now_dt, deps, bulletins, db_path):
 
     # 6. FRESHNESS. Only inside the window, only for a real intended airtime.
     source_id = ""
-    try:
-        source_id, _url, _label = news_bulletins.resolve_publisher_source(
-            source_cfg)
-    except Exception:
-        state["state"] = SKIPPED
-        state["reason"] = "source_unconfigured"
-        save_state(state)
-        return {"state": SKIPPED, "reason": "source_unconfigured"}
+    if generated:
+        # A briefing's identity is its own `briefing:` id: the artifact
+        # rows the producer writes are filed under it, so the per-source
+        # cache lookup, the intro's label and the history all work
+        # unchanged. The publisher resolver is not asked (it has no
+        # address to resolve) and is not changed.
+        source_id = source["id"]
+    else:
+        try:
+            source_id, _url, _label = news_bulletins.resolve_publisher_source(
+                source_cfg)
+        except Exception:
+            state["state"] = SKIPPED
+            state["reason"] = "source_unconfigured"
+            save_state(state)
+            return {"state": SKIPPED, "reason": "source_unconfigured"}
 
     # THIS SOURCE's retained bulletin, asked for by name. While the audio
     # slot was global there was only ever one cached row, so "the newest
@@ -920,7 +1088,17 @@ def _plan(session, queue_id, now_dt, deps, bulletins, db_path):
         # proven path: it decides newest-GUID itself and returns
         # 'already_current' WITHOUT redownloading audio when the cache
         # already holds that item. No downloader logic is duplicated here.
-        fetch = deps.get("fetch_fn") or news_bulletins.fetch_latest_bulletin
+        # A GENERATED briefing is dispatched on its kind to the producer's
+        # fast path instead (news_producer.fetch_for_schedule): a read of
+        # the worker's registry and the stores, never a render, under this
+        # lock -- the render runs on the producer's own thread.
+        fetch = deps.get("fetch_fn")
+        if fetch is None:
+            if generated:
+                import news_producer
+                fetch = news_producer.fetch_for_schedule
+            else:
+                fetch = news_bulletins.fetch_latest_bulletin
         try:
             res = fetch(bulletins=source_cfg, now=now_dt, db_path=db_path)
         except Exception as exc:  # noqa: BLE001 - network of any shape
@@ -929,12 +1107,36 @@ def _plan(session, queue_id, now_dt, deps, bulletins, db_path):
         state["last_result"] = res.get("result") or res.get("reason")
         state["last_result_at"] = _iso(now_dt)
         if not res.get("ok"):
+            why = res.get("reason") or "feed_failed"
+            if generated and why == "briefing_preparing":
+                # Not a failure: the worker is writing and speaking the
+                # bulletin. Keep refreshing -- the next tick asks again --
+                # and file nothing: a preparing slot is working normally.
+                state["state"] = REFRESHING
+                state["reason"] = why
+                save_state(state)
+                return {"state": REFRESHING, "reason": why}
+            if generated and why in _generated_terminal_reasons():
+                # The editor or the producer gave this hour up: nothing
+                # new, one thin story held, every feed down, the copy
+                # failed its checks, too short to air, the render failed
+                # twice, or too late to start. One row, filed as the
+                # hour's skip; no tick re-asks until the next slot. The
+                # stories stay in the pool for that slot.
+                state = mark_target_skipped(state, hour_key, why, now_dt)
+                state["source_id"] = source["id"]
+                state["source_name"] = news_sources.display_name(source)
+                save_state(state)
+                _record_history(state, news_history.SKIPPED, now_dt, reason=why,
+                                source=source, target_at=target_at,
+                                db_path=db_path)
+                return {"state": SKIPPED, "reason": why}
             # Keep watching: a later tick may succeed inside this window,
             # and the failure never reaches music. It is filed under the
             # hour's own id, so a later success in the same window REPLACES
             # this row rather than leaving the screen showing both.
             state["state"] = REFRESHING
-            state["reason"] = res.get("reason") or "feed_failed"
+            state["reason"] = why
             save_state(state)
             _record_history(state, news_history.FAILED, now_dt,
                             reason=state["reason"], source=source,
@@ -961,7 +1163,11 @@ def _plan(session, queue_id, now_dt, deps, bulletins, db_path):
     state["source_id"] = source["id"]
     state["source_name"] = news_sources.display_name(source)
 
-    # 7. BOUNDARY. A too-early boundary is not a problem: keep watching and
+    # 7. BOUNDARY. A stalled player has no boundary to arm on: nothing is
+    # rendered, revoked or inserted into a queue that is not moving.
+    if stalled:
+        return _watch_stalled(state)
+    # A too-early boundary is not a problem: keep watching and
     # let the music play on to the next one.
     if not eligible:
         state["state"] = WATCHING
@@ -982,6 +1188,31 @@ def _plan(session, queue_id, now_dt, deps, bulletins, db_path):
     # Armed and the boundary is ours to ask for: arbitrate, speak, insert.
     return _go_on_air(state, session, queue_id, q, local_now, now_dt, deps,
                       source_cfg, current, db_path)
+
+
+def _watch_stalled(state: dict[str, Any]) -> dict[str, Any]:
+    """Keep watching a slot whose player is PLAYING but not moving."""
+    if state.get("reason") != "playback_stalled":
+        logger.warning("news planner %s: Music Assistant reports the queue "
+                       "playing but its position has not advanced for at least %ds; "
+                       "no boundary to air on, nothing inserted",
+                       state.get("target_hour"), int(STALL_EVIDENCE_S))
+    state["state"] = WATCHING
+    state["reason"] = "playback_stalled"
+    state["intended_boundary_item_id"] = None
+    state["estimated_air_at"] = None
+    save_state(state)
+    return {"state": WATCHING, "reason": "playback_stalled"}
+
+
+def _generated_terminal_reasons() -> frozenset:
+    """The producer's reasons that end a briefing's slot. Read from the
+    producer so the two cannot drift; an import failure means none."""
+    try:
+        import news_producer
+        return news_producer.TERMINAL_REASONS
+    except Exception:  # noqa: BLE001
+        return frozenset()
 
 
 #: States in which a slot was still being worked when its time ran out. A
@@ -1039,6 +1270,8 @@ def _record_expired_slot(state: dict[str, Any], next_hour_key: str,
                                            if "#" in old else None)
     source = news_sources.by_id(bulletins, source_id) if source_id else None
     logger.info("news slot %s expired unaired (%s)", old, waiting)
+    _put_source_record(state, source_id, last_result=reason,
+                       last_result_at=_iso(now_dt))
     _record_history(state, news_history.SKIPPED, now_dt, reason=reason,
                     source=({"id": source_id,
                              "name": news_sources.display_name(source)}
@@ -1164,6 +1397,69 @@ def _in_flight_lost(state: dict[str, Any], local_now: datetime,
     if age_min > dj_engine.READY_TTL_MINUTES:
         return "handoff_ttl_expired"
     return None
+
+
+def _abandoned_by_handoff(state: dict[str, Any],
+                          session: dict[str, Any] | None,
+                          queue_id: str | None, db_path=None) -> bool:
+    """Was this event left behind on a speaker the radio has moved away from?
+
+    Radio Experience V1, Lab 2026-11-25 (F2): a bulletin was queued on
+    speaker A, the listener paused A and started a station on B, and A's
+    session ended (station_handoff). The planner stayed QUEUED on A's
+    session, refusing every slot as 'event_in_flight' until
+    _in_flight_lost's 30-minute TTL let go, so B lost the next slot. A
+    handoff is not a guess about a stuck event: it is the listener moving
+    the radio, and the DJ and News move with it.
+
+    Durable evidence only, all of it required:
+      - the event is QUEUED or INTRO_AIRING: handed to MA, not yet on air as
+        news. BULLETIN_AIRING is never released here -- its hour is already
+        spent (aired_tokens and the completed hour are written at its start)
+        and it completes on the next music start, as before;
+      - it is held for ANOTHER session, on ANOTHER queue, than the radio's
+        session now planning. On the same queue (the radio came back to that
+        speaker, or a new session there) its items are still where the radio
+        plays, and the ordinary rules decide, unchanged;
+      - that session has ENDED with a station_handoff event naming another
+        queue. Both handoff paths (station_live._after_radio_start and Start
+        Radio's, station_radio) write it only after the new station is on
+        air, so a failed, refused or cancelled start never leaves it, and
+        the old session -- with its reservation -- stays exactly as it was.
+        A session that ended any other way (pause_timeout, superseded,
+        abandoned) is left to _in_flight_lost, unchanged.
+    Unreadable session state is no evidence: nothing is released."""
+    if state.get("state") not in (QUEUED, INTRO_AIRING) or not session:
+        return False
+    old_sid = state.get("session_id")
+    old_queue = state.get("queue_id")
+    if not old_sid or not old_queue or not queue_id:
+        return False
+    if old_sid == session.get("session_id") or str(old_queue) == str(queue_id):
+        return False
+    try:
+        import playback
+        c = playback._connect(db_path)
+        try:
+            row = c.execute("SELECT status FROM sessions WHERE session_id = ?",
+                            (old_sid,)).fetchone()
+            moves = c.execute(
+                "SELECT payload FROM session_events WHERE session_id = ? "
+                "AND kind = 'station_handoff'", (old_sid,)).fetchall()
+        finally:
+            c.close()
+    except Exception:  # noqa: BLE001 - no evidence, no release
+        return False
+    if row is None or row[0] == "active":
+        return False
+    for (payload,) in moves:
+        try:
+            to = (json.loads(payload or "{}") or {}).get("to_queue_id")
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if to and str(to) != str(old_queue):
+            return True
+    return False
 
 
 # --- boundary arbitration -----------------------------------------------------
@@ -1325,6 +1621,12 @@ def final_insertion_gate(state: dict[str, Any], session: dict[str, Any],
         return False, "queue_changed"
     if (q.get("state") or "") != "playing":
         return False, "not_playing"
+    import queue_compat
+    incompatible = queue_compat.blocks(q, queue_id)
+    if incompatible:
+        # Became a dynamic queue this MA cannot carry while the intro
+        # rendered: the intro is revoked, the bulletin is left unspent.
+        return False, incompatible
     item = (q.get("current_item") or {}).get("queue_item_id")
     if state.get("intended_boundary_item_id") and \
             item != state["intended_boundary_item_id"]:
@@ -1530,7 +1832,14 @@ def _go_on_air(state, session, queue_id, q, local_now, now_dt, deps,
     # item, which leaves intro, bulletin. The listener's shuffle setting is
     # read, never written. Without shuffle the single atomic mutation below
     # is unchanged.
-    ordered = bool(intro_url) and q.get("shuffle_enabled") is True
+    #
+    # A DYNAMIC queue (an Endless Mix) takes the same path whatever its
+    # shuffle flag says: MA forces shuffle on there, a multi-item NEXT is
+    # split the same way, and only the one-item path is read back
+    # (_verify_news_block), so a block MA drops reads 'vanished' instead of
+    # going unverified. Dev port of the Lab Endless Mix fix, 2026-11-08.
+    ordered = bool(intro_url) and (q.get("shuffle_enabled") is True
+                                   or q.get("is_dynamic") is True)
 
     # Claim the intro BEFORE the enqueue so a concurrent pass cannot insert
     # it twice, exactly like try_insert does for an ordinary break.
@@ -1583,6 +1892,11 @@ def _go_on_air(state, session, queue_id, q, local_now, now_dt, deps,
                                         state["bulletin_token"], deps)
             logger.info("news block inserted one item at a time (shuffle on): "
                         "%s", placed)
+            if placed != "unverified":
+                # On a dynamic queue this says whether this MA keeps a
+                # sound effect sent next (queue_compat; a no-op elsewhere).
+                import queue_compat
+                queue_compat.learn(q, placed != "vanished")
             if placed == "bulletin_next":
                 # The committed item moved between the two inserts, so the
                 # intro landed after its own bulletin. The bulletin is next:
@@ -1591,21 +1905,22 @@ def _go_on_air(state, session, queue_id, q, local_now, now_dt, deps,
                                  reason="news_intro_out_of_order")
                 intro_token = intro_url = None
                 state["intro_break_id"] = None
-            elif placed == "separated":
+            elif placed in ("separated", "vanished"):
                 # Neither "intro, bulletin" nor "bulletin next": this block
                 # cannot air as one. Give the hour up rather than air either
-                # half out of place.
+                # half out of place. 'vanished' says why: neither item is
+                # in the queue MA accepted them into.
+                why = ("block_vanished" if placed == "vanished"
+                       else "block_separated")
                 dj_engine.revoke(intro_token, now_dt, db_path,
-                                 reason="news_block_separated")
-                _retire_unaired_bulletin(state, now_dt, db_path,
-                                         "news_block_separated")
+                                 reason=f"news_{why}")
+                _retire_unaired_bulletin(state, now_dt, db_path, f"news_{why}")
                 state["intro_break_id"] = None
-                state = mark_target_skipped(state, hour_key,
-                                            "block_separated", now_dt)
+                state = mark_target_skipped(state, hour_key, why, now_dt)
                 save_state(state)
                 _record_history(state, news_history.SKIPPED, now_dt,
-                                reason="block_separated", db_path=db_path)
-                return {"state": SKIPPED, "reason": "block_separated"}
+                                reason=why, db_path=db_path)
+                return {"state": SKIPPED, "reason": why}
 
     state["state"] = QUEUED
     state["reason"] = "queued"
@@ -1614,6 +1929,17 @@ def _go_on_air(state, session, queue_id, q, local_now, now_dt, deps,
     state["last_result"] = "queued"
     state["last_result_at"] = _iso(now_dt)
     save_state(state)
+    if (current or {}).get("origin_type") == news_bulletins.ORIGIN_GENERATED:
+        # The reservoir learns the bulletin is in the queue (M3's queued
+        # state): still not aired, nothing consumed. Airing and release
+        # are the lifecycle hooks' (on_music_track_start, the retire
+        # path), already wired. Best-effort: the handoff stands either way.
+        try:
+            import news_producer
+            news_producer.mark_queued(state["bulletin_token"],
+                                      service_clock.instant(now_dt))
+        except Exception:  # noqa: BLE001
+            logger.warning("news reservoir queued hook failed", exc_info=True)
     return {"state": QUEUED, "reason": "queued", "urls": len(urls),
             "intro": bool(intro_token and intro_ready)}
 
@@ -1630,6 +1956,9 @@ def _verify_news_block(queue_id: str, q: dict[str, Any], intro_token: str,
     'adjacent'       the intro, then its bulletin immediately after it
     'bulletin_next'  the bulletin is the first item after the head and the
                      intro is not directly before it
+    'vanished'       neither item is there: MA accepted both inserts and the
+                     queue holds neither (a dynamic queue -- an Endless Mix
+                     -- rebuilding its upcoming songs around them)
     'separated'      anything else: the block cannot air as one
     'unverified'     MA could not be read; the lifecycle still owns the
                      event, and a release retires the bulletin
@@ -1662,6 +1991,8 @@ def _verify_news_block(queue_id: str, q: dict[str, Any], intro_token: str,
         return "adjacent"
     if bulletin_at == 0:
         return "bulletin_next"
+    if intro_at is None and bulletin_at is None:
+        return "vanished"
     return "separated"
 
 
@@ -1685,6 +2016,14 @@ def _retire_unaired_bulletin(state: dict[str, Any], now_dt: datetime,
         return False
     logger.info("news bulletin %s retired unaired (%s): a stranded queue "
                 "item can no longer play it", token[:8], reason)
+    # A generated bulletin's stories stay eligible: the reservoir (M3) is
+    # told the bulletin will not air. A no-op without a reservoir file,
+    # and for a publisher bulletin it never recorded.
+    try:
+        import news_reservoir
+        news_reservoir.hook_released(token, now_dt, reason)
+    except Exception:  # noqa: BLE001 - never block the retirement
+        logger.warning("news reservoir release hook failed", exc_info=True)
     return True
 
 
@@ -1792,10 +2131,21 @@ def on_music_track_start(session: dict[str, Any] | None, queue_id: str,
     now_dt = now or service_clock.legacy_now()
     with _pass_lock:
         state = load_state()
+        owner = state.get("queue_id")
+        if (state.get("state") == BULLETIN_AIRING and owner and queue_id
+                and str(queue_id) != str(owner)):
+            # ANOTHER SPEAKER'S MUSIC IS NOT THIS BULLETIN'S END (F-04-04
+            # R2b): it would file the bulletin aired mid-broadcast, retire
+            # its token and open the quiet guard on the wrong evidence.
+            # on_playback_ended ignores a foreign queue the same way.
+            return "noop"
         if state.get("state") == BULLETIN_AIRING:
             state["state"] = COMPLETED
             state["reason"] = "bulletin_completed"
             state["bulletin_completed_at"] = _iso(now_dt)
+            state["bulletin_outcome"] = OUTCOME_AIRED
+            state["bulletin_ended_at"] = _iso(now_dt)
+            state["bulletin_end_evidence"] = None
             # DURABLY SPENT, AND NOT ONE MOMENT EARLIER.
             #
             # This is the point at which the bulletin has demonstrably LEFT
@@ -1837,11 +2187,113 @@ def on_music_track_start(session: dict[str, Any] | None, queue_id: str,
             _record_history(state, news_history.AIRED, now_dt,
                             aired_at=state.get("bulletin_air_start"),
                             db_path=db_path)
+            # THE ONE POINT THAT CONSUMES STORIES. A generated bulletin's
+            # stories are marked aired here and nowhere earlier (the
+            # reservoir, M3). A no-op without a reservoir file, and for a
+            # publisher bulletin the reservoir never recorded.
+            try:
+                import news_reservoir
+                news_reservoir.hook_aired(token, now_dt)
+            except Exception:  # noqa: BLE001 - never block completion
+                logger.warning("news reservoir aired hook failed", exc_info=True)
             return "bulletin_completed"
         if _release_guard_if_earned(state, db_path):
             save_state(state)
             return "quiet_guard_released"
     return "noop"
+
+
+def on_playback_ended(queue_id: str | None, kind: str,
+                      position: Any = None, duration: Any = None,
+                      now: datetime | None = None, db_path=None) -> str:
+    """Playback on the bulletin's queue ENDED, and no music followed it.
+
+    `kind` is the playback layer's own terminal evidence, already debounced
+    upstream: 'stop' (the player went off, unavailable or unpowered and
+    stayed so -- ma_observer.GONE_DEBOUNCE_S) or 'idle' (the queue stopped
+    playing and stayed stopped -- ma_observer.IDLE_DEBOUNCE_S). Nothing here
+    is a timer of our own.
+
+    Without this, BULLETIN_AIRING had one exit -- the next music start --
+    and a Cast group switched off mid-bulletin (as observed) left the
+    station "On air -- bulletin" until someone played music again, which
+    then filed the cut-off bulletin as AIRED.
+
+    The bulletin is never claimed aired here. `position` is the observer's
+    last trustworthy checkpoint, which can only run AHEAD of what was heard
+    (MA elapsed plus wall drift, capped at the duration), so a bulletin seen
+    well short of its end really was cut off: INTERRUPTED. No position, or
+    one near the end, is UNVERIFIED. Either way the token is retired, so a
+    later resume of that queue item serves the tombstone and never replays
+    an uncertain bulletin; aired_tokens and the completed hour were already
+    written at its start, so the planner never re-plans it either."""
+    if kind not in ("stop", "idle"):
+        return "noop"
+    now_dt = now or service_clock.legacy_now()
+    with _pass_lock:
+        state = load_state()
+        if state.get("state") != BULLETIN_AIRING:
+            return "noop"
+        owner = state.get("queue_id")
+        if owner and queue_id and str(queue_id) != str(owner):
+            return "noop"   # another queue stopped; ours may still be airing
+        token = state.get("bulletin_token")
+        dur = _positive_seconds(duration)
+        if dur is None and token:
+            try:
+                import news_bulletins
+                row = news_bulletins.get_bulletin(token, db_path) or {}
+                dur = _positive_seconds(row.get("duration_s"))
+            except Exception:  # noqa: BLE001 - evidence only
+                dur = None
+        pos = _positive_seconds(position, allow_zero=True)
+        if pos is not None and dur is not None \
+                and pos < dur - BULLETIN_END_SLACK_S:
+            outcome = OUTCOME_INTERRUPTED
+        else:
+            outcome = OUTCOME_UNVERIFIED
+        state["state"] = COMPLETED
+        state["reason"] = "bulletin_" + outcome
+        state["bulletin_outcome"] = outcome
+        state["bulletin_ended_at"] = _iso(now_dt)
+        state["bulletin_end_evidence"] = {"event": kind, "position_s": pos,
+                                          "duration_s": dur}
+        if token:
+            try:
+                import program_tokens
+                program_tokens.retire([token], program_tokens.KIND_NEWS,
+                                      now_dt, db_path)
+            except Exception:  # noqa: BLE001 - never block the release
+                logger.warning("news: could not record spent token "
+                               "(transport safety only)", exc_info=True)
+        state["last_result"] = state["reason"]
+        state["last_result_at"] = _iso(now_dt)
+        # mark_bulletin_aired wrote "aired" for this source at the START;
+        # the source's record now says what actually happened.
+        _put_source_record(state, state.get("source_id"),
+                           last_result=state["reason"],
+                           last_result_at=_iso(now_dt))
+        save_state(state)
+        logger.warning("news: bulletin %s left the air without music "
+                       "following (%s at %s of %s s): %s", token, kind,
+                       pos, dur, outcome)
+        _record_history(state, (news_history.INTERRUPTED
+                                if outcome == OUTCOME_INTERRUPTED
+                                else news_history.UNVERIFIED), now_dt,
+                        reason=state["reason"],
+                        aired_at=state.get("bulletin_air_start"),
+                        db_path=db_path)
+        return "bulletin_" + outcome
+
+
+def _positive_seconds(value: Any, allow_zero: bool = False) -> float | None:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if v != v or v < 0 or (v == 0 and not allow_zero):
+        return None
+    return v
 
 
 def _resolved_head_seq(session_id: str | None, db_path=None) -> int:
@@ -1944,6 +2396,7 @@ def bulletin_claims_boundary(queue_id: str | None = None,
                              bulletins: dict[str, Any] | None = None,
                              db_path=None,
                              boundary_fn: Callable[[], datetime | None] | None = None,
+                             session_started_at: Any = None,
                              ) -> bool:
     """Is a scheduled bulletin legitimately due at the NEXT safe boundary?
 
@@ -2074,12 +2527,49 @@ def bulletin_claims_boundary(queue_id: str | None = None,
             # window, so a dead feed does not spend the DJ's render lead on
             # a boundary News cannot use. Never by the clock alone: a dead
             # feed must keep costing the DJ at most the on-time window.
+            #
+            # ...or, for a session that STARTED moments ago, while the
+            # planner has not yet finished its first pass at this slot (its
+            # saved state still names another hour). A station started
+            # inside a slot plans its first DJ break within seconds of
+            # adoption, while the planner's one feed check is still
+            # downloading and levelling the bulletin (40-57 s observed), so
+            # "holds nothing" is not yet an answer. Observed: two bulletins
+            # aired one boundary later, and one slot was lost (the queued
+            # first break owned the only grace boundary). Bounded twice:
+            # only within FIRST_PASS_HOLD_S of the
+            # session's start, and only until the planner's first pass
+            # claims the slot -- after that only a bulletin it actually
+            # holds defers anything, so a dead feed costs the DJ that one
+            # check, never the grace.
+            if (state.get("target_hour") != hour_key
+                    and _started_moments_ago(session_started_at, now)):
+                return True
             return _holds_fresh_bulletin(state, hour_key, boundary, db_path)
         return False
     except Exception:
         # Arbitration is a nicety; failing it must never silence the DJ.
         logger.debug("bulletin boundary claim check failed", exc_info=True)
         return False
+
+
+#: How long after a session starts the DJ waits on a slot the planner has
+#: not claimed yet (bulletin_claims_boundary). Covers the planner's first
+#: pass and its feed check with room to spare, and nothing longer.
+FIRST_PASS_HOLD_S = 180.0
+
+
+def _started_moments_ago(started_at: Any, now: datetime | None) -> bool:
+    """Did the session start within FIRST_PASS_HOLD_S of `now` (both on the
+    service clock)? Unknown is no."""
+    started = _service_naive(started_at)
+    if started is None:
+        return False
+    try:
+        age = ((now or service_clock.legacy_now()) - started).total_seconds()
+    except (TypeError, ValueError):
+        return False
+    return 0 <= age <= FIRST_PASS_HOLD_S
 
 
 def _listener_request_pending(queue_id: str | None, db_path=None) -> bool:
@@ -2204,7 +2694,9 @@ def ordinary_dj_block_reason(session: dict[str, Any] | None,
                           current_is_music_fn=current_is_music_fn):
         return "quiet_guard"
     if bulletin_claims_boundary(queue_id, now=now, db_path=db_path,
-                                boundary_fn=boundary_fn):
+                                boundary_fn=boundary_fn,
+                                session_started_at=(session or {}).get(
+                                    "started_at")):
         return "bulletin_due"
     return ""
 
@@ -2317,6 +2809,9 @@ def schedule_status(bulletins: dict[str, Any] | None = None,
         "bulletin_published_at": state.get("bulletin_published_at"),
         "bulletin_air_start": state.get("bulletin_air_start"),
         "bulletin_completed_at": state.get("bulletin_completed_at"),
+        "bulletin_outcome": state.get("bulletin_outcome"),
+        "bulletin_ended_at": state.get("bulletin_ended_at"),
+        "bulletin_end_evidence": state.get("bulletin_end_evidence"),
         "last_result": state.get("last_result"),
         "last_result_at": state.get("last_result_at"),
         "last_completed_target_hour": state.get("last_completed_target_hour"),

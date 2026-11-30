@@ -470,6 +470,16 @@ def decision(token: str, queue_id: str, boundary: str,
         # name ("time", "weather"): not a citation, dropped by the validator.
         if d.get("moment_refs"):
             rec["moment_refs"] = list(d["moment_refs"])
+        # THE WRITER'S INPUT, RECORDED (dj_engine._writer_contract): the
+        # REQUIRED lines, the music roles, whether an anchor is required of
+        # the draft, the prompt's hash and size. And the renderer's hosting
+        # test as the planner asked it (required_hosting.draft_shortfall):
+        # on an accepted decision, what the renderer will complete; on a
+        # refusal (hosting_shortfall), what could not be.
+        if isinstance(d.get("writer_contract"), dict):
+            rec["writer_contract"] = dict(d["writer_contract"])
+        if d.get("shortfall") is not None:
+            rec["shortfall"] = list(d.get("shortfall") or [])
         # WHICH WRITER. Present only when the opt-in P2 writer
         # (DJ_SMART_WRITER=p2) made this decision; a row without it is the
         # production structured planner. `generation` is the model's own

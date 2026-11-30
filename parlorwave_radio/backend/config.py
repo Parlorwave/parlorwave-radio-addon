@@ -489,8 +489,8 @@ def feature_problems(cfg: Config) -> list[dict[str, Any]]:
             "ma_token_missing", SEVERITY_ERROR, "music_assistant",
             "Music Assistant needs an API token before radio playback can be "
             "observed",
-            "create an access token in Music Assistant (Profile > Access "
-            "tokens) and paste it into this add-on's Configuration tab"))
+            "create an access token in Music Assistant (Profile > Long-lived "
+            "access tokens) and paste it into this add-on's Configuration tab"))
     # No LLM is not a problem: the deterministic writer is always there.
     if not cfg.tts["configured"]:
         out.append(problem(

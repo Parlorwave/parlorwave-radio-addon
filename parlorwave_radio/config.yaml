@@ -11,7 +11,7 @@
 #   * Speech renders through the Core API proxy (homeassistant_api: true,
 #     SUPERVISOR_TOKEN); playback and queues stay with Music Assistant.
 name: ParlorWave Radio
-version: "0.1.0-alpha.4"
+version: "0.1.0-alpha.6"
 # Published multi-architecture image; the tag is `version` above.
 image: ghcr.io/parlorwave/parlorwave-radio-addon
 slug: parlorwave_radio
@@ -32,9 +32,16 @@ ports:
 ports_description:
   5005/tcp: "ParlorWave Radio API (optional; Home Assistant and Music Assistant reach it on the internal network)"
 watchdog: "http://[HOST]:[PORT:5005]/"
+# Rendered audio is re-creatable, and a diagnostics export's work directory (diag-export-*) is the
+# uncompressed private evidence an interrupted export left: none of it belongs in a backup.
+# Announce Now's audio is an operator's own words in a voice: private, and rendered again if a
+# restored request still needs it. Only the audio -- announce_now/state.json, the record of what
+# aired and may never be sent again, stays in the backup.
 backup_exclude:
   - broadcast_audio/*
   - news_audio/*
+  - diag-export-*
+  - announce_now/*.mp3
 # Music Assistant runs on the host network; `homeassistant` is the host as
 # the add-on network names it, so the default URL is the Music Assistant
 # add-on on this same machine. The token is created in Music Assistant.

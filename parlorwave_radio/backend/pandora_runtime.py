@@ -105,6 +105,21 @@ def request_tracks() -> tuple[list[dict], str]:
     return [t for t in snap.tracks if t.get("playable", True)], "ma_library"
 
 
+def title_names_artist(title: str | None) -> dict | None:
+    """The resolver's ARTIST_ONLY answer (with `artist`) when `title` is no
+    song in the request library but names exactly one artist there -- "Play
+    the Beatles" -- else None, including when the library cannot be read
+    (the ordinary song path then says so). Read only: no queue is touched."""
+    if not str(title or "").strip():
+        return None
+    try:
+        tracks, _source = request_tracks()
+    except Exception:  # noqa: BLE001 - unreadable: the ordinary path decides
+        return None
+    res = RR.resolve_local(None, title, tracks=tracks)
+    return res if res["status"] == RR.ARTIST_ONLY else None
+
+
 # --- the panel's single-song request (alpha.4) --------------------------------
 
 #: One request at a time per speaker: queue_id -> the request MA confirmed

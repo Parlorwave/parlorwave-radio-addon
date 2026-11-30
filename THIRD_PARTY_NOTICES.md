@@ -146,14 +146,14 @@ Assistant's shell helper. Exact versions, from `/package/admin` in the image:
 
 | Component | Version | Licence |
 |---|---|---|
-| `s6-overlay` | 3.2.3.0 | ISC |
-| `s6` | 2.15.0.0 | ISC |
-| `s6-rc` | 0.6.1.0 | ISC |
-| `s6-linux-init` | 1.2.0.1 | ISC |
+| `s6-overlay` | 3.2.3.2 | ISC |
+| `s6` | 2.15.1.0 | ISC |
+| `s6-rc` | 0.7.0.0 | ISC |
+| `s6-linux-init` | 1.2.0.2 | ISC |
 | `s6-linux-utils` | 2.6.4.1 | ISC |
 | `s6-portable-utils` | 2.3.1.2 | ISC |
 | `s6-overlay-helpers` | 0.1.2.2 | ISC |
-| `execline` | 2.9.9.0 | ISC |
+| `execline` | 2.9.9.2 | ISC |
 | `bashio` | (`/usr/bin/bashio`) | MIT |
 
 All permissive. **Their licence texts are not present in the image** — the
@@ -165,7 +165,7 @@ layer it did not build. They are at
 
 ### Debian itself
 
-The image contains **323 Debian packages on amd64 and 319 on arm64**, of which 176
+On amd64 the image contains **323 Debian packages**, of which 176
 carry a GPL, LGPL or MPL licence line — predominantly GPL-2+, GPL-3+ and
 LGPL-2.1+, alongside MIT, BSD and public domain. Every one of them ships its
 own licence text inside the image.
@@ -205,6 +205,15 @@ apt-get source <package>
 
 Sources are also browsable at <https://sources.debian.org/>.
 
+If the snapshot archive was not answering when an image was built, the
+build fetched the same suites from Debian's current mirror instead
+(`http://deb.debian.org/debian` and `/debian-security`, bookworm), and
+the build log says so. Such an image differs from the pinned one only by
+the bookworm updates published after the snapshot; `debian.sources`
+inside it names the mirror, and `dpkg-query -W` names every version
+actually present. The same `apt-get source` recipe works against the
+mirror, with the `deb-src` line pointing at it.
+
 ---
 
 ## 5. Image licence metadata
@@ -241,7 +250,7 @@ is accurate on its own terms regardless of anything above.
 
 ## 6. What is deliberately absent
 
-The first public Alpha ships no local voice engine and no model runtime.
+The published image ships no local voice engine and no model runtime.
 Verified by inspection of both built images: **no** PyTorch, ONNX Runtime,
 NumPy, Kokoro, Chatterbox or espeak-ng, and no model weights anywhere on the
 filesystem — and therefore none of the GPL-3.0 and mixed-licence native

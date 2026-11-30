@@ -39,11 +39,14 @@ States (v0): discovered -> downloading -> cached | failed, plus expired
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
+import ipaddress
 import logging
 import os
 import re
 import secrets as _secrets
+import socket
 import threading
 import time
 import urllib.request
@@ -125,6 +128,15 @@ class PayloadTooLarge(FeedError):
     person can stop calling this "unreachable". The host resolved, the
     connection opened and bytes arrived -- telling the owner to check the
     address sends them to look at the one thing that was not wrong."""
+
+
+class BlockedDestination(FeedError):
+    """The address points INSIDE: loopback, the LAN, link-local (the cloud
+    metadata address lives there), carrier-grade NAT, multicast or another
+    reserved range. Refused before any connection is made, and reported as
+    its own reason so nobody is told to "check the address" of a server
+    that was never contacted."""
+    reason = "blocked_address"
 
 
 # --- source identity ----------------------------------------------------------
@@ -392,19 +404,27 @@ def upsert_publisher_entry(source_id: str, feed_url: str,
 
 def create_generated_row(source_id: str, title: str,
                          now: datetime | None = None,
-                         db_path=None) -> dict[str, Any]:
+                         db_path=None,
+                         published_at: str | None = None) -> dict[str, Any]:
     """A generated-briefing artifact row: no publisher GUID, no enclosure.
-    Structural support only in v0 -- the generation pipeline (News Board,
-    ranking, script, TTS) does not exist yet; future code produces audio
-    and hands it to _finalize_artifact like any other origin."""
+    The producer (news_producer, RSS Newsroom M5) renders the audio and
+    hands it to activate_artifact like any other origin.
+
+    `published_at` is the bulletin's composition instant (aware ISO, UTC),
+    the fact the freshness gate (news_schedule.bulletin_fresh_enough)
+    judges a generated bulletin by: there is no publisher pubDate to
+    carry. Left None, the row has no date and the gate refuses it, which
+    is the right answer for a row nobody finished."""
     now_iso = _iso(now)
     token = _secrets.token_hex(16)
     c = _connect(db_path)
     try:
         c.execute(
             "INSERT INTO news_bulletins (token, origin_type, source_id, "
-            "title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (token, ORIGIN_GENERATED, source_id, title, now_iso, now_iso))
+            "title, published_at, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (token, ORIGIN_GENERATED, source_id, title, published_at,
+             now_iso, now_iso))
         c.commit()
     finally:
         c.close()
@@ -438,10 +458,20 @@ def _finalize_artifact(token: str, audio_path: str, size_bytes: int,
 # might omit or lie about. Custom feeds are configured by the operator, not
 # attacker-supplied, so the boundary pinned here is the minimum that keeps a
 # hostile RESPONSE cheap: http(s) only, bounded redirects with the scheme
-# re-checked at each hop, finite timeouts, hard byte caps. Private-address
-# and DNS-rebinding defence is not implemented yet, and must be before any
-# public fetch endpoint exists; today there are only the operator's manual
-# actions.
+# re-checked at each hop, finite timeouts, hard byte caps.
+#
+# The DESTINATION is the other half, and it is not operator-trusted even
+# though the operator typed the address: a public host name resolves to
+# whatever its owner's DNS says, a feed's enclosure URL is the publisher's
+# to choose, and a redirect is the server's. This add-on sits on the
+# Supervisor network beside Home Assistant, the Supervisor API, Music
+# Assistant and the rest of the LAN, so a fetch that follows an address
+# wherever it points is a request into that network from the inside. The
+# rule enforced below (`vetted_addresses`, the pinned connections): a news
+# feed lives on the public internet. Every address a name resolves to must
+# be globally routable, the connection is made to THAT vetted address (a
+# second lookup is where DNS rebinding would swap in an internal one), and
+# every redirect hop is resolved and vetted the same way.
 
 # Sized for real news podcast feeds, not guessed: a feed can run to several
 # MiB, because a podcast feed carries its whole back catalogue rather than
@@ -458,6 +488,11 @@ FEED_MAX_BYTES = 8 * 1024 * 1024          # RSS; large podcast feeds run to seve
 AUDIO_MAX_BYTES = 40 * 1024 * 1024        # bulletins are typically several MB
 FEED_TIMEOUT_S = float(os.environ.get("NEWS_FEED_TIMEOUT_S", "30"))
 AUDIO_TIMEOUT_S = float(os.environ.get("NEWS_AUDIO_TIMEOUT_S", "120"))
+# The socket timeouts above bound each WAIT; a server that drips one byte
+# per read never trips them. These bound the whole transfer, generously:
+# a 40 MiB bulletin over a slow link is minutes, not an attack.
+FEED_TOTAL_S = float(os.environ.get("NEWS_FEED_TOTAL_S", "120"))
+AUDIO_TOTAL_S = float(os.environ.get("NEWS_AUDIO_TOTAL_S", "900"))
 MAX_REDIRECTS = 5                         # a few hops are normal (tracker -> CDN)
 CHUNK_BYTES = 64 * 1024
 MIN_DURATION_S = 30.0
@@ -494,47 +529,214 @@ TMP_GRACE_S = 900.0                       # don't reap a live download's temp
 USER_AGENT = "ParlorwaveRadio/1.0 (news bulletins)"
 
 
+# --- destination guard ---------------------------------------------------------
+
+#: NAT64 well-known prefix (RFC 6052): the low 32 bits are an IPv4 address,
+#: and that is the address a NAT64 gateway would actually reach.
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+#: The resolver, as a module attribute so tests can answer names without a
+#: network. Everything that opens a socket for news goes through it.
+_getaddrinfo = socket.getaddrinfo
+
+
+def _carried_ipv4(addr: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
+    """The IPv4 an IPv6 address CARRIES, when it carries one (IPv4-mapped,
+    6to4, Teredo, NAT64). The inner address is the one that gets reached,
+    so it is the one that is judged."""
+    inner = addr.ipv4_mapped or addr.sixtofour
+    if inner is None and addr.teredo:
+        inner = addr.teredo[1]
+    if inner is None and addr in _NAT64:
+        inner = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+    return inner
+
+
+def destination_allowed(ip: str) -> bool:
+    """True only for a globally routable unicast address. Everything
+    else -- loopback, RFC 1918, link-local and 169.254.169.254 with it,
+    carrier-grade NAT (100.64/10), unspecified, broadcast, documentation
+    and reserved ranges, multicast, IPv6 ULA and link-local, and any IPv6
+    form that carries an internal IPv4 -- is refused. An unparseable
+    answer is refused too: a resolver result that is not an address is
+    not something to connect to."""
+    try:
+        addr = ipaddress.ip_address(ip.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        inner = _carried_ipv4(addr)
+        if inner is not None:
+            addr = inner
+    return bool(addr.is_global and not addr.is_multicast)
+
+
+def vetted_addresses(host: str, port: int) -> list[tuple]:
+    """Resolve ONCE and judge EVERY answer. Returns getaddrinfo-shaped
+    tuples, in the resolver's order, for the connection to try in turn.
+
+    Refused when ANY answer is internal, not just the first: a mixed
+    answer is a rebinding tell, and resolvers rotate. A literal address
+    takes the same path (getaddrinfo echoes it), so every spelling a
+    resolver accepts -- dotted, decimal, octal, bracketed IPv6 -- is
+    judged by the address it actually denotes."""
+    name = (host or "").strip().strip("[]").rstrip(".")
+    if not name:
+        raise FeedError("the address names no host")
+    try:
+        infos = _getaddrinfo(name, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise FeedError(f"host name '{name}' could not be resolved: {exc}")
+    answers = [i for i in infos if i and i[4]]
+    if not answers:
+        raise FeedError(f"host name '{name}' has no address")
+    bad = sorted({str(i[4][0]) for i in answers
+                  if not destination_allowed(str(i[4][0]))})
+    if bad:
+        raise BlockedDestination(
+            f"'{name}' points to a private or internal network address "
+            f"({', '.join(bad[:3])}); news feeds must be on the public "
+            "internet")
+    return answers
+
+
+def _create_vetted_connection(address, timeout=None, source_address=None):
+    """socket.create_connection, with the lookup replaced by the vetted
+    one: the socket connects to an address this module judged, never to
+    the result of a second lookup made inside the socket library."""
+    host, port = address
+    err: OSError | None = None
+    for family, type_, proto, _canon, sockaddr in vetted_addresses(host, port):
+        sock = None
+        try:
+            sock = socket.socket(family, type_, proto)
+            if timeout is not None:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            err = exc
+            if sock is not None:
+                sock.close()
+    if err is not None:
+        raise err
+    raise OSError(f"could not connect to '{host}'")
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """An HTTP connection whose socket is opened by the vetted path."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._create_connection = _create_vetted_connection
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection,
+                             _PinnedHTTPConnection):
+    """HTTPS over the vetted socket. The MRO makes HTTPSConnection.connect
+    reach _PinnedHTTPConnection for the socket and then wrap it with TLS
+    under the REAL host name, so SNI and certificate checks are unchanged:
+    only the address the socket dials is pinned."""
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PinnedHTTPConnection, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        kwargs: dict[str, Any] = {"context": self._context}
+        check = getattr(self, "_check_hostname", None)
+        if check is not None:
+            kwargs["check_hostname"] = check
+        return self.do_open(_PinnedHTTPSConnection, req, **kwargs)
+
+
+def _check_url(url: str, hop: bool = False) -> str:
+    """The pre-connection check every URL takes, the first and each
+    redirect alike: http(s) only, a host present, a sane port, and no
+    credentials (a user:password@ prefix is how a redirect smuggles a
+    different host past a glance). Returns the lowercase scheme."""
+    parts = urlsplit(url or "")
+    scheme = parts.scheme.lower()
+    prefix = "refusing redirect to " if hop else ""
+    if scheme not in ("http", "https"):
+        raise FeedError(prefix + "unsupported URL scheme: "
+                        + (scheme or "(none)"))
+    if not parts.hostname:
+        raise FeedError(prefix + "an address with no host")
+    try:
+        parts.port
+    except ValueError:
+        raise FeedError(prefix + "an address with an invalid port")
+    if parts.username is not None or parts.password is not None:
+        raise FeedError(prefix + "an address carrying credentials")
+    return scheme
+
+
 class _BoundedRedirect(urllib.request.HTTPRedirectHandler):
     """Redirects are bounded AND re-validated: a 302 to file:// or ftp://
-    must not become a local read just because the first URL looked fine."""
+    must not become a local read just because the first URL looked fine,
+    an https feed must not be walked down to http, and a hop carrying
+    credentials is refused. The ADDRESS of each hop is vetted where the
+    socket opens (_create_vetted_connection), the same as the first."""
     max_redirections = MAX_REDIRECTS
     max_repeats = MAX_REDIRECTS
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        scheme = urlsplit(newurl).scheme.lower()
-        if scheme not in ("http", "https"):
-            raise FeedError("refusing redirect to unsupported scheme: "
-                            + scheme)
+        scheme = _check_url(newurl, hop=True)
+        if (req is not None and scheme == "http"
+                and urlsplit(req.full_url).scheme.lower() == "https"):
+            raise FeedError("refusing redirect from https to http: "
+                            + (urlsplit(newurl).hostname or ""))
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _http_open(url: str, timeout: float):
     """The ONE network seam for news (tests patch this). Bounded, scheme
-    checked before the first byte and again at every redirect."""
-    scheme = urlsplit(url).scheme.lower()
-    if scheme not in ("http", "https"):
-        raise FeedError("unsupported URL scheme: " + (scheme or "(none)"))
+    checked before the first byte and again at every redirect, and every
+    address dialled -- first hop or redirect -- vetted as public.
+
+    No proxy: the opener is built without the environment's proxy
+    settings, so the address this module vets is the address the socket
+    reaches, and nothing is forwarded through a host it did not judge."""
+    _check_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    opener = urllib.request.build_opener(_BoundedRedirect)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _PinnedHTTPHandler,
+        _PinnedHTTPSHandler, _BoundedRedirect)
     return opener.open(req, timeout=timeout)
 
 
-def _stream_capped(resp, max_bytes: int, write: Callable[[bytes], Any]) -> int:
+def _stream_capped(resp, max_bytes: int, write: Callable[[bytes], Any],
+                   deadline: float | None = None) -> int:
     """Copy a response body under a hard cap. Content-Length is used as an
     early refusal when present and honest, but the running total is the
-    authority -- a missing or lying header changes nothing."""
+    authority -- a missing or lying header changes nothing. `deadline` is
+    a time.monotonic() instant: a transfer still running past it is
+    abandoned, whatever its pace."""
     declared = (resp.headers.get("Content-Length") or "").strip()
     if declared.isdigit() and int(declared) > max_bytes:
         raise PayloadTooLarge("declared size %s exceeds %d bytes"
                               % (declared, max_bytes))
     total = 0
+    # read1: what has ARRIVED, up to a chunk. A plain read(n) on a real
+    # socket waits for all n bytes, so a server dripping a byte at a time
+    # held one read -- and this deadline -- for as long as it liked.
+    read = getattr(resp, "read1", None) or resp.read
     while True:
-        chunk = resp.read(CHUNK_BYTES)
+        chunk = read(CHUNK_BYTES)
         if not chunk:
             return total
         total += len(chunk)
         if total > max_bytes:
             raise PayloadTooLarge("payload exceeded %d bytes" % max_bytes)
+        if deadline is not None and time.monotonic() > deadline:
+            raise FeedError("transfer abandoned: still running after its "
+                            "time limit")
         write(chunk)
 
 
@@ -542,8 +744,9 @@ def fetch_feed_bytes(feed_url: str, open_fn=None) -> bytes:
     """Bounded RSS retrieval. Raises FeedError on anything unusable; the
     caller's audio cache is never touched by a feed failure."""
     buf = io.BytesIO()
+    deadline = time.monotonic() + FEED_TOTAL_S
     with (open_fn or _http_open)(feed_url, FEED_TIMEOUT_S) as resp:
-        _stream_capped(resp, FEED_MAX_BYTES, buf.write)
+        _stream_capped(resp, FEED_MAX_BYTES, buf.write, deadline)
     return buf.getvalue()
 
 
@@ -613,6 +816,7 @@ def _download_audio(url: str, tmp: Path, open_fn=None,
     (the cap applies to those, as before)."""
     import audio_probe
     tmp.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + AUDIO_TOTAL_S
     try:
         with (open_fn or _http_open)(url, AUDIO_TIMEOUT_S) as resp:
             ctype = (resp.headers.get("Content-Type") or "").split(";")[0]
@@ -625,7 +829,7 @@ def _download_audio(url: str, tmp: Path, open_fn=None,
                     sink = audio_probe.TagStripper(f.write)
                 else:
                     sink = f.write
-                size = _stream_capped(resp, AUDIO_MAX_BYTES, sink)
+                size = _stream_capped(resp, AUDIO_MAX_BYTES, sink, deadline)
                 if tag:
                     sink.flush()
                 f.flush()
@@ -634,6 +838,15 @@ def _download_audio(url: str, tmp: Path, open_fn=None,
     except Exception:
         tmp.unlink(missing_ok=True)
         raise
+
+
+#: The switch (rename, then commit) and the sweep (cleanup: read the cached
+#: rows, then delete every other file) never interleave. The publisher path
+#: always ran both under _download_lock; the briefing producer activates
+#: outside it on purpose (a render must not wait on a download), and a sweep
+#: between its rename and its commit deleted the file of a bulletin about to
+#: become cached. Held for milliseconds, never across a render or a download.
+_activation_lock = threading.Lock()
 
 
 def activate_artifact(token: str, tmp: Path, size_bytes: int,
@@ -662,42 +875,43 @@ def activate_artifact(token: str, tmp: Path, size_bytes: int,
     now_dt = now or service_clock.legacy_now()
     final = _audio_path(token)
     final.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(tmp, final)                       # step 1: atomic publish
-    c = _connect(db_path)
-    superseded = []
-    try:
-        c.execute("BEGIN IMMEDIATE")             # step 2: one switch
-        cur = c.execute(
-            "UPDATE news_bulletins SET state = 'cached', audio_path = ?, "
-            "size_bytes = ?, duration_s = ?, produced_at = ?, updated_at = ? "
-            "WHERE token = ? AND state IN ('discovered', 'downloading')",
-            (str(final), size_bytes, duration_s, _iso(now_dt), _iso(now_dt),
-             token))
-        if cur.rowcount != 1:
+    with _activation_lock:                       # the sweep sees both or neither
+        os.replace(tmp, final)                       # step 1: atomic publish
+        c = _connect(db_path)
+        superseded = []
+        try:
+            c.execute("BEGIN IMMEDIATE")             # step 2: one switch
+            cur = c.execute(
+                "UPDATE news_bulletins SET state = 'cached', audio_path = ?, "
+                "size_bytes = ?, duration_s = ?, produced_at = ?, updated_at = ? "
+                "WHERE token = ? AND state IN ('discovered', 'downloading')",
+                (str(final), size_bytes, duration_s, _iso(now_dt), _iso(now_dt),
+                 token))
+            if cur.rowcount != 1:
+                c.rollback()
+                final.unlink(missing_ok=True)        # never activated: not ours
+                return {"ok": False, "reason": "claim_lost"}
+            # WHOSE slot this is, read inside the same transaction rather than
+            # taken from a caller: the row is the authority on its own source,
+            # and `IS` rather than `=` so a row with no source_id supersedes
+            # only other rows with no source_id instead of matching nothing.
+            owner = c.execute("SELECT source_id FROM news_bulletins WHERE "
+                              "token = ?", (token,)).fetchone()
+            source_id = owner[0] if owner else None
+            superseded = c.execute(
+                "SELECT token, audio_path FROM news_bulletins WHERE "
+                "state = 'cached' AND token != ? AND source_id IS ?",
+                (token, source_id)).fetchall()
+            c.execute(
+                "UPDATE news_bulletins SET state = 'expired', updated_at = ? "
+                "WHERE state = 'cached' AND token != ? AND source_id IS ?",
+                (_iso(now_dt), token, source_id))
+            c.commit()
+        except Exception:
             c.rollback()
-            final.unlink(missing_ok=True)        # never activated: not ours
-            return {"ok": False, "reason": "claim_lost"}
-        # WHOSE slot this is, read inside the same transaction rather than
-        # taken from a caller: the row is the authority on its own source,
-        # and `IS` rather than `=` so a row with no source_id supersedes
-        # only other rows with no source_id instead of matching nothing.
-        owner = c.execute("SELECT source_id FROM news_bulletins WHERE "
-                          "token = ?", (token,)).fetchone()
-        source_id = owner[0] if owner else None
-        superseded = c.execute(
-            "SELECT token, audio_path FROM news_bulletins WHERE "
-            "state = 'cached' AND token != ? AND source_id IS ?",
-            (token, source_id)).fetchall()
-        c.execute(
-            "UPDATE news_bulletins SET state = 'expired', updated_at = ? "
-            "WHERE state = 'cached' AND token != ? AND source_id IS ?",
-            (_iso(now_dt), token, source_id))
-        c.commit()
-    except Exception:
-        c.rollback()
-        raise
-    finally:
-        c.close()
+            raise
+        finally:
+            c.close()
     removed = 0
     for old_token, old_path in superseded:       # step 3: reclaim the slot
         if old_path and Path(old_path) != final:
@@ -781,6 +995,12 @@ def fetch_latest_bulletin(bulletins: dict[str, Any] | None = None,
         try:
             xml_bytes = fetch_feed_bytes(feed_url, open_fn)
             entries = parse_feed(xml_bytes, feed_url)
+        except BlockedDestination as exc:
+            # Nothing was contacted. Its own reason, so the Newsroom and
+            # the schedule's skip record say what happened rather than
+            # implying a server somewhere failed to answer.
+            return {"ok": False, "reason": BlockedDestination.reason,
+                    "error": str(exc)}
         except FeedError as exc:
             return {"ok": False, "reason": "feed_failed", "error": str(exc)}
         except Exception as exc:  # noqa: BLE001 - network of any shape
@@ -955,6 +1175,13 @@ def own_audio_playable(token: str, db_path=None) -> bool:
 
 
 def cleanup(now: datetime | None = None, db_path=None) -> dict[str, int]:
+    """The sweep (_cleanup), never between an activation's rename and its
+    commit (_activation_lock)."""
+    with _activation_lock:
+        return _cleanup(now, db_path)
+
+
+def _cleanup(now: datetime | None = None, db_path=None) -> dict[str, int]:
     """One-slot-per-source hygiene: the CACHED bulletin of each source keeps
     its MP3, every other file under news_audio/ is reclaimed, temp files do
     not accumulate, and metadata stays bounded. Never touches a cached row
@@ -1513,6 +1740,12 @@ def test_feed(bulletins: dict[str, Any] | None = None,
     where = {"source_id": source_id, "label": label, "feed_url": feed_url}
     try:
         xml_bytes = fetch_feed_bytes(feed_url, open_fn)
+    except BlockedDestination as exc:
+        # Refused before any connection: the address points inside the
+        # home network. Not "unreachable" -- nothing was reached for.
+        return {"ok": False, "reason": BlockedDestination.reason,
+                "reachable": False, "parsed": False, "error": str(exc)[:200],
+                **where}
     except PayloadTooLarge as exc:
         # The server answered; the body was simply bigger than the cap.
         # Reporting that as "unreachable" is a false statement about a

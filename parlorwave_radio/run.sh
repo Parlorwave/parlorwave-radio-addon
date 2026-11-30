@@ -44,7 +44,7 @@ export PARLORWAVE_ADDON_IP="${ADDON_IP}"
 
 bashio::log.info "Parlorwave Radio add-on: hostname ${ADDON_HOSTNAME}, ip ${ADDON_IP}"
 if [ -z "${MUSIC_ASSISTANT_TOKEN}" ]; then
-  bashio::log.warning "music_assistant_token is not set: create an access token in Music Assistant (Profile > Access tokens) and enter it in this add-on's Configuration tab"
+  bashio::log.warning "music_assistant_token is not set: create an access token in Music Assistant (Profile > Long-lived access tokens) and enter it in this add-on's Configuration tab"
 fi
 
 cd /app/code

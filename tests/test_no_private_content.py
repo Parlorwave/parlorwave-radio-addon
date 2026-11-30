@@ -24,11 +24,15 @@ implementation detail, visible only to somebody reading the source, and
 renaming either is a data migration rather than a privacy fix. They are
 allowed in code and forbidden in anything a customer reads: READMEs,
 changelogs, add-on and integration metadata, translations, and the panel.
+
+The add-on store's icon and logo are the only images allowed, each at its
+one path and the store's own size (STORE_IMAGES below).
 """
 
 from __future__ import annotations
 
 import re
+import struct
 import unittest
 from pathlib import Path
 
@@ -37,7 +41,7 @@ ROOT = Path(__file__).resolve().parents[1]
 #: Where the product speaks to a customer. Everything here is read by
 #: somebody who never opens a source file.
 CUSTOMER_FACING_SUFFIXES = {".md", ".json", ".yaml", ".yml", ".js"}
-CUSTOMER_FACING_NAMES = {"README.md", "CHANGELOG.md", "LICENSE", "NOTICE",
+CUSTOMER_FACING_NAMES = {"README.md", "CHANGELOG.md", "SUPPORT.md", "LICENSE", "NOTICE",
                          "config.yaml", "repository.yaml", "manifest.json",
                          "hacs.json", "strings.json", "Dockerfile"}
 
@@ -100,6 +104,43 @@ FORBIDDEN_NAMES = [
     ("a screenshot", re.compile(r"\.(?:png|jpe?g|gif|webp|bmp)$", re.I)),
 ]
 
+#: The one exception to the rule above: the add-on store's icon (shown on
+#: the store card) and logo (shown on the add-on's page). Each is allowed
+#: at its one path and only at the store's own size, so a screenshot saved
+#: under either name -- or either image anywhere else -- is still caught.
+STORE_IMAGES = {"parlorwave_radio/icon.png": (128, 128),
+                "parlorwave_radio/logo.png": (250, 100)}
+
+
+#: The only chunks a store image may carry: no text, time, EXIF or colour profile can ride along in it.
+STORE_IMAGE_CHUNKS = {b"IHDR", b"IDAT", b"IEND"}
+
+
+def _png_chunk_kinds(data: bytes) -> tuple[list[bytes], int]:
+    """The chunk types of a PNG in order, and the offset just past IEND (or where parsing stopped)."""
+    pos, kinds = 8, []
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        kind = data[pos + 4:pos + 8]
+        kinds.append(kind)
+        pos += 12 + length
+        if kind == b"IEND":
+            break
+    return kinds, pos
+
+
+def _is_store_image(rel: str, path: Path) -> bool:
+    size = STORE_IMAGES.get(rel)
+    if size is None:
+        return False
+    data = path.read_bytes()
+    if not (data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR"
+            and struct.unpack(">II", data[16:24]) == size):
+        return False
+    kinds, end = _png_chunk_kinds(data)
+    return (set(kinds) <= STORE_IMAGE_CHUNKS and kinds[-1:] == [b"IEND"]
+            and end == len(data))
+
 #: Checked against the name AND the contents, since either can carry them.
 FORBIDDEN_PATTERNS = [
     ("a private LAN address", re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b")),
@@ -145,7 +186,26 @@ class NothingPrivate(unittest.TestCase):
                            "is passing for the wrong reason")
 
     def _rel(self, path: Path) -> str:
-        return str(path.relative_to(ROOT))
+        return path.relative_to(ROOT).as_posix()
+
+    def test_a_store_image_may_carry_nothing_but_its_pixels(self):
+        """The exemption is a shape rule: a store-sized PNG with a text chunk, or with bytes after its end,
+        is not a store image, and so is caught like any other image."""
+        import tempfile
+
+        def chunk(kind: bytes, body: bytes) -> bytes:
+            return struct.pack(">I", len(body)) + kind + body + b"\0\0\0\0"
+        ihdr = chunk(b"IHDR", struct.pack(">II", 128, 128) + bytes([8, 6, 0, 0, 0]))
+        clean = b"\x89PNG\r\n\x1a\n" + ihdr + chunk(b"IDAT", b"x") + chunk(b"IEND", b"")
+        texted = clean[:-12] + chunk(b"tEXt", b"Comment\0an invented note") + clean[-12:]
+        trailed = clean + b"an invented trailer"
+        with tempfile.TemporaryDirectory() as d:
+            for name, data, want in (("clean", clean, True), ("texted", texted, False),
+                                     ("trailed", trailed, False)):
+                p = Path(d) / f"{name}.png"
+                p.write_bytes(data)
+                self.assertIs(_is_store_image("parlorwave_radio/icon.png", p), want, name)
+                self.assertFalse(_is_store_image("parlorwave_radio/other.png", p), name)
 
     def test_no_private_pattern_anywhere(self):
         """No file is exempt, including this one.
@@ -158,7 +218,7 @@ class NothingPrivate(unittest.TestCase):
         for path in self.files:
             rel = self._rel(path)
             for label, pattern in FORBIDDEN_NAMES:
-                if pattern.search(rel):
+                if pattern.search(rel) and not _is_store_image(rel, path):
                     hits.append(f"{rel}: {label}")
             haystack = rel + "\n" + _text(path)
             for label, pattern in FORBIDDEN_PATTERNS:
@@ -265,7 +325,10 @@ class NothingPrivate(unittest.TestCase):
         """Design notes, roadmaps, handoffs and audits are how the work was
         done. They are not the product, and several of them describe the
         environment they were written in."""
-        allowed = {"README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md"}
+        # SUPPORT.md is a customer document (how to get help and what is safe to
+        # attach to a public issue), added by name on 2026-11-28 -- not a door
+        # for documents in general
+        allowed = {"README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md", "SUPPORT.md"}
         hits = [self._rel(p) for p in self.files
                 if p.suffix.lower() in (".md", ".rst")
                 and p.name not in allowed]

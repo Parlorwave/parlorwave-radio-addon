@@ -47,6 +47,8 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
+import story_editorial
+
 logger = logging.getLogger("musicbrain")
 
 #: The only Music Assistant commands this module sends. `music/artists/get`
@@ -56,6 +58,9 @@ NO_REFRESH = {"allow_update_metadata": False}
 
 SOURCE_PROVIDER = "music_assistant"
 SOURCE_FIELD = "artist.metadata.description"
+#: an album's own description: never read by preparation on this line; a
+#: reviewed ledger may insert stories retold from it (story_ledger)
+ALBUM_SOURCE_FIELD = "album.metadata.description"
 
 KIND_STORY = "story"        # setup + telling + payoff, 35-75 spoken words
 KIND_NUGGET = "nugget"      # one short telling for an ordinary break
@@ -179,17 +184,34 @@ class Story:
             self.source_text.encode()).hexdigest()[:16]
         out["source_provider"] = SOURCE_PROVIDER
         out["source_field"] = SOURCE_FIELD
-        # selection rank: how surprising, and whether it is a real story
-        out["sombre"] = bool(SOMBRE.search(self.spoken))
-        out["list_shaped"] = list_shaped(self.telling)
-        out["quality"] = round(0.2 + 0.12 * self.surprise
-                               + (0.1 if self.kind == KIND_STORY else 0.0)
-                               # a dull fact (genre blends, chart and sales
-                               # counts, "influences") is worse than no story:
-                               # always below dj_memory.MIN_QUALITY
-                               - (0.55 if DULL.search(self.telling) else 0.0)
-                               - (0.2 if out["list_shaped"] else 0.0), 3)
+        out.update(selection_flags(out))
         return out
+
+
+#: the rules behind selection_flags; a stored inventory whose flags were
+#: derived under another revision is re-derived (dj_memory.refresh_flags)
+FLAGS_REV = "editorial-c1"
+
+
+def selection_flags(rec: dict[str, Any]) -> dict[str, Any]:
+    """The selection rank and holdbacks of one story, from its stored
+    text alone: how surprising, whether it is a real story, and whether it is
+    sombre or list-shaped."""
+    telling = str(rec.get("telling") or "")
+    spoken = " ".join(str(rec.get(p) or "") for p in ("setup", "telling", "payoff")
+                      if rec.get(p)).strip()
+    shaped = list_shaped(telling)
+    # a dull fact (genre blends, chart and sales counts, "influences") is
+    # worse than no story -- always below dj_memory.MIN_QUALITY -- unless it
+    # is incidental to a story ("refused to release singles")
+    dull = bool(DULL.search(telling)) and not story_editorial.story_signal(telling)
+    surprise = rec.get("surprise")
+    return {"sombre": bool(story_editorial.sombre(SOMBRE, spoken)),
+            "list_shaped": shaped,
+            "quality": round(0.2 + 0.12 * (3 if surprise is None else int(surprise))
+                             + (0.1 if rec.get("kind") == KIND_STORY else 0.0)
+                             - (0.55 if dull else 0.0)
+                             - (0.2 if shaped else 0.0), 3)}
 
 
 # --- reading Music Assistant ------------------------------------------------------
@@ -241,6 +263,21 @@ def _norm(text: str) -> str:
                   .replace("’", "'")).strip()
 
 
+#: typographic apostrophes (right/left single quote, modifier letter) that
+#: Music Assistant text -- MusicBrainz names and titles especially -- uses
+#: where a retelling may type ' (and the other way round)
+_APOSTROPHES = str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'"})
+
+
+def plain_apostrophes(text: str) -> str:
+    return str(text or "").translate(_APOSTROPHES)
+
+
+#: a negative contraction as names() reports it ("Didn't" -> "didn t"): a
+#: negation opening a sentence, never a person (check_telling)
+_NEG_CONTRACTION = re.compile(r"[a-z]+n t")
+
+
 def _stem(w: str) -> str:
     for suf in ("ing", "ed", "es", "s"):
         if len(w) > 4 and w.endswith(suf):
@@ -257,9 +294,50 @@ def content_words(text: str) -> set[str]:
     return {_stem(w) for w in _words(text) if w not in STOP and len(w) > 2}
 
 
+#: where a sentence may end: a stop, then a capital, a quote or a bracket
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z\"\u201c'(])")
+#: words a full stop follows INSIDE a sentence: titles and the common
+#: abbreviations a name or a word follows ("Dr. Hale", "St. Vincent",
+#: "Warner Bros. Records", "feat. ..."). "etc." and "no." are left out:
+#: before a capital they usually do end a sentence.
+_ABBREVIATIONS = frozenset("""mr mrs ms mx dr prof rev fr sr jr st mt ft gen col lt sgt capt
+cmdr gov sen rep pres hon vs feat approx ca cf vol pt op inc ltd corp bros dept""".split())
+#: a quotation, which no sentence boundary splits ("We never. Ever." is one
+#: quoted remark); a closing curly single quote (U+2019) is not one inside a
+#: word, where it is an apostrophe
+_QUOTATION = re.compile("\"[^\"]{0,400}\"|\u201c[^\u201d]{0,400}\u201d|"
+                        "\u2018(?:[^\u2018\u2019]|\u2019(?=\\w)){0,400}\u2019(?!\\w)")
+
+
+def _inside_sentence(flat: str, at: int) -> bool:
+    """Is the stop just before `at` inside its sentence: after an
+    abbreviation, an initial ("J. R. Marlo") or letters with stops
+    ("U.S.", "e.g.", "L.A.")?"""
+    m = re.search(r"(\S+)\.$", flat[:at])
+    if not m:
+        return False
+    word = m.group(1).lstrip("(\"'\u201c\u2018")
+    return (word.lower() in _ABBREVIATIONS or re.fullmatch(r"[A-Za-z]", word) is not None
+            or re.fullmatch(r"(?:[A-Za-z]\.)+[A-Za-z]", word) is not None)
+
+
 def sentences(bio: str) -> list[str]:
+    """The text's sentences, in order (D1, 2026-11-15). A stop after an
+    abbreviation, an initial or dotted letters, or within a quotation, does
+    not end a sentence: until then "According to Dr. Hale, ..." was two, so a
+    citation could start at "Hale, ..." and leave its attribution behind --
+    and a two-letter piece ("R." of "J. R. Marlo") was silently dropped.
+    Doubt merges: a citation must then take the whole sentence, never less."""
     flat = re.sub(r"\s+", " ", str(bio or "")).strip()
-    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z\"“'(])", flat)
+    quoted = [(q.start(), q.end()) for q in _QUOTATION.finditer(flat)]
+    parts, start = [], 0
+    for m in _SENTENCE_END.finditer(flat):
+        if _inside_sentence(flat, m.start()) or \
+                any(a < m.start() < b - 1 for a, b in quoted):
+            continue
+        parts.append(flat[start:m.start()])
+        start = m.end()
+    parts.append(flat[start:])
     return [p.strip() for p in parts if len(p.strip()) > 2]
 
 
@@ -372,10 +450,22 @@ def longest_shared_run(text: str, source: str) -> int:
 
 def check_telling(st: Story, bio: str, pack: dict[str, Any] | None = None
                   ) -> list[str]:
-    """Refusal reasons for the factual core; [] when it may air."""
+    """Refusal reasons for the factual core; [] when it may air.
+
+    Apostrophes are compared as one character on BOTH sides: until
+    2026-11-15 only the telling's ’ was folded, so a source's "didn’t" was
+    invisible to the dropped-negation check and broke a verbatim run.
+
+    Negation (B1, 2026-11-15): EVERY negated clause of the source is checked
+    -- once the source's ’ was folded, a curly negation in an earlier clause
+    became the only one looked at and hid a later "never" -- and a negative
+    contraction opening a telling sentence ("Didn't ...", once refused only
+    because it looked like a name) passes only where a negated clause of the
+    source shares its words; otherwise it adds a negation: added_negation."""
     why: list[str] = []
-    src = st.source_text
-    tell = st.telling.replace("’", "'")
+    src = plain_apostrophes(st.source_text)
+    tell = plain_apostrophes(st.telling)
+    bio = plain_apostrophes(bio)
     if not src:
         return ["no_source_sentence"]
     if not tell or len(tell.split()) < 4:
@@ -392,6 +482,9 @@ def check_telling(st: Story, bio: str, pack: dict[str, Any] | None = None
     lowercase = {w for w in re.findall(r"\b[a-z][a-z'’]+\b", bio or "")} | {
         w.lower() for w in _STOP_CAPS} | COMMON_WORDS
     src_low = " " + _norm(src) + " "
+    mine = content_words(tell)
+    neg_clauses = [c for c in re.split(r"[,;.]", src) if NEG.search(c)]
+    negates_this = any(len(content_words(c) & mine) >= 2 for c in neg_clauses)
     for n in names(tell, common=lowercase):
         if n in allowed_names or any(n in a for a in allowed_names):
             continue
@@ -399,23 +492,26 @@ def check_telling(st: Story, bio: str, pack: dict[str, Any] | None = None
             continue
         if any(f" {_norm(full)} " in src_low for full in ALIASES.get(n, ())):
             continue                     # "TV" for "television", "MI" ...
+        if _NEG_CONTRACTION.fullmatch(n):
+            # "Didn't ..." opening a sentence: a negation, not a person --
+            # true to the source only where the source negates it too
+            if not negates_this and "added_negation" not in why:
+                why.append("added_negation")
+            continue
         why.append(f"name_not_in_source:{n}")
     extra = numbers(tell) - numbers(src)
     if extra:
         why.append("number_not_in_source:" + ",".join(sorted(extra)))
     have = content_words(src) | content_words(st.artist)
-    mine = content_words(tell)
     if mine:
         covered = len(mine & have) / len(mine)
         if covered < MIN_SOURCE_COVERAGE:
             why.append(f"drifts_from_source:{covered:.2f}")
-    if NEG.search(src) and not NEG.search(tell):
+    if neg_clauses and not NEG.search(tell) and negates_this:
         # a dropped negation can invert the story; only when the telling
-        # shares the negated clause's words is it a problem -- be strict
-        neg_clause = next((c for c in re.split(r"[,;.]", src)
-                           if NEG.search(c)), "")
-        if len(content_words(neg_clause) & mine) >= 2:
-            why.append("dropped_negation")
+        # shares a negated clause's words is it a problem -- be strict, and
+        # look at EVERY negated clause, not just the first
+        why.append("dropped_negation")
     for m in SPAN.finditer(tell):
         if _norm(m.group(0)) not in _norm(src):
             why.append("date_arithmetic:" + m.group(0).lower())
@@ -485,7 +581,7 @@ def check_framing(part: str, st: Story) -> str | None:
     if m and _stem(m.group(0).lower()) not in {_stem(w) for w in
                                                _words(st.telling)}:
         return "framing_adds_event:" + m.group(0).lower()
-    if SENSITIVE.search(st.telling):
+    if story_editorial.sombre(SENSITIVE, st.telling):
         return "no_jokes_on_a_sensitive_story"
     return None
 
@@ -516,18 +612,34 @@ def restrain_exclamations(st: Story) -> None:
 
 def list_shaped(text: str) -> bool:
     """Four or more names in a row, or a long name-dense telling: harder to
-    follow by ear and where speech fails (measurably more ASR misses per
-    word than narrative tellings). Density is judged
-    only past LIST_DENSITY_MIN_WORDS: "Cold Orchard named Gullwing after a
-    ferry." is a story, not a roll call."""
-    seq = re.findall(r"(?:[A-Z][\w'’.-]*(?:\s+[A-Z][\w'’.-]*)*)"
-                     r"(?:\s*,\s*|\s+and\s+)", str(text or "") + " , ")
-    words = len(str(text or "").split())
-    caps = len(re.findall(r"\b[A-Z][a-z]+", str(text or "")))
-    return len(seq) >= 4 or (words >= LIST_DENSITY_MIN_WORDS
-                             and caps * 10 / words >= 3.5)
+    follow by ear and where speech fails (10-13 ASR misses per 100 words
+    against 0-6 for narrative tellings, Lab 2026-10-23). A row is names joined
+    only by commas and "and" ("Ada Penrose, Tomas Velk, Lio
+    Brandt, and Mara Quist"); a capitalised word before a comma elsewhere
+    ("Originally, ...", "Then, ...") is not one. Density is judged only past
+    LIST_DENSITY_MIN_WORDS: "The Harbor Lights named their debut after a ferry." is a
+    story, not a roll call -- and never in a telling with a strong story
+    signal, whose names are its characters ("Saltwater Hymns was named
+    after a lighthouse keeper's logbook"). An event with a turn is not enough: "X
+    replaced Y, until Z stepped in" is the roll call itself."""
+    text = str(text or "")
+    row = max((len(_NAME.findall(m.group(0))) for m in _NAME_ROW.finditer(text)),
+              default=0)
+    words = len(text.split())
+    caps = len(re.findall(r"\b[A-Z][a-z]+", text))
+    return row >= 4 or (words >= LIST_DENSITY_MIN_WORDS
+                        and caps * 10 / words >= 3.5
+                        and story_editorial.story_signal(text) in
+                        (None, "event_with_turn"))
 
 
+#: one name or title: capitalised words, inner "of" / "the" ("Hymns of
+#: the Harbor"), initials ("Chicago P.D."); never across a full stop
+_CAP = r"[A-Z][\w'’-]*(?:\.[\w'’-]+)*\.?"
+_NAME = re.compile(rf"['‘\"“]?(?:the\s+)?{_CAP}(?:(?<!\.)\s+(?:of\s+(?:the\s+)?|the\s+)?{_CAP})*")
+#: joined by a comma, "and" or "or" ("..., Hymns of the Harbor, and even Lantern")
+_NAME_ROW = re.compile(rf"(?:{_NAME.pattern})(?:['’\"”]?(?:\s*,\s*(?:(?:and|or)\s+)?|\s+(?:and|or)\s+)"
+                       rf"(?:(?:even|just|also)\s+)?(?:{_NAME.pattern}))+")
 LIST_DENSITY_MIN_WORDS = 20
 
 
@@ -544,7 +656,8 @@ def check(st: Story, bio: str, pack: dict[str, Any] | None = None) -> Story:
     st.proposed_setup = st.proposed_setup or st.setup
     st.proposed_payoff = st.proposed_payoff or st.payoff
     for attr in ("setup", "payoff"):
-        why = check_framing(getattr(st, attr), st)
+        why = check_framing(getattr(st, attr), st) or \
+            story_editorial.framing_verdict(attr, getattr(st, attr), st.telling)
         if why:
             st.framing_dropped.append(f"{attr}:{why}")
             setattr(st, attr, "")
@@ -564,7 +677,7 @@ def check(st: Story, bio: str, pack: dict[str, Any] | None = None) -> Story:
     if st.kind == KIND_NUGGET and not st.refusals:
         if len(st.telling.split()) > NUGGET_WORDS[1]:
             st.refusals.append("nugget_too_long")
-        elif SENSITIVE.search(st.telling):
+        elif story_editorial.sombre(SENSITIVE, st.telling):
             # a death notice is not a fun fact between two songs
             st.refusals.append("sensitive_fact_alone")
     st.ok = not st.refusals

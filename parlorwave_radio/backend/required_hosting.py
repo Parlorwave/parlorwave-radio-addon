@@ -72,6 +72,13 @@ ENRICHMENT_DECLINES = frozenset({
     "model_said_nothing",
     "thin_fact_payload", "no_hosting_payload", "no_hosting_anchor",
     "dangling_forward_reference",
+    # the renderer's own hosting test, now asked at the PLANNER
+    # (smart_dj.FAIL_HOSTING_SHORTFALL): true copy that does not host the
+    # slot and cannot be completed; the floor hosts it, as it always did
+    "hosting_shortfall",
+    # a trend or comparison about the weather the packet never supplied
+    # (smart_dj.FAIL_WEATHER_TREND): the floor states the reading instead
+    "weather_trend_claim",
     "ungrounded_claim", "ungrounded_text", "guard_rejected",
     "fact_reference_mismatch", "fact_subject_not_said",
     "fact_value_not_said", "fact_relationship_drift",
@@ -195,6 +202,44 @@ def names_music(text: str, name: str | None) -> bool:
     return smart_dj._names_in(smart_dj._norm(text), packet)
 
 
+def may_name(text: str, name: str | None) -> bool:
+    """MIGHT `text` already name this track, in a form `names_music` cannot
+    prove? The lenient twin, asked only before the STATION adds a handoff.
+
+    `names_music` errs toward "not named" (a name shorter than
+    smart_dj.ANCHOR_NAME_MIN is never matched, and the full name must
+    appear), which is the safe direction for REFUSING a draft. For ADDING
+    an introduction it is the unsafe one: "...and here's Qi." or "Cold
+    Orchard now." for The Cold Orchard would be followed by a second
+    "Up next, ..." for the same song. So a name the host may have said --
+    the whole name without a leading "The", or a short name as a whole
+    word in its own capitalization -- counts as named, so the station does
+    not introduce it again. Erring here leaves the draft as it aired before
+    the owed-next rule, never a duplicate. The floor's full ledger
+    (`unmet`) and the planner's own anchor rule keep the strict matcher."""
+    import break_packet
+    import smart_dj
+    if names_music(text, name):
+        return True
+    if not text or not name:
+        return False
+    low = smart_dj._norm(text)
+    artist, _, title = str(name).partition(" - ")
+    for part in (artist.strip(), break_packet.spoken_title(title.strip())):
+        norm = smart_dj._norm(part)
+        if not norm:
+            continue
+        bare = re.sub(r"^the ", "", norm)
+        if (bare != norm and len(bare) >= smart_dj.ANCHOR_NAME_MIN
+                and re.search(rf"(?<![a-z0-9]){re.escape(bare)}(?![a-z0-9])",
+                              low)):
+            return True
+        if len(norm) < smart_dj.ANCHOR_NAME_MIN and re.search(
+                rf"(?<![A-Za-z0-9]){re.escape(part)}(?![A-Za-z0-9])", text):
+            return True
+    return False
+
+
 def unmet(text: str, context: dict[str, Any] | None,
           max_words: int | None = None) -> list[str]:
     """Which of this slot's obligations the finished text did NOT pay.
@@ -281,6 +326,63 @@ def spoken_service(text: str, context: dict[str, Any] | None) -> set[str]:
     return heard
 
 
+def calendar_time_said(text: str, context: dict[str, Any] | None) -> bool:
+    """Did the copy say WHEN the timed entry is -- its start (any clock
+    reading of the same hour and minute) or its lead ("about 2 hours from
+    now")? An all-day entry, or a record with neither, owes only its title.
+    Asked only of copy the length backstop cut (calendar_cut): natural
+    copy the writer chose ("one more, then the airport run") is not held
+    to a clock reading."""
+    cal = (context or {}).get("calendar_event")
+    if not isinstance(cal, dict) or cal.get("all_day"):
+        return True
+    start = str(cal.get("start_time") or "").strip()
+    lead = str(cal.get("lead") or "").strip()
+    if not start and not lead:
+        return True
+    try:
+        import smart_dj
+        if lead and smart_dj._norm(lead) and \
+                smart_dj._norm(lead) in smart_dj._norm(text or ""):
+            return True
+        if start:
+            said = smart_dj.clock_tokens(text or "")
+            for hour, minute, mer in smart_dj.clock_tokens(start):
+                for h2, m2, mer2 in said:
+                    if hour == h2 and minute == m2 and \
+                            (mer is None or mer2 is None or mer == mer2):
+                        return True
+    except Exception:  # noqa: BLE001 - unjudgeable: the floor is safe
+        logger.warning("calendar time check failed (floor hosts)",
+                       exc_info=True)
+    return False
+
+
+def calendar_cut(raw: str | None, spoken: str | None, max_words: int | None,
+                 context: dict[str, Any] | None) -> bool:
+    """Did the 2xN length backstop (dj_engine._clean_spoken) cut MODEL copy
+    that owes a timed calendar entry, and take the entry's time with it?
+
+    11-17 word-limit audit, paths B and B': the cut could keep the title
+    and drop the time, the title-only anchor test then passed the copy, and
+    the band was spent on a reminder with no time -- silently. True means
+    the copy is short of the calendar and the deterministic floor hosts
+    (it says the title and the time). Copy the backstop never cut is not
+    judged here at all. Never raises (False)."""
+    try:
+        cal = (context or {}).get("calendar_event")
+        if not isinstance(cal, dict) or not max_words:
+            return False
+        words = re.sub(r"[\*_#`>\[\]]", " ", raw or "").split()
+        if len(words) <= 2 * int(max_words):
+            return False                       # the backstop did not cut
+        return not calendar_time_said(spoken or "", context)
+    except Exception:  # noqa: BLE001
+        logger.warning("calendar cut check failed (draft stands)",
+                       exc_info=True)
+        return False
+
+
 def draft_shortfall(text: str, context: dict[str, Any] | None,
                     max_words: int | None = None) -> list[str]:
     """Why this ACCEPTED draft does not get to satisfy the hosted slot.
@@ -294,7 +396,15 @@ def draft_shortfall(text: str, context: dict[str, Any] | None,
         little, 60 degrees now, so here is a change of scene, from
         Wren Hollis" is valid hosting: grounded, forward,
         and it never names the song that just ended.
-      * ONE music anchor is enough -- previous OR next.
+      * ONE music anchor keeps the draft -- previous OR next. A draft
+        anchored only on the song that ENDED is still the host's, but
+        the slot owes the listener the NEXT track the scheduler resolved
+        (an observed break recalled an earlier artist, read the clock
+        and the weather, and handed over to nothing). That is reported
+        as `NEXT`, a COMPLETABLE shortfall:
+        the station appends its own handoff and the host's words air.
+        A next track the station never resolved is never owed, so
+        nothing is invented.
 
     (The CLOCK used to be optional here too. That let Smart breaks air
     in slots that owed the time -- with no time at all, with only "this
@@ -326,8 +436,11 @@ def draft_shortfall(text: str, context: dict[str, Any] | None,
     try:
         owed = obligations(ctx, max_words)
         out: list[str] = []
-        has_ending = ENDING in owed and names_music(text, ctx.get("pre_name"))
-        has_next = NEXT in owed and names_music(text, ctx.get("post_name"))
+        # `may_name`, not `names_music`: a draft whose host may already have
+        # said the name (a short name, or one without its leading "The")
+        # is anchored -- the station must not introduce that song again
+        has_ending = ENDING in owed and may_name(text, ctx.get("pre_name"))
+        has_next = NEXT in owed and may_name(text, ctx.get("post_name"))
         track_context = ENDING in owed or NEXT in owed
         if track_context and not (has_ending or has_next):
             out.append(NO_MUSIC_ANCHOR)
@@ -336,6 +449,11 @@ def draft_shortfall(text: str, context: dict[str, Any] | None,
         if track_context and (has_ending or has_next) and not situational:
             # named the outgoing song and nothing else: a fact fragment
             out.append(NO_HOSTING_PAYLOAD)
+        if NEXT in owed and not has_next and not out:
+            # anchored on the ending only: the handoff the slot owes.
+            # (An anchor or payload shortfall above already means the
+            # same handoff, so it is not listed twice.)
+            out.append(NEXT)
         # the station's own duties, which the model does not get to skip
         if STATION_TIME in owed:
             import dj_context
@@ -373,20 +491,66 @@ def hostable(context: dict[str, Any] | None) -> bool:
 
 
 # --- complete, don't replace -------------------------------------------------
-#: The shortfalls a Smart draft may be COMPLETED for. Both are station
-#: readings the deterministic floor would state in fixed words from the same
-#: supplied values; everything else (no music anchor, no payload, a skipped
-#: calendar event, bookkeeping) still hands the slot to the floor.
-COMPLETABLE = frozenset({STATION_TIME, WEATHER})
+#: The shortfalls a Smart draft may be COMPLETED for. All three are station
+#: duties the deterministic floor would state in fixed words from the same
+#: supplied values: the clock, the weather reading, and -- since the
+#: writer/renderer contract review of 2026-10-29 -- the MUSIC ANCHOR, a
+#: handoff to the next track (or the one that ended) from the authoritative
+#: names, for a draft that hosted its reading and named no song, or (the
+#: HOSTING PAYLOAD) a grounded fact line that named the outgoing song and
+#: pointed nowhere: the same handoff, to the NEXT track, makes it hosting.
+#: Since the 2026-11-06 fix for a break that handed over to nothing, the owed
+#: NEXT track itself (a draft anchored on the ending only) is completed the
+#: same way.
+#: Everything else (a skipped calendar event, bookkeeping) still hands the
+#: slot to the floor.
+COMPLETABLE = frozenset({STATION_TIME, WEATHER, NO_MUSIC_ANCHOR,
+                         NO_HOSTING_PAYLOAD, NEXT})
+
+#: The shortfalls a handoff pays -- the MUSIC-ANCHOR class. The free-text
+#: writer path is held to this class only (dj_engine._llm_copy): its clock
+#: and weather keep their own repair-rerender contract. NO_HOSTING_PAYLOAD
+#: and NEXT already have the outgoing song in the draft, so only the NEXT
+#: track can complete them without saying that song twice.
+HANDOFF_SHORTFALLS = frozenset({NO_MUSIC_ANCHOR, NO_HOSTING_PAYLOAD, NEXT})
+_HANDOFF_SHORTFALLS = HANDOFF_SHORTFALLS
+_NEXT_ONLY_SHORTFALLS = frozenset({NO_HOSTING_PAYLOAD, NEXT})
+
+
+def _handoff_clause(ctx: dict[str, Any], next_only: bool = False,
+                    bare: bool = False) -> str | None:
+    """The floor's handoff from the authoritative names only: the next
+    track when the context holds one ("Up next, Wren Hollis with Quarry
+    Light."), else -- unless `next_only` -- the track that ended ("That was
+    ..."). `bare` names the artist alone ("Up next, Wren Hollis."), the
+    shorter shape for a draft that has spent nearly its whole budget. None
+    when no usable name is verifiable -- then nothing can anchor the
+    draft."""
+    import break_packet
+    shapes = [("post_name", "Up next, {a} with {t}.", "Up next, {a}.")]
+    if not next_only:
+        shapes.append(("pre_name", "That was {a} with {t}.", "That was {a}."))
+    for key, shape, short in shapes:
+        name = str(ctx.get(key) or "").strip()
+        if not name or not verifiable(name):
+            continue
+        artist, _, title = name.partition(" - ")
+        artist, title = artist.strip(), break_packet.spoken_title(title.strip())
+        if artist and title and not bare:
+            return shape.format(a=artist, t=title)
+        if artist:
+            return short.format(a=artist)
+    return None
 
 
 def _completion_clause(missing: list[str], ctx: dict[str, Any],
-                       draft: str = "") -> str | None:
+                       draft: str = "", bare: bool = False) -> str | None:
     """The floor's own wording for what is missing, from supplied values
     only: deterministic_writer's CLOCK ('clock.its' / 'clock.the_time_is')
     and WEATHER ('wx.outside' / 'wx.currently') shapes, joined as the
-    floor's combined templates join them. When the draft already says
-    "it's", the alternate shapes keep two sentences from opening alike."""
+    floor's combined templates join them, and the HANDOFF (_handoff_clause)
+    last, as the floor ends a break. When the draft already says "it's",
+    the alternate shapes keep two sentences from opening alike."""
     import deterministic_writer
     said_its = bool(re.search(r"\bit[\u2019']s\b", draft or "", re.I))
     clock = str(ctx.get("station_time") or "").strip()
@@ -395,20 +559,76 @@ def _completion_clause(missing: list[str], ctx: dict[str, Any],
     need_clock, need_wx = STATION_TIME in missing, WEATHER in missing
     if (need_clock and not clock) or (need_wx and not wx):
         return None
+    service = None
     if need_clock and need_wx:
-        return f"It's {clock}, and it's {wx} outside."
-    if need_clock:
-        return f"The time is {clock}." if said_its else f"It's {clock}."
-    return (f"Currently {wx}." if said_its else f"It's {wx} outside.")
+        service = f"It's {clock}, and it's {wx} outside."
+    elif need_clock:
+        service = f"The time is {clock}." if said_its else f"It's {clock}."
+    elif need_wx:
+        service = (f"Currently {wx}." if said_its else f"It's {wx} outside.")
+    if not (set(missing) & _HANDOFF_SHORTFALLS):
+        return service
+    handoff = _handoff_clause(
+        ctx, next_only=bool(set(missing) & _NEXT_ONLY_SHORTFALLS), bare=bare)
+    if not handoff:
+        return None
+    return f"{service} {handoff}" if service else handoff
+
+
+def _supplied_clock_texts(ctx: dict[str, Any]) -> list[str]:
+    """The lines the STATION supplied that may carry a clock of their own:
+    the riding announcement, the forecast (an overnight low "around 8 PM"),
+    the daylight line and the calendar entry's start. A clock from one of
+    them is the station's reading, not a rival time check (Lab 10-30 C5)."""
+    cal = ctx.get("calendar_event") if isinstance(
+        ctx.get("calendar_event"), dict) else {}
+    return [str(t) for t in (announcement_message(ctx),
+                             ctx.get("current_weather"),
+                             ctx.get("daylight_line"),
+                             cal.get("start_time"), cal.get("lead"))
+            if t]
+
+
+def _bare_station_clock(text: str, clock: str) -> tuple[int, int] | None:
+    """The span of the ONE clock in `text` that states the station's hour
+    and minute without a meridiem ("One forty on the station clock", "two
+    oh eight"), else None.
+
+    The planner accepts such a clock as the supplied one; the renderer does
+    not count it paid (a meridiem-less clock is no verified delivery), and
+    the completion then refused to add the time beside it. Three detectors,
+    three verdicts on one draft (Lab 2026-11-08, F4: two observed breaks
+    floored). It is the right minute, so the station restates it in
+    its own form in place -- the listener hears one clock, the supplied
+    one. Whether a bare clock alone pays the time stays the Owner's (O3):
+    this changes what airs only by adding the meridiem."""
+    import smart_dj
+    station = smart_dj.clock_tokens(clock)
+    if len(station) != 1:
+        return None
+    hour, minute, _ = station[0]
+    spans: list[tuple[int, int]] = []
+    for rx in (smart_dj._CLOCK_TOKEN_RE, smart_dj._SPELLED_CLOCK_RE):
+        for m in rx.finditer(text or ""):
+            if m.end() <= m.start():
+                continue
+            seen = smart_dj.clock_tokens(m.group(0))
+            # the spelled pattern runs on over the space before a meridiem
+            end = m.start() + len(m.group(0).rstrip())
+            if seen == [(hour, minute, None)] and not any(
+                    a < end and m.start() < b for a, b in spans):
+                spans.append((m.start(), end))
+    return spans[0] if len(spans) == 1 else None
 
 
 def complete_service(text: str, missing: list[str],
                      context: dict[str, Any] | None,
-                     max_words: int | None = None
+                     max_words: int | None = None,
+                     scope: frozenset[str] | None = None
                      ) -> tuple[str | None, dict[str, Any]]:
-    """An otherwise valid Smart draft that skipped ONLY a due clock and/or
-    due weather, completed with the floor's authoritative wording -- or
-    (None, why) when it cannot be done safely.
+    """An otherwise valid Smart draft that skipped ONLY a due clock, due
+    weather and/or the music anchor (a handoff), completed with the floor's
+    authoritative wording -- or (None, why) when it cannot be done safely.
 
     WHY. A shortfall used to hand the whole slot to the floor, and that
     threw away good drafts (a career-span line such as "Cold Orchard
@@ -428,8 +648,10 @@ def complete_service(text: str, missing: list[str],
         Orchard."), otherwise at the end;
       * the whole stays inside the word budget;
       * and the completed text must have NO shortfall at all, judged by the
-        same `draft_shortfall` that refused the draft. The caller re-runs
-        the authority guard on it as well.
+        same `draft_shortfall` that refused the draft -- within `scope`
+        when the caller judges only one class of shortfall (the free-text
+        path and HANDOFF_SHORTFALLS). The caller re-runs the authority
+        guard on it as well.
     Never raises."""
     ctx = context or {}
     info: dict[str, Any] = {"missing": list(missing or [])}
@@ -441,29 +663,76 @@ def complete_service(text: str, missing: list[str],
         if not clause:
             return None, {**info, "refused": "no_supplied_value"}
         if STATION_TIME in missing:
-            # a clock in the draft might be a wrong time check; the riding
-            # announcement's own times are not (they are the message)
-            own = set(smart_dj.clock_tokens(announcement_message(ctx) or ""))
-            if [c for c in smart_dj.clock_tokens(text) if c not in own]:
-                return None, {**info, "refused": "draft_states_a_clock"}
+            # a clock in the draft might be a wrong time check; the times the
+            # station itself supplied -- the riding announcement's, the
+            # forecast's, the calendar entry's -- are not (C5)
+            own: set = set()
+            for line in _supplied_clock_texts(ctx):
+                own.update(smart_dj.clock_tokens(line))
+            rivals = [c for c in smart_dj.clock_tokens(text) if c not in own]
+            if rivals:
+                clock = str(ctx.get("station_time") or "").strip()
+                span = _bare_station_clock(text, clock) if clock else None
+                if span is None or len(rivals) != 1:
+                    return None, {**info, "refused": "draft_states_a_clock"}
+                # the right minute said without a meridiem (F4): restated
+                # in the station's form, where the host said it
+                text = text[:span[0]] + clock + text[span[1]:]
+                info["clock_restated"] = clock
+                missing = [m for m in missing if m != STATION_TIME]
+                if not missing:
+                    still = draft_shortfall(text, ctx, max_words)
+                    if scope is not None:
+                        still = [s for s in still if s in scope]
+                    if still:
+                        return None, {**info, "refused": "still_short",
+                                      "still": still}
+                    return text, {**info, "clause": None,
+                                  "position": "in_place"}
+                clause = _completion_clause(list(missing), ctx, text)
+                if not clause:
+                    return None, {**info, "refused": "no_supplied_value"}
         if WEATHER in missing and smart_dj._RECENT_TEMP_RE.search(text):
             return None, {**info, "refused": "draft_states_a_reading"}
-        sentences = [s for s in smart_dj._SENTENCE_SPLIT_RE.split(
-            (text or "").strip()) if s]
-        position = "end"
-        if (len(sentences) > 1
-                and names_music(sentences[-1], ctx.get("post_name"))):
-            sentences.insert(len(sentences) - 1, clause)
-            position = "before_handoff"
-        else:
+        if NO_MUSIC_ANCHOR in missing and (
+                names_music(text, ctx.get("pre_name"))
+                or may_name(text, ctx.get("post_name"))):
+            # a draft that names a track has an anchor; "missing" was wrong
+            # (and one that may already name the next track must not have
+            # it introduced a second time)
+            return None, {**info, "refused": "draft_names_a_track"}
+        if (set(missing) & _NEXT_ONLY_SHORTFALLS) and \
+                may_name(text, ctx.get("post_name")):
+            # it already points at the next track; "missing" was wrong
+            return None, {**info, "refused": "draft_names_a_track"}
+
+        def _join(clause: str) -> tuple[str, str]:
+            sentences = [s for s in smart_dj._SENTENCE_SPLIT_RE.split(
+                (text or "").strip()) if s]
+            if (len(sentences) > 1
+                    and names_music(sentences[-1], ctx.get("post_name"))):
+                sentences.insert(len(sentences) - 1, clause)
+                return " ".join(sentences), "before_handoff"
             last = sentences[-1] if sentences else ""
             if last and last[-1] not in ".!?…'\"’”":
                 sentences[-1] = last + "."
             sentences.append(clause)
-        out = " ".join(sentences)
+            return " ".join(sentences), "end"
+
+        out, position = _join(clause)
         if max_words and len(out.split()) > int(max_words):
-            return None, {**info, "refused": "over_budget"}
+            # a draft that spent nearly its whole budget still gets the
+            # handoff, in the artist-only shape, before the floor takes it
+            shorter = (_completion_clause(list(missing), ctx, text, bare=True)
+                       if set(missing) & _HANDOFF_SHORTFALLS else None)
+            if shorter and shorter != clause:
+                clause = shorter
+                out, position = _join(clause)
+            if len(out.split()) > int(max_words):
+                return None, {**info, "refused": "over_budget"}
         still = draft_shortfall(out, ctx, max_words)
+        if scope is not None:
+            still = [s for s in still if s in scope]
         if still:
             return None, {**info, "refused": "still_short", "still": still}
         return out, {**info, "clause": clause, "position": position}

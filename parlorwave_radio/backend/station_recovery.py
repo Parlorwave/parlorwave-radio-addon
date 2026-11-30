@@ -72,6 +72,13 @@ READ_PAGE = 500
 #: are unchanged.
 PROOF_HISTORY = 40
 
+#: The pre-write anchor of an append onto an EMPTY queue (a station starting
+#: the house speaker from silence): there is no item to anchor on, so the
+#: proof is the queue's own start -- its first items are exactly the batch.
+#: A build that does not know this marker finds no such item and answers
+#: UNPROVEN, never a verdict.
+EMPTY_QUEUE_ANCHOR = "<empty-queue>"
+
 #: How long a preparation or a pending refill batch may stay GENUINELY
 #: UNPROVEN -- read, and judged neither landed nor not-landed -- before it
 #: is given up. Without a bound, a start whose pre-write anchor left
@@ -345,6 +352,19 @@ def _uri_of(item: dict[str, Any]) -> str:
     return str(media.get("uri") or "") if isinstance(media, dict) else ""
 
 
+def _from_queue_start(evidence: dict[str, Any]
+                      ) -> list[dict[str, Any]] | None:
+    """The ordered queue when it is read from its very first item, else
+    None: the head's absolute index (current_index) must equal the history
+    read behind it, so nothing earlier can be out of view."""
+    cur = (evidence.get("state") or {}).get("current_index")
+    if not isinstance(cur, int) or isinstance(cur, bool):
+        return None
+    if cur != len(evidence.get("history") or ()):
+        return None
+    return ordered_queue(evidence)
+
+
 def classify_append(batch: dict[str, Any], evidence: dict[str, Any]
                     ) -> tuple[str, str]:
     """(verdict, reason) for one pending refill batch. PURE.
@@ -381,6 +401,15 @@ def classify_append(batch: dict[str, Any], evidence: dict[str, Any]
     anchor = str(batch.get("pre_tail_queue_item_id") or "")
     if not anchor:
         return UNPROVEN, "no_pre_write_anchor"
+    if anchor == EMPTY_QUEUE_ANCHOR:
+        run = _from_queue_start(evidence)
+        if run is None:
+            return UNPROVEN, "queue_start_not_in_view"
+        if [_uri_of(it) for it in run[:len(intended)]] == intended:
+            extra = len(run) - len(intended)
+            return LANDED, ("empty_queue_run" if extra == 0
+                            else f"empty_queue_run_with_{extra}_later_items")
+        return UNPROVEN, "queue_start_does_not_match_intended_batch"
 
     items = ordered_queue(evidence)
     position = next((i for i, it in enumerate(items)
@@ -411,8 +440,10 @@ def appended_items(batch: dict[str, Any], evidence: dict[str, Any]
     these safely distinguishable from a listener's own copy of the same
     song."""
     intended = [str(u) for u in (batch.get("intended_uris") or [])]
-    items = ordered_queue(evidence)
     anchor = str(batch.get("pre_tail_queue_item_id") or "")
+    if anchor == EMPTY_QUEUE_ANCHOR:
+        return list((_from_queue_start(evidence) or [])[:len(intended)])
+    items = ordered_queue(evidence)
     position = next((i for i, it in enumerate(items)
                      if it.get("queue_item_id") == anchor), None)
     if position is None:
@@ -460,6 +491,31 @@ def recover_pass_serialized(*, now=None, db_path=None) -> dict[str, Any]:
                 "skipped": "station_mutation_in_flight"}
 
 
+def _empty_start_never_landed(station: dict[str, Any], queue_id: str,
+                              state_fn, now, db_path) -> bool:
+    """Fail a Station Programmer preparation whose claim was onto an EMPTY
+    queue that still has no items. True when it did; any doubt is False."""
+    if not station_store.is_programmer(station):
+        return False
+    batch = station_store.get_pending_batch(station["station_id"],
+                                            db_path=db_path)
+    if not batch or batch.get("pre_tail_queue_item_id") != EMPTY_QUEUE_ANCHOR:
+        return False
+    try:
+        state = (state_fn or ma_queue.queue_state)(queue_id)
+    except Exception:  # noqa: BLE001 - unreadable is not a verdict
+        return False
+    if (state or {}).get("items") != 0:
+        return False
+    station_store.resolve_batch(batch["batch_id"], station_store.NOT_LANDED,
+                                resolution="queue_still_empty", now=now,
+                                db_path=db_path)
+    station_store.fail_prepared_station(station["station_id"],
+                                        reason="runway_not_landed", now=now,
+                                        db_path=db_path)
+    return True
+
+
 def recover_pass(*, now=None, db_path=None, state_fn=None, future_fn=None
                  ) -> dict[str, Any]:
     """Reconcile a stranded `preparing` station. Safe to call repeatedly.
@@ -492,6 +548,12 @@ def recover_pass(*, now=None, db_path=None, state_fn=None, future_fn=None
         return result
     evidence = read_queue_evidence(queue_id, state_fn=state_fn,
                                    future_fn=future_fn)
+    if evidence is None and _empty_start_never_landed(station, queue_id,
+                                                      state_fn, now, db_path):
+        # A start from silence whose queue is still provably empty: its
+        # append never landed (an empty queue reads as no evidence at all).
+        result["verdict"] = NOT_LANDED
+        return result
     if evidence is None:
         result["verdict"] = UNPROVEN
         return result

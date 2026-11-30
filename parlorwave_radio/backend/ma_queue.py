@@ -87,6 +87,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -97,6 +98,9 @@ import config as _config
 _cfg = _config.current()
 MA_URL = _cfg.ma_url
 MA_TIMEOUT_S = float(os.environ.get("MUSIC_ASSISTANT_TIMEOUT_S", "5"))
+#: play_index holds its answer until the player confirms PLAYING (MA 2.10:
+#: PLAYBACK_START_TIMEOUT 5 s), so that one command is given longer.
+PLAY_TIMEOUT_S = max(15.0, MA_TIMEOUT_S)
 MA_TOKEN_FILE = _cfg.ma_token_file
 MA_TOKEN = _cfg.ma_token_env
 
@@ -180,9 +184,12 @@ def _token() -> str:
     return ""
 
 
-def _api(command: str, args: dict[str, Any] | None = None) -> Any:
+def _api(command: str, args: dict[str, Any] | None = None,
+         timeout: float | None = None) -> Any:
     """One MA server API call: POST {MA_URL}/api with the command in the
-    body (the live-verified 2.9.11 contract). Small, synchronous, bounded."""
+    body (the live-verified 2.9.11 contract). Small, synchronous, bounded.
+    ``timeout`` overrides MA_TIMEOUT_S for a command MA answers only when it
+    is done (players/cmd/play_announcement returns after the restore)."""
     body = json.dumps({"command": command, "args": args or {}}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     token = _token()
@@ -191,7 +198,11 @@ def _api(command: str, args: dict[str, Any] | None = None) -> Any:
     req = urllib.request.Request(f"{MA_URL}/api", data=body,
                                  headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=MA_TIMEOUT_S) as resp:
+        # An explicit timeout (play_announcement answers only after MA's
+        # restore) wins; otherwise play_index keeps its own longer bound.
+        with urllib.request.urlopen(req, timeout=timeout or (
+                PLAY_TIMEOUT_S if command == "player_queues/play_index"
+                else MA_TIMEOUT_S)) as resp:
             return json.load(resp)
     except Exception as exc:  # noqa: BLE001 - single boundary, single meaning
         raise MAQueueError(f"MA {command} failed: {exc}") from exc
@@ -235,12 +246,25 @@ def probe(timeout: float | None = None) -> dict[str, Any]:
 # ONE place decides how a finite FOREIGN HTTP item is referenced when enqueued.
 # MA 2.11+ silently DROPS a bare http URL passed to play_media and requires
 # `builtin://track/<url>` (proven against MA 2.11); 2.10.x accepts
-# the bare URL. Detected once from /info,
-# cached, and pinned by tests. Detection failure falls back to the 2.10.x
-# bare-URL form, so an unreachable probe can never alter production behaviour.
+# the bare URL. Detected from /info, cached for MA_VERSION_TTL_S, and pinned
+# by tests. A version never known falls back to the 2.10.x bare-URL form, so
+# an unreachable probe can never alter production behaviour.
 
+#: The last version /info answered with (last-known-good), or None.
 _MA_VERSION: tuple[int, int] | None = None
-_MA_VERSION_PROBED = False
+#: An UNANSWERED probe is asked again, but no more often than this: often
+#: enough that the first break after Music Assistant finishes starting is
+#: wrapped right, rarely enough that a server that never answers /info is
+#: not asked on every enqueue.
+MA_VERSION_RETRY_S = 30.0
+#: A KNOWN version is read again after this long, so a Music Assistant
+#: upgraded (2.10 -> 2.11) under a running backend is seen within ten
+#: minutes rather than at the next restart -- the same interval the server
+#: identity rides (IDENTITY_TTL_S). At most one /info per ten minutes, and
+#: only when a foreign reference is being built.
+MA_VERSION_TTL_S = 600.0
+#: time.monotonic() before which /info is not read for the version again.
+_MA_VERSION_NEXT_AT = 0.0
 
 
 def _probe_server_version() -> tuple[int, int] | None:
@@ -256,27 +280,84 @@ def _probe_server_version() -> tuple[int, int] | None:
 
 
 def ma_server_version() -> tuple[int, int] | None:
-    """(major, minor) of the connected MA server, probed once from /info and
-    cached; None when undeterminable."""
-    global _MA_VERSION, _MA_VERSION_PROBED
-    if not _MA_VERSION_PROBED:
-        _MA_VERSION = _probe_server_version()
-        _MA_VERSION_PROBED = True
-    return _MA_VERSION
+    """(major, minor) of the connected MA server, probed from /info;
+    None while it has never been determinable.
+
+    An unanswered probe is never cached (F-02-06). When both add-ons start
+    together after a reboot, the first probe can meet a Music Assistant
+    that is not up yet; caching that None sent every break and bulletin
+    for the life of the process as a bare URL, which MA 2.11+ silently
+    drops. Unknown is asked again after MA_VERSION_RETRY_S, and until then
+    stays the 2.10.x bare-URL form, exactly as before.
+
+    A KNOWN version is trusted for MA_VERSION_TTL_S and then read again
+    (A5-03 closeout): before, it was never re-read, so an upgrade to 2.11
+    under a running backend kept every reference bare until a restart. A
+    refresh that gets no answer is a transient, not news: the
+    last-known-good version stays in force and the refresh is retried
+    after MA_VERSION_RETRY_S, so an outage never flips the reference form
+    and never turns into a probe per enqueue."""
+    global _MA_VERSION, _MA_VERSION_NEXT_AT
+    if time.monotonic() < _MA_VERSION_NEXT_AT:
+        return _MA_VERSION
+    version = _probe_server_version()
+    if version is None:
+        _MA_VERSION_NEXT_AT = time.monotonic() + MA_VERSION_RETRY_S
+        return _MA_VERSION
+    _MA_VERSION = version
+    _MA_VERSION_NEXT_AT = time.monotonic() + MA_VERSION_TTL_S
+    return version
+
+
+#: How long the server identity is trusted before /info is read again: an
+#: upgrade or a replaced server shows within this (queue_compat).
+IDENTITY_TTL_S = 600.0
+_MA_IDENTITY: dict[str, str] | None = None
+_MA_IDENTITY_AT = 0.0
+
+
+def ma_server_identity() -> dict[str, str] | None:
+    """{server_id, server_version} of the connected MA from /info, cached
+    for IDENTITY_TTL_S; None when it cannot be read (not cached, so the
+    next ask tries again). READ ONLY."""
+    global _MA_IDENTITY, _MA_IDENTITY_AT
+    now = time.monotonic()
+    if _MA_IDENTITY is not None and now - _MA_IDENTITY_AT < IDENTITY_TTL_S:
+        return _MA_IDENTITY
+    try:
+        req = urllib.request.Request(f"{MA_URL}/info", method="GET")
+        with urllib.request.urlopen(req, timeout=MA_TIMEOUT_S) as resp:
+            info = json.load(resp)
+        ident = {"server_id": str(info.get("server_id") or ""),
+                 "server_version": str(info.get("server_version") or "")}
+    except Exception:  # noqa: BLE001 - unknown is unknown
+        return None
+    if not ident["server_id"] or not ident["server_version"]:
+        return None
+    _MA_IDENTITY, _MA_IDENTITY_AT = ident, now
+    return ident
+
+
+def set_ma_identity_for_test(identity: dict[str, str] | None) -> None:
+    """Pin the server identity (tests only); None forgets it."""
+    global _MA_IDENTITY, _MA_IDENTITY_AT
+    _MA_IDENTITY = identity
+    _MA_IDENTITY_AT = time.monotonic() if identity else 0.0
 
 
 def set_ma_version_for_test(version: tuple[int, int] | None) -> None:
-    """Pin the detected MA version (tests only)."""
-    global _MA_VERSION, _MA_VERSION_PROBED
+    """Pin the detected MA version (tests only), None included: a pinned
+    version is never read again, however long the test runs."""
+    global _MA_VERSION, _MA_VERSION_NEXT_AT
     _MA_VERSION = version
-    _MA_VERSION_PROBED = True
+    _MA_VERSION_NEXT_AT = float("inf")
 
 
 def reset_ma_version_cache() -> None:
     """Forget the probed version so the next read re-detects (tests only)."""
-    global _MA_VERSION, _MA_VERSION_PROBED
+    global _MA_VERSION, _MA_VERSION_NEXT_AT
     _MA_VERSION = None
-    _MA_VERSION_PROBED = False
+    _MA_VERSION_NEXT_AT = 0.0
 
 
 def foreign_media_requires_builtin_wrapper() -> bool:
@@ -308,6 +389,30 @@ def foreign_media_ref(url: str) -> str:
 #: provider falls back to its own tag test (ParlorWave audio is tagged, so:
 #: a track, the old behaviour).
 SOUND_EFFECT_PREFIX = "builtin://sound_effect/"
+
+#: The same program audio named explicitly as a TRACK. The one reference a
+#: DYNAMIC queue (an Endless Mix, an Infinite Mix: MA's managed pool) takes
+#: literally: MA 2.10.0 through 2.11 dev insert a play-next item as-is only
+#: when it is a TRACK (queue_loader `plays_next_track`). Anything else added
+#: next to a dynamic queue becomes a new pool SOURCE, and the new source
+#: rebuilds the whole upcoming tail (`_enter_dynamic_mode`, which keeps only
+#: the committed track). A sound effect resolves to no tracks, so the
+#: rebuild drops it and the call still succeeds: an observed
+#: Endless Mix lost every break and an hourly News that way. Explicit, not
+#: the bare URL, because MA's builtin provider makes an UNTAGGED bare URL a
+#: sound effect too (parse_item `_has_music_tags`), and ParlorWave's ID3
+#: tagging is best effort.
+TRACK_PREFIX = "builtin://track/"
+
+
+def as_track_ref(ref: str) -> str:
+    """`ref` (a sound-effect or bare program reference) as an explicit
+    builtin track reference; any other builtin:// reference is unchanged."""
+    if ref.startswith(SOUND_EFFECT_PREFIX):
+        ref = ref[len(SOUND_EFFECT_PREFIX):]
+    if ref.startswith(("http://", "https://")):
+        return TRACK_PREFIX + ref
+    return ref
 
 
 def program_media_ref(url: str, as_sound_effect: bool | None = None) -> str:
@@ -363,6 +468,7 @@ def _item_brief(item: Any) -> dict[str, Any] | None:
     media = item.get("media_item") if isinstance(item.get("media_item"),
                                                   dict) else {}
     album = media.get("album") if isinstance(media.get("album"), dict) else {}
+    artists = [a for a in (media.get("artists") or []) if isinstance(a, dict)]
     return {
         "name": item.get("name"),
         "uri": media.get("uri"),
@@ -374,7 +480,38 @@ def _item_brief(item: Any) -> dict[str, Any] | None:
         # or filename parsing; absent for program items and some providers.
         "album_uri": album.get("uri"),
         "track_number": media.get("track_number"),
+        # The album as Music Assistant names it, and its library item when
+        # the uri says it is one: talk mode's album identity on an install
+        # with no local catalog (Lab Alpha 5 candidate acceptance
+        # 2026-11-04, W1: album descriptions were cached and never spoken).
+        "album_name": album.get("name"),
+        "album_item": library_item(album.get("uri"), "album"),
+        # The album's own artists as library items (None for a provider-only
+        # one) and its type: who the MAIN artist of a multi-artist track is,
+        # since MA keeps no credit order (Lab Talk Knowledge V1 acceptance
+        # 2026-11-05, F1). A listing's album mapping carries no artists.
+        "album_artist_items": [library_item(a.get("uri"), "artist")
+                               for a in (album.get("artists") or []) if isinstance(a, dict)],
+        "album_type": album.get("album_type"),
+        # The track's artists as Music Assistant credits them, in order, and
+        # their library items (None for a provider-only artist): talk mode's
+        # artist identity. The queue name joins them ("A/B - Title"), which
+        # names no single library artist (Lab talk knowledge reality
+        # 2026-11-05, E1).
+        "artist_names": [str(a.get("name") or "") for a in artists],
+        "artist_items": [library_item(a.get("uri"), "artist") for a in artists],
+        "track_item": library_item(media.get("uri"), "track"),
     }
+
+
+def library_item(uri: Any, kind: str) -> str | None:
+    """'library://album/42' -> '42'. A provider's own uri, or none, -> None:
+    a provider item id is not a library item id and must never be looked
+    up as one."""
+    prefix = f"library://{kind}/"
+    if isinstance(uri, str) and uri.startswith(prefix):
+        return uri[len(prefix):] or None
+    return None
 
 
 def queue_state(queue_id: str) -> dict[str, Any]:
@@ -474,6 +611,44 @@ def queue_autoplay(queue_id: str) -> bool | None:
     return _autoplay_flag(queue)
 
 
+def player_flow_mode(player_id: str) -> bool | None:
+    """The player's CONFIGURED Flow Mode (READ ONLY) via `config/players/get`.
+
+    Not the queue's `flow_mode`: MA 2.10 resets that to False at every
+    play_index and sets it True only once a receiver pulls the Flow stream,
+    so an idle queue -- after an MA restart above all -- reads False on a
+    player configured for Flow Mode. This is the setting itself.
+
+    Returns True/False, or None when the config does not report the entry.
+    Raises MAQueueError when the config cannot be read at all."""
+    if not player_id:
+        raise MAQueueError("no player_id")
+    conf = _api("config/players/get", {"player_id": player_id})
+    if not isinstance(conf, dict):
+        raise MAQueueError(f"player config not found: {player_id}")
+    values = conf.get("values")
+    entry = values.get("flow_mode") if isinstance(values, dict) else None
+    value = entry.get("value") if isinstance(entry, dict) else None
+    return value if isinstance(value, bool) else None
+
+
+def play_queue_item(queue_id: str, queue_item_id: str) -> None:
+    """Start playback at ONE queue item, by its id: `player_queues/play_index`.
+
+    The Station Programmer's one transport write (beside queue_recovery's
+    play_queue_index and the Pandora handoff's start_station), and only for
+    a station that starts the house speaker from silence
+    (station_live._start_from_silence): the station's own
+    songs are appended first (`add` never starts playback), proven by
+    reading the queue back, and then the first of them is played. Nothing
+    is skipped, cleared or replaced. No retry: the caller reads the queue
+    back and believes only what it shows."""
+    if not queue_id or not queue_item_id:
+        raise MAQueueError("no queue_id or queue_item_id")
+    _api("player_queues/play_index",
+         {"queue_id": queue_id, "index": str(queue_item_id)})
+
+
 def set_queue_autoplay(queue_id: str, enabled: bool) -> None:
     """Set ONE queue's Autoplay flag: `player_queues/autoplay`.
 
@@ -560,6 +735,9 @@ def player_topology() -> list[dict[str, Any]]:
                         else None),
             "synced_to": p.get("synced_to") or None,
             "active_group": p.get("active_group") or None,
+            # What the speaker is playing from: its own queue reports its own
+            # player_id; a Cast app or another source reports something else.
+            "active_source": p.get("active_source") or None,
             "group_childs": [str(c) for c in (childs or []) if c],
         })
     return out
@@ -988,17 +1166,68 @@ def insert_next_many(queue_id: str, urls: list[str]) -> None:
     untouched music, exactly like a failed break enqueue."""
     if not queue_id or not urls:
         raise MAQueueError("queue_id and urls required")
+    import media_ref
+    import settings
+    program = [u for u in urls if media_ref.programming_ref(u)[0]]
+    st: dict[str, Any] | None = None
+    if program:
+        # THE LAST DOOR (queue_compat): ParlorWave's audio never reaches a
+        # dynamic queue that would rebuild the listener's upcoming songs
+        # around it. Raised before any call, so the caller reads it as
+        # never delivered (enqueue_never_delivered) and nothing is spent.
+        st = queue_state(queue_id)
+        import queue_compat
+        refused = queue_compat.blocks(st, queue_id)
+        if refused:
+            raise MAQueueError(refused)
+    dynamic = st is not None and st.get("is_dynamic") is True
     # Foreign HTTP media is referenced per the connected MA version: bare on
     # 2.10.x, builtin://track/<url> on 2.11+;
-    # our own program audio as a sound effect when the prototype is on.
-    media = [program_media_ref(u) for u in urls]
+    # our own program audio as a sound effect when the prototype is on, and
+    # always on a dynamic queue past the door: a bare URL there is a track
+    # (MA's builtin provider reads a tagged file as music) and is indexed.
+    media = [program_media_ref(u, as_sound_effect=True if dynamic else None)
+             for u in urls]
+    track_switch = dynamic and settings.program_audio_track_on_dynamic()
+    if dynamic and not track_switch and any(
+            media_ref.programming_ref(u)[0] and not m.startswith(SOUND_EFFECT_PREFIX)
+            for u, m in zip(urls, media)):
+        # An unlevelled clip comes back as a track (program_media_ref).
+        raise MAQueueError("program_audio_not_sound_effect_on_dynamic")
     if any(m.startswith(SOUND_EFFECT_PREFIX) for m in media):
-        refuse_program_tail(queue_id)
-    _api("player_queues/play_media", {
-        "queue_id": queue_id,
-        "media": media,
-        "option": "next",
-    })
+        # One read serves both questions a sound effect raises.
+        st = st or queue_state(queue_id)
+        if track_switch:
+            # A dynamic queue drops a sound effect inserted next and rebuilds
+            # its upcoming songs (TRACK_PREFIX); only a track stays where it
+            # is put. Its refill is MA's managed pool, never Autoplay's
+            # enqueued seeds. The cost is MA's analysis: a track is indexed
+            # by Sonic Similarity and recommended back as music, hence the
+            # setting (settings.program_audio_track_on_dynamic, off).
+            media = [as_track_ref(m) if m.startswith(SOUND_EFFECT_PREFIX)
+                     else m for m in media]
+        else:
+            # Past queue_compat's door on a dynamic queue (an MA said to keep
+            # sound effects there), or a linear queue: the sound effect, and
+            # the caller's read-back says whether it stayed.
+            refuse_program_tail(queue_id, state_fn=lambda _q: st)
+    try:
+        _api("player_queues/play_media", {
+            "queue_id": queue_id,
+            "media": media,
+            "option": "next",
+        })
+    except MAQueueError as exc:
+        if dynamic and not track_switch and \
+                isinstance(exc.__cause__, urllib.error.HTTPError):
+            # MA ANSWERED with an error for a sound effect sent next on a
+            # dynamic queue: an MA without the fix rebuilds the upcoming
+            # songs and then finds nothing to play (Lab 2026-11-08, 2.10.9:
+            # "No playable items found"). No read-back follows an error, so
+            # this is where the server is learned to drop them.
+            import queue_compat
+            queue_compat.learn(st, False)
+        raise
 
 
 def play_queue_index(queue_id: str, index: int) -> None:

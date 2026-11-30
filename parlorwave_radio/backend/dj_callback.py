@@ -125,6 +125,10 @@ SUPPRESS_CADENCE = "cadence"
 #: relationship type this module has no sentence for). A reason the
 #: listener cannot hear is not a reason.
 SUPPRESS_UNSPEAKABLE = "relationship_unspeakable"
+#: The break is hosted by a prepared music story: an earlier-session line
+#: glued in front of it is a second, unrelated story (a callback about one
+#: act before a story about another).
+SUPPRESS_STORY_BREAK = "story_break"
 #: the relationship (or title link) this candidate would state aired
 #: inside dj_context.CALLBACK_COOLDOWN_HOURS
 SUPPRESS_RECENTLY_TOLD = "relationship_recently_told"

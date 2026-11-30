@@ -117,6 +117,24 @@ PROGRAM_POLL_LEAD_S = 15.0
 # observer closes -- so 'gone' borrows the off semantics with a debounce.
 IDLE_DEBOUNCE_S = 120.0
 GONE_DEBOUNCE_S = 30.0
+#: AN EMPTIED QUEUE HAS NOTHING TO RESUME (Lab 5930afc F10, Owner L4). An
+#: idle queue may be a gap between songs, a stop the listener will undo
+#: with Play, or Music Assistant restarting -- hence the two-minute idle
+#: debounce, and a listening session that outlives it (the 20-minute idle
+#: window). An idle queue holding NO items is none of those: whoever
+#: stopped and cleared it, there is nothing left to resume, so the
+#: listening episode is over -- and, since NMD-01, a station on that queue
+#: with it. So it is CONFIRMED, not glimpsed: empty for this long. Music
+#: Assistant empties a queue itself on the way to new music: a REPLACE of a
+#: dynamic source ("Start radio", a radio playlist) truncates the queue to
+#: nothing and only then waits on the provider for the pool (MA 2.10.9
+#: queue_loader._enter_dynamic_mode), seconds on a slow provider, with a
+#: stopped queue still idle meanwhile (Dev's review of L4: 6-15 s is
+#: plausible; 5 s, one poll, was too short). The Request Line does not wait
+#: for this: it reads "idle and empty" itself (mix_api._idle_fallback). A
+#: pause is `paused`, an announcement leaves the queue's items where they
+#: were, and an unreadable queue is `missing`: none of them is this.
+EMPTY_DEBOUNCE_S = 30.0
 #: How long the player must have been QUIET (not playing: paused, idle,
 #: off, gone, missing, or the queue unreadable) before resuming counts as a
 #: recovery that asks hygiene to look. Shorter than the 30-minute ready/
@@ -416,11 +434,22 @@ class EventSynthesizer:
         # to end the session it owns.
         self.grounded = False
         self._absent_iid: Any = None
+        # an idle queue seen holding no items (EMPTY_DEBOUNCE_S)
+        self._empty_since: float | None = None
+        self._empty_sent = False
 
     # -- helpers --------------------------------------------------------
     @staticmethod
     def _iid(snap: dict[str, Any] | None) -> Any:
         return ((snap or {}).get("item") or {}).get("queue_item_id")
+
+    @staticmethod
+    def _emptied(snap: dict[str, Any]) -> bool:
+        """Music Assistant reports this queue holding NO items: an integer
+        zero. Unknown (None), or anything else, is not evidence."""
+        items = snap.get("items")
+        return isinstance(items, int) and not isinstance(items, bool) \
+            and items == 0
 
     def _track_start(self, prev, cur):
         prev_pos, prev_dur = (None, None)
@@ -495,6 +524,27 @@ class EventSynthesizer:
         if state == "idle":
             if self._idle_since is None:
                 self._idle_since = cur["at"]
+            # --- emptied: idle AND holding nothing, so nothing can resume
+            # (EMPTY_DEBOUNCE_S). Terminal, like a vanished player: 'stop',
+            # marked queue_empty so the lifecycle ends the session it owns
+            # instead of waiting out the 20-minute idle window -- the
+            # session the Request Line and "Station playing on" read as
+            # music still playing (Lab 5930afc F10). The idle event it
+            # replaces would add nothing after it.
+            if self._emptied(cur):
+                if self._empty_since is None:
+                    self._empty_since = cur["at"]
+                if (not self._empty_sent and (self.seen_live or self.grounded)
+                        and cur["at"] - self._empty_since >= EMPTY_DEBOUNCE_S):
+                    self._empty_sent = self._idle_sent = True
+                    pos, dur = self._frozen
+                    events.append({"kind": "stop", "payload": {
+                        "queue_id": cur["queue_id"],
+                        "position": pos, "duration": dur,
+                        "queue_empty": True}})
+                    return events
+            else:
+                self._empty_since, self._empty_sent = None, False
             if (not self._idle_sent and self.seen_live
                     and cur["at"] - self._idle_since >= IDLE_DEBOUNCE_S):
                 self._idle_sent = True
@@ -504,6 +554,7 @@ class EventSynthesizer:
                     "position": pos, "duration": dur}})
             return events
         self._idle_since, self._idle_sent = None, False
+        self._empty_since, self._empty_sent = None, False
 
         item_changed = (self._iid(cur) is not None
                         and self._iid(cur) != self._iid(prev))

@@ -34,10 +34,26 @@ WHAT IT MAY WRITE TO MUSIC ASSISTANT, and nothing else:
     a station switch, ONLY for the OLD station's own not-yet-buffered music,
     proven by the ownership witness recorded when it was appended;
   * the target queue's Autoplay flag set false (queue_ownership): Parlorwave,
-    not MA Autoplay, owns refill.
-There is no transport command anywhere in this module: no play, pause, stop,
-skip, seek or index jump. Starting a station needs music already playing (or
-paused) on the target; the station takes over after the current song.
+    not MA Autoplay, owns refill;
+  * ONE play of an exact queue_item_id (ma_queue.play_queue_item, only in
+    _start_from_silence) -- ONLY when a station starts an IDLE house speaker
+    from silence, ONLY on the first of its own proven opening songs.
+There is no other transport command anywhere in this module: no pause,
+stop, skip, seek, clear or index jump by position. Starting a station
+otherwise needs music already playing (or paused) on the target; the
+station takes over after the current song.
+
+START FROM SILENCE. An idle house speaker that qualifies for the handover
+(Flow Mode by its configured setting, ungrouped, its groups idle) interrupts
+nothing, so Start asks no question: the opening runway is appended and
+proven exactly as always (onto an empty queue the proof is the queue's own
+start, station_recovery.EMPTY_QUEUE_ANCHOR), its first song is played, and
+the station is activated only once Music Assistant shows that song playing.
+If it does not, the preparation fails before activation -- no station on
+air, no ownership, Autoplay never written -- and its songs are retired. A
+speaker playing something outside its queue (a Cast app, another source) is
+interrupted only after the person confirms (`takeover_required`). Stop keeps
+the handover's promise: Autoplay comes back on if it was on.
 Stopping a station stops PROGRAMMING, never playback.
 
 SAFE TARGETING. The target is named explicitly by the request and proven
@@ -202,6 +218,34 @@ R_HANDOVER_REQUIRED = "handover_required"
 R_HANDOVER_CHANGED = "handover_changed"
 R_GROUP_ACTIVE = "target_group_active"
 R_HOUSE_NOT_FLOW = "target_not_flow_mode"
+R_TAKEOVER_REQUIRED = "takeover_required"
+R_PLAYBACK_NOT_STARTED = "playback_not_started"
+# Cast speaker groups (station.live.cast_groups, OFF by default: see
+# check_cast_group). Each names one way a group start could reach a speaker
+# the person did not choose, or could not be proven.
+R_GROUP_KIND = "target_group_kind_unsupported"
+R_GROUP_NOT_ALLOWED = "target_group_not_allowed"
+R_GROUP_MEMBERS_UNKNOWN = "target_group_members_unknown"
+R_GROUP_MEMBER_BUSY = "target_group_member_busy"
+R_GROUP_OVERLAP_ACTIVE = "target_group_overlap_active"
+R_GROUP_NOT_FLOW = "target_group_not_flow_mode"
+# One radio (Owner, 2026-11-25): the radio playing on another speaker is
+# moved only by a handoff, never by a start beside it.
+R_RADIO_ELSEWHERE = "radio_playing_elsewhere"
+
+#: What pressing Start does on a speaker, for the Station tab: play from
+#: silence, ask the house handover question, ask before interrupting
+#: another source, add after the song playing now, or nothing at all.
+START_READY = "ready"
+START_HANDOVER = "handover"
+START_TAKEOVER = "takeover"
+START_AFTER_CURRENT = "after_current"
+START_UNAVAILABLE = "unavailable"
+#: A start from silence is believed only once Music Assistant shows the
+#: station's first song playing: looked at every PLAYBACK_POLL_S for up to
+#: PLAYBACK_START_WAIT_S after the play command.
+PLAYBACK_START_WAIT_S = 12.0
+PLAYBACK_POLL_S = 1.0
 
 #: A handover question is good for this long; after it the person is shown
 #: the speaker's queue again before anything is taken over.
@@ -242,6 +286,20 @@ REFILL_PROBLEMS = frozenset({
 #: The callers that start a SAVED station by its preset_id. The Request
 #: Line has no preset: it sends an intent whose origin is request_line.
 PRESET_ORIGINS = ("station_tab", "dial")
+
+#: WHERE FLOW MODE IS SWITCHED ON (Lab 5930afc, F1): a refusal that names a
+#: Music Assistant setting says where it is. Read from Music Assistant
+#: 2.10.6 and 2.10.9 themselves: the player setting is advanced
+#: (CONF_ENTRY_FLOW_MODE, advanced=True) and labelled "Enable queue flow
+#: mode"; the player screen's toggle is "Show advanced settings".
+#: ParlorWave only READS the setting (ma_queue.player_flow_mode) and never
+#: changes a player's configuration. A Cast group has the same entry (MA
+#: 2.10.9 chromecast CAST_PLAYER_CONFIG_ENTRIES); its refusal also covers
+#: "cannot tell yet", so it asks for a check rather than a change.
+FLOW_MODE_HOW = ("{lead}, open Music Assistant's Settings, then "
+                 "Players, choose {what}, turn on \"Show advanced settings\" "
+                 "and {act} \"Enable queue flow mode\"{tail}. ParlorWave never "
+                 "changes that setting itself.")
 
 _MESSAGES = {
     R_PRESET_OFF_DIAL: "That station is not on the Dial. Turn on \"Show on "
@@ -305,7 +363,39 @@ _MESSAGES = {
                     "what that group plays.",
     R_HOUSE_NOT_FLOW: "That speaker does not use Music Assistant's Flow "
                       "Mode. A station can take over the house speaker only "
-                      "in Flow Mode in this release.",
+                      "in Flow Mode in this release. "
+                      + FLOW_MODE_HOW.format(lead="To switch it on", what="this speaker",
+                                           act="switch on", tail=""),
+    R_TAKEOVER_REQUIRED: "That speaker is playing something outside its "
+                         "Music Assistant queue. Starting the station stops "
+                         "it; confirm to go ahead.",
+    R_GROUP_KIND: "Only a Google Cast speaker group can carry a station. "
+                  "This group is managed differently, so starting a "
+                  "station on it could regroup your speakers.",
+    R_GROUP_NOT_ALLOWED: "That speaker group is not one ParlorWave may DJ "
+                         "on. Add it under Speakers ParlorWave may DJ on "
+                         "first.",
+    R_GROUP_MEMBERS_UNKNOWN: "Music Assistant does not list every speaker in "
+                             "that group, so ParlorWave cannot tell what a "
+                             "station there would interrupt.",
+    R_GROUP_MEMBER_BUSY: "A speaker in that group is playing something of "
+                         "its own. Starting the group would cut it off.",
+    R_GROUP_OVERLAP_ACTIVE: "Another speaker group that shares a speaker "
+                            "with this one is playing. Starting this group "
+                            "would cut it off.",
+    R_GROUP_NOT_FLOW: "That speaker group does not use Music Assistant's "
+                      "Flow Mode, or ParlorWave cannot tell yet. A station "
+                      "can start on a speaker group only in Flow Mode in "
+                      "this release. "
+                      + FLOW_MODE_HOW.format(lead="To check it", what="the group",
+                                           act="make sure", tail=" is on"),
+    R_RADIO_ELSEWHERE: "The radio is playing on another speaker. Moving a "
+                       "playing station is not available yet: stop it there "
+                       "first, then start the station here.",
+    R_PLAYBACK_NOT_STARTED: "Music Assistant did not start playing the "
+                            "station on that speaker, so the station is not "
+                            "on air. Its songs were taken back out of the "
+                            "queue where Music Assistant allowed it.",
 }
 
 
@@ -382,6 +472,21 @@ def authorized_targets(doc: dict[str, Any]) -> set[str]:
             if isinstance(t, str) and t.strip()}
 
 
+def cast_groups_enabled(doc: dict[str, Any]) -> bool:
+    """May a Google Cast speaker group be a station target at all?
+    (station.live.cast_groups). FALSE by default and never inferred: only a
+    deliberate settings write turns it on, and an unreadable settings
+    document turns nothing on. Off, every group is refused exactly as
+    before (target_is_group)."""
+    live = ((doc or {}).get("station") or {}).get("live") or {}
+    return isinstance(live, dict) and live.get("cast_groups") is True
+
+
+def _allowed_outputs(doc: dict[str, Any]) -> set[str]:
+    outputs = ((doc or {}).get("dj") or {}).get("outputs") or {}
+    return {str(o) for o in (outputs.get("enabled") or []) if o}
+
+
 def song_key(artist: Any, title: Any) -> tuple[str, str]:
     """One SONG, whatever the recording: the same (artist, base title) the
     resolver's duplicate cleanup keys on."""
@@ -420,7 +525,8 @@ def is_active(db_path=None) -> bool:
 # --- safe targeting -----------------------------------------------------------------
 
 def check_target(target: str, players: list[dict[str, Any]], *,
-                 house_outputs=(), authorized=(), flow=None) -> dict[str, Any]:
+                 house_outputs=(), authorized=(), flow=None,
+                 cast_groups: bool = False, allowed=()) -> dict[str, Any]:
     """Is `target` PROVABLY isolated, or a house speaker that may be taken
     over by handover? PURE. {ok, reason, message, player, authorized,
     handover}.
@@ -450,6 +556,9 @@ def check_target(target: str, players: list[dict[str, Any]], *,
         return _verdict(R_TARGET_UNAVAILABLE, player)
     childs = [c for c in (player.get("group_childs") or []) if c != target]
     if (player.get("type") or "player") != "player" or childs:
+        if cast_groups and (player.get("type") or "") == "group":
+            return check_cast_group(target, players, allowed=allowed,
+                                    flow=flow)
         return _verdict(R_TARGET_IS_GROUP, player)
     if player.get("synced_to") or player.get("active_group"):
         return _verdict(R_TARGET_GROUPED, player)
@@ -494,14 +603,158 @@ def _verdict(reason: str, player: dict[str, Any] | None = None,
             "message": message or _MESSAGES[reason], "player": player}
 
 
+def _named(players: list[dict[str, Any]], ids) -> list[str]:
+    by_id = {p.get("player_id"): p for p in players}
+    return [str((by_id.get(i) or {}).get("name") or i) for i in ids]
+
+
+def check_cast_group(target: str, players: list[dict[str, Any]], *,
+                     allowed=(), flow=None) -> dict[str, Any]:
+    """May a station start on this Google Cast speaker GROUP? PURE, and
+    reached only with station.live.cast_groups on. {ok, reason, message,
+    player, handover, group, members, members_offline}.
+
+    A Cast group is an MA player with its OWN queue (settings.py: a grouped
+    child's queue is the group's queue), so a station on it is owned,
+    followed and refilled exactly like one on a single speaker. What a
+    group adds is everything else it reaches: starting it takes over every
+    member's Cast session (MA 2.10.6 chromecast/player.py: a member follows
+    the group's media status while `active_cast_group` is set), and MA
+    cannot change Cast group membership. So every rule here is about not
+    reaching a speaker the person did not choose, and every doubt refuses:
+
+      * a Google Cast group (provider chromecast) -- MA's own sync and
+        universal groups regroup speakers on play (player_queues
+        controller: ungroup before transfer) and are not this;
+      * on the allow-list by a deliberate choice -- a group is never
+        granted DJ permission implicitly, and enabling a member never
+        authorises its group (settings.py);
+      * not synced and not driven by another group;
+      * every member known to MA; at least one available (an offline
+        member is named, not a refusal: the rest play);
+      * no available member playing, paused or buffering anything of its
+        own, captured by another group (`active_group`), or synced -- the
+        start would cut it off. Members driven by THIS group are its own
+        playback (a switch, or a handover on the group's own queue);
+      * no other group sharing a member playing, paused or buffering;
+      * the group's queue proven in Flow Mode (`flow` True; unknown never
+        qualifies), the condition the house handover already requires.
+
+    An eligible group is confirmed like the house speaker (`handover`):
+    idle, it starts from silence (_start_from_silence, which believes only
+    a song MA shows playing and otherwise retires its songs); playing its
+    own queue, the person is shown what is taken over and confirms."""
+    player = next((p for p in players if p.get("player_id") == target), None)
+    if player is None:
+        return _verdict(R_UNKNOWN_TARGET)
+    if not player.get("available"):
+        return _verdict(R_TARGET_UNAVAILABLE, player)
+    if (player.get("type") or "") != "group" \
+            or (player.get("provider") or "") != "chromecast":
+        return _verdict(R_GROUP_KIND, player)
+    if target not in set(allowed or ()):
+        return _verdict(R_GROUP_NOT_ALLOWED, player)
+    if player.get("synced_to") or player.get("active_group"):
+        return _verdict(R_TARGET_GROUPED, player)
+    childs = [str(c) for c in (player.get("group_childs") or []) if c
+              and c != target]
+    by_id = {p.get("player_id"): p for p in players}
+    if not childs or any(c not in by_id for c in childs):
+        return _verdict(R_GROUP_MEMBERS_UNKNOWN, player)
+    online = [c for c in childs if by_id[c].get("available")]
+    if not online:
+        return _verdict(R_TARGET_UNAVAILABLE, player)
+    for cid in online:
+        m = by_id[cid]
+        name = str(m.get("name") or cid)
+        captor = m.get("active_group")
+        if captor and captor != target:
+            return _verdict(R_GROUP_OVERLAP_ACTIVE, player,
+                            _MESSAGES[R_GROUP_OVERLAP_ACTIVE] + " ("
+                            + ", ".join(_named(players, [captor])) + ")")
+        if m.get("synced_to"):
+            return _verdict(R_GROUP_MEMBER_BUSY, player,
+                            _MESSAGES[R_GROUP_MEMBER_BUSY] + f" ({name})")
+        if captor == target:
+            continue            # this group's own playback
+        source = m.get("active_source")
+        if m.get("state") in GROUP_ACTIVE_STATES or (
+                source and source not in (cid, target)):
+            return _verdict(R_GROUP_MEMBER_BUSY, player,
+                            _MESSAGES[R_GROUP_MEMBER_BUSY] + f" ({name})")
+    overlapping = sorted(
+        str(p.get("name") or p.get("player_id")) for p in players
+        if p.get("player_id") != target
+        and (p.get("type") or "") == "group"
+        and set(str(c) for c in (p.get("group_childs") or [])) & set(childs)
+        and p.get("state") in GROUP_ACTIVE_STATES)
+    if overlapping:
+        return _verdict(R_GROUP_OVERLAP_ACTIVE, player,
+                        _MESSAGES[R_GROUP_OVERLAP_ACTIVE] + " ("
+                        + ", ".join(overlapping[:4]) + ")")
+    if flow is not True:
+        return _verdict(R_GROUP_NOT_FLOW, player)
+    offline = [c for c in childs if c not in online]
+    return {"ok": True, "reason": "", "message": "", "player": player,
+            "authorized": False, "handover": True, "group": True,
+            "members": _named(players, childs),
+            "members_offline": _named(players, offline), "groups": []}
+
+
 def queue_flow(queue_id: str) -> bool | None:
     """Is this queue in Music Assistant's Flow Mode? READ ONLY. None when it
-    cannot be read or is not reported -- which never qualifies a handover."""
+    cannot be read or is not reported -- which never qualifies a handover.
+
+    An IDLE queue is answered by the player's configured setting: MA sets
+    the queue's own flag only while a receiver pulls the Flow stream, so an
+    idle queue -- after an MA restart above all -- reads False on a player
+    configured for Flow Mode. Any other state (playing, paused, buffering)
+    is answered by the live flag, as before."""
+    return house_queue(queue_id)[0]
+
+
+def house_queue(queue_id: str) -> tuple[bool | None, str | None]:
+    """(queue_flow's answer, the queue's state) from one queue read. READ
+    ONLY; (None, None) when the queue cannot be read."""
     try:
-        flag = (ma_queue.queue_state(queue_id) or {}).get("flow_mode")
+        state = ma_queue.queue_state(queue_id) or {}
     except ma_queue.MAQueueError:
-        return None
-    return flag if isinstance(flag, bool) else None
+        return None, None
+    if state.get("state") == "idle":
+        try:
+            return ma_queue.player_flow_mode(queue_id), "idle"
+        except ma_queue.MAQueueError:
+            return None, "idle"
+    flag = state.get("flow_mode")
+    return (flag if isinstance(flag, bool) else None), state.get("state")
+
+
+def speaker_busy(player: dict[str, Any] | None) -> str:
+    """What else the speaker is playing while its own queue is idle -- the
+    source's name, or "" when it is free. PURE. A speaker that plays from
+    its own queue reports its own player_id as the source; anything else
+    playing, paused or buffering on it belongs to someone else."""
+    if not player:
+        return ""
+    pid = player.get("player_id")
+    source = player.get("active_source")
+    if source and source != pid:
+        return str(source)[:80]
+    if player.get("state") in GROUP_ACTIVE_STATES:
+        return "another source"
+    return ""
+
+
+def start_kind(verdict: dict[str, Any], queue_state: str | None) -> str:
+    """What pressing Start does on this speaker (START_*). PURE."""
+    if not verdict.get("ok"):
+        return START_UNAVAILABLE
+    if not verdict.get("handover"):
+        return START_AFTER_CURRENT
+    if queue_state != "idle":
+        return START_HANDOVER
+    return (START_TAKEOVER if speaker_busy(verdict.get("player"))
+            else START_READY)
 
 
 # --- the house handover ---------------------------------------------------------------
@@ -648,7 +901,9 @@ def _confirm_handover(raw: Any, target: str, player_name: str,
                        "Replacing queued songs names each song to remove.")
     with _handover_lock:
         rec = _handovers.get(raw["token"])
-    if rec is None or rec["target"] != target \
+    # a takeover question's token answers only that question
+    if rec is None or rec.get("kind") == "takeover" \
+            or rec["target"] != target \
             or _handover_now() - rec["at"] > HANDOVER_TTL_S:
         ask(R_HANDOVER_CHANGED)
     return _still_shown(rec, raw, target, player_name, state, evidence,
@@ -702,13 +957,22 @@ def targets(*, settings_fn=None, players_fn=None, db_path=None
     enabled = set(((doc.get("dj") or {}).get("outputs") or {}).get(
         "enabled") or [])
     authorized = authorized_targets(doc)
+    groups_on = cast_groups_enabled(doc)
     known = {p["player_id"] for p in players}
-    # Flow Mode is read only for the house speaker(s): one queue read each.
-    flows = {q: queue_flow(q) for q in house if q in known}
+    # Flow Mode is read only for the house speaker(s) -- and, with Cast
+    # groups on, the allowed groups: one queue read each.
+    flow_reads = set(q for q in house if q in known)
+    if groups_on:
+        flow_reads.update(p["player_id"] for p in players
+                          if (p.get("type") or "") == "group"
+                          and p["player_id"] in enabled)
+    reads = {q: house_queue(q) for q in flow_reads}
     rows = []
     for p in players:
+        flow, qstate = reads.get(p["player_id"], (None, None))
         v = check_target(p["player_id"], players, house_outputs=house,
-                         authorized=authorized, flow=flows.get(p["player_id"]))
+                         authorized=authorized, flow=flow,
+                         cast_groups=groups_on, allowed=enabled)
         rows.append({"queue_id": p["player_id"], "name": p.get("name"),
                      "provider": p.get("provider"), "eligible": v["ok"],
                      "reason": v["reason"], "message": v["message"],
@@ -716,7 +980,13 @@ def targets(*, settings_fn=None, players_fn=None, db_path=None
                      "house_output": p["player_id"] in house,
                      "authorized": bool(v.get("authorized")),
                      # a start here must be confirmed as a handover
-                     "handover": bool(v["ok"] and v.get("handover"))})
+                     "handover": bool(v["ok"] and v.get("handover")),
+                     # what Start does here (START_*)
+                     "start": start_kind(v, qstate),
+                     # a Cast group: who it reaches (names only)
+                     **({"group": True, "members": v.get("members") or [],
+                         "members_offline": v.get("members_offline") or []}
+                        if v.get("group") else {})})
     rows.sort(key=lambda r: (not r["eligible"], not r["dj_output"],
                              str(r["name"] or "").casefold()))
     return {"ok": True, "targets": rows}
@@ -1012,16 +1282,28 @@ def start_station(request: Any, *, now: datetime | None = None, db_path=None,
         # 1. The target, proven isolated.
         verdict = _prove_target(target, doc, players_fn, db_path)
         player_name = str(verdict["player"].get("name") or target)
+        # 1b. One radio: never a second one beside the radio playing.
+        lingering = _radio_elsewhere(target, doc, players_fn, db_path)
         # 2. What else is on air.
         old = _station_state(target, now_dt, db_path)
-        # 3. The target's queue: playing or paused, music at the head.
-        state, evidence = _read_target(target)
+        # 3. The target's queue: playing or paused, music at the head -- or
+        # idle, on a house speaker the station may start from silence.
+        house_start = bool(verdict.get("handover")) and old is None
+        state, evidence = _read_target(target, idle_ok=house_start)
         # 3b. A house speaker is taken over only by a confirmed handover --
         # asked (and answered, writing nothing) before anything is built. A
         # switch on the station's own speaker is not a handover: ParlorWave
-        # already holds its programming.
-        handover = None
-        if verdict.get("handover") and old is None:
+        # already holds its programming. An IDLE house speaker interrupts
+        # nothing, so it is started from silence without a question --
+        # unless something outside its queue is playing on it.
+        handover = silence = None
+        if house_start and state.get("state") == "idle":
+            if request.get("handover") is not None:
+                # confirmed for a queue that was playing; it has stopped
+                raise _Refusal(R_HANDOVER_CHANGED)
+            silence = _confirm_silence(request.get("takeover"), target,
+                                       verdict["player"], state)
+        elif house_start:
             handover = _confirm_handover(
                 request.get("handover"), target, player_name, state,
                 evidence, db_path)
@@ -1044,15 +1326,19 @@ def start_station(request: Any, *, now: datetime | None = None, db_path=None,
                                     "pool_tracks": res.stats.get("pool_tracks"),
                                     "pool_artists": res.stats.get(
                                         "pool_artists")})
-        if old is None and handover is None:
+        if old is None and handover is None and silence is None:
             # A confirmed handover has already shown the person every song
             # ahead and let them choose; anything else keeps the old rule.
             _refuse_music_ahead(evidence, player_name, db_path)
-        return _install(intent=intent, variant=variant, target=target,
-                        player_name=player_name, res=res, batch=batch,
-                        viability=viability, old=old, now_dt=now_dt,
-                        db_path=db_path, doc=doc, players_fn=players_fn,
-                        handover=handover)
+        answer = _install(intent=intent, variant=variant, target=target,
+                          player_name=player_name, res=res, batch=batch,
+                          viability=viability, old=old, now_dt=now_dt,
+                          db_path=db_path, doc=doc, players_fn=players_fn,
+                          handover=handover, silence=silence)
+        if answer.get("ok"):
+            answer["radio"] = _after_radio_start(target, doc, lingering,
+                                                 now_dt, db_path)
+        return answer
     except _Refusal as refusal:
         answer = refusal.answer
         logger.info("station_live_start_refused reason=%s target=%s",
@@ -1069,15 +1355,107 @@ def _prove_target(target: str, doc: dict[str, Any], players_fn, db_path
     except ma_queue.MAQueueError:
         raise _Refusal(R_INVENTORY_UNREADABLE) from None
     house = house_outputs(doc, db_path)
+    groups_on = cast_groups_enabled(doc)
+    allowed = _allowed_outputs(doc)
+    is_group = any(p.get("player_id") == target
+                   and (p.get("type") or "") == "group" for p in players)
+    wants_flow = target in house or (groups_on and is_group
+                                     and target in allowed)
     verdict = check_target(target, players, house_outputs=house,
                            authorized=authorized_targets(doc),
-                           flow=queue_flow(target) if target in house else None)
+                           flow=queue_flow(target) if wants_flow else None,
+                           cast_groups=groups_on, allowed=allowed)
     if not verdict["ok"]:
         raise _Refusal(verdict["reason"], verdict["message"])
     if verdict.get("authorized"):
         logger.warning("station_live target %s is a house speaker, allowed "
                        "only by station.live.authorized_targets", target)
     return verdict
+
+
+def _radio_elsewhere(target: str, doc: dict[str, Any], players_fn, db_path,
+                     state_fn=None) -> list[dict[str, Any]]:
+    """ONE RADIO. A start on a speaker the DJ may use (dj.outputs.enabled) is
+    the radio's start, so the listening session the DJ and News follow must
+    end up on it, never on another speaker beside it (Owner, 2026-11-25:
+    "do not create a disconnected DJ").
+
+    Refuses (R_RADIO_ELSEWHERE) while an active listening session on ANOTHER
+    queue is audibly playing: moving it is the handoff, not a start. Returns
+    the sessions on other queues that are paused, idle or gone -- to be
+    ended only AFTER this station is on air (the explicit Start Radio
+    handoff's rule, station_radio.py), their speakers never touched.
+    Unrelated speakers playing on their own have no session and never
+    block. A target the DJ may not use (a music-only station) is outside
+    the rule and returns []. Unreadable state refuses: never guess."""
+    if target not in _allowed_outputs(doc):
+        return []
+    import playback_lifecycle
+    import station_radio
+    try:
+        actives = playback_lifecycle.list_active_sessions(db_path=db_path)
+    except Exception:  # noqa: BLE001 - unreadable is a refusal, never "none"
+        raise _Refusal(R_SESSIONS_UNREADABLE) from None
+    elsewhere = [x for x in actives
+                 if (x.get("queue_id") or "") and x["queue_id"] != target]
+    if not elsewhere:
+        return []
+    try:
+        players = (players_fn or ma_queue.player_topology)()
+    except ma_queue.MAQueueError:
+        raise _Refusal(R_INVENTORY_UNREADABLE) from None
+    lingering = []
+    for sess in elsewhere:
+        activity = station_radio._station_activity(
+            sess["queue_id"], players, state_fn or ma_queue.queue_state)
+        if activity != "inactive":
+            name = next((str(p.get("name") or "") for p in players
+                         if p.get("player_id") == sess["queue_id"]), "")
+            msg = (_MESSAGES[R_RADIO_ELSEWHERE] if activity == "playing"
+                   else "ParlorWave could not tell whether the radio is still "
+                        "playing on another speaker, so nothing was started.")
+            if activity == "playing" and name:
+                msg = msg.replace("on another speaker", f"on {name}", 1)
+            raise _Refusal(R_RADIO_ELSEWHERE if activity == "playing"
+                           else R_SESSIONS_UNREADABLE, msg,
+                           radio_queue_id=sess["queue_id"])
+        lingering.append(sess)
+    return lingering
+
+
+def _after_radio_start(target: str, doc: dict[str, Any],
+                       lingering: list[dict[str, Any]], now_dt: datetime,
+                       db_path) -> dict[str, Any] | None:
+    """Once a station is ON AIR on a DJ speaker: end the radio's paused or
+    stopped session elsewhere (station_handoff provenance, its speaker's
+    transport never touched) and make the target the Next station speaker,
+    so every screen agrees where the radio is. Best effort by contract: a
+    failure here is logged and reported, never unwinds the station."""
+    if target not in _allowed_outputs(doc):
+        return None
+    out: dict[str, Any] = {"ended_sessions": 0, "next_station_speaker": None}
+    import playback_lifecycle
+    for sess in lingering:
+        try:
+            if playback_lifecycle.retire_session_for_handoff(
+                    sess["session_id"], target, now=now_dt, db_path=db_path):
+                out["ended_sessions"] += 1
+        except Exception:  # noqa: BLE001 - the station stands either way
+            logger.warning("station_live: the radio's old session %s could "
+                           "not be ended", str(sess.get("session_id"))[:8],
+                           exc_info=True)
+    try:
+        import settings
+        outs = (settings.load().get("dj") or {}).get("outputs") or {}
+        if target in (outs.get("enabled") or []):
+            if outs.get("default_request_output") != target:
+                settings.save_section("dj", {"outputs": {
+                    "default_request_output": target}})
+            out["next_station_speaker"] = target
+    except Exception:  # noqa: BLE001 - shown as the amber mismatch, never silent
+        logger.warning("station_live: the next station speaker was not set "
+                       "to the new station's speaker", exc_info=True)
+    return out
 
 
 def _refuse_music_ahead(evidence: dict[str, Any], player_name: str,
@@ -1113,12 +1491,26 @@ def _station_state(target: str, now_dt: datetime, db_path
     return active
 
 
-def _read_target(target: str, history: int = 0
+def _read_target(target: str, history: int = 0, idle_ok: bool = False
                  ) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(queue state, ordered evidence) of a target that may take a station:
+    playing or paused with music at the head -- or, with `idle_ok` (a house
+    speaker a station may start from silence), idle. An idle queue with no
+    items at all has empty evidence; its existence comes from
+    player_queues/all, never from an empty item list."""
     try:
         state = ma_queue.queue_state(target)
     except ma_queue.MAQueueError:
         raise _Refusal(R_QUEUE_UNREADABLE) from None
+    if idle_ok and (state or {}).get("state") == "idle":
+        if state.get("items") == 0:
+            return state, {"state": state, "current_queue_item_id": "",
+                           "current_uri": "", "future": []}
+        evidence = station_recovery.read_queue_evidence(target,
+                                                        history=history)
+        if evidence is None:
+            raise _Refusal(R_QUEUE_UNREADABLE)
+        return state, evidence
     current = (state or {}).get("current_item") or {}
     if (state or {}).get("state") not in ("playing", "paused") \
             or not current.get("queue_item_id"):
@@ -1147,10 +1539,15 @@ def _resolve(intent: station_intent.StationIntent, count: int,
 
 def _install(*, intent, variant, target, player_name, res, batch, viability,
              old, now_dt, db_path, doc, players_fn=None,
-             handover=None) -> dict[str, Any]:
+             handover=None, silence=None) -> dict[str, Any]:
     """Under the station mutation lock: re-check, write the intent, append
     once, prove it, activate -- then retire the old station's runway, or
-    (a confirmed `replace` handover) the songs the person chose to replace."""
+    (a confirmed `replace` handover) the songs the person chose to replace.
+
+    A start from SILENCE (`silence`, an idle house speaker) plays the first
+    of the station's proven songs and activates only once Music Assistant
+    shows it playing; if it does not, the preparation fails, its songs are
+    taken back out, and nothing else -- Autoplay included -- was touched."""
     tracks = batch["tracks"]
     uris = [t["uri"] for t in tracks]
     stamp = _iso(now_dt)
@@ -1166,7 +1563,7 @@ def _install(*, intent, variant, target, player_name, res, batch, viability,
             # prove the target again, under the lock, before any write.
             again = _prove_target(target, doc, players_fn, db_path)
             if old is None and bool(again.get("handover")) != (
-                    handover is not None):
+                    handover is not None or silence is not None):
                 # It became (or stopped being) the house speaker meanwhile:
                 # what the person confirmed no longer describes this start.
                 raise _Refusal(R_HANDOVER_CHANGED)
@@ -1179,7 +1576,13 @@ def _install(*, intent, variant, target, player_name, res, batch, viability,
                 old = station_store.get_station(old["station_id"],
                                                 db_path=db_path) or old
             proof = station_recovery.PROOF_HISTORY
-            state, evidence = _read_target(target, history=proof)
+            state, evidence = _read_target(target, history=proof,
+                                           idle_ok=silence is not None)
+            if silence is not None:
+                # Still idle, and still free (or confirmed as taken over).
+                if state.get("state") != "idle":
+                    raise _Refusal(R_HANDOVER_CHANGED)
+                silence = _still_silent(silence, target, again["player"])
             if handover is not None:
                 # The last look before the write: still only songs the
                 # person was shown, and Autoplay as it was described.
@@ -1193,10 +1596,13 @@ def _install(*, intent, variant, target, player_name, res, batch, viability,
                           "remove": handover["remove"]},
                     target, player_name, state, evidence, db_path)
                 _forget_handover(handover["token"])
-            elif old is None:
+            elif old is None and silence is None:
                 _refuse_music_ahead(evidence, player_name, db_path)
-            ordered = station_recovery.ordered_queue(evidence)
-            pre_tail = ordered[-1]
+            empty = not evidence["current_queue_item_id"]
+            ordered = ([] if empty
+                       else station_recovery.ordered_queue(evidence))
+            pre_tail = ({"queue_item_id": station_recovery.EMPTY_QUEUE_ANCHOR}
+                        if empty else ordered[-1])
             music = station_recovery.future_music_uris(evidence["future"])
             old_tail = {w.get("queue_item_id")
                         for w in (old or {}).get("tail") or ()}
@@ -1233,6 +1639,16 @@ def _install(*, intent, variant, target, player_name, res, batch, viability,
                     "music_ahead": handover["music_ahead"],
                     "removal_selected": len(handover["remove"]),
                     "confirmed_at": stamp}
+            if silence is not None:
+                # The same promise as a handover: Autoplay off while the
+                # station plays, back on at Stop if it was on.
+                program["handover"] = {
+                    "mode": "start",
+                    "autoplay_before": silence["autoplay"],
+                    "restore_autoplay": silence["autoplay"] is True,
+                    "music_ahead": 0, "removal_selected": 0,
+                    "interrupted": silence["interrupts"],
+                    "confirmed_at": stamp}
             station = station_store.create_preparing_station(
                 request_text=intent.query or intent.source,
                 artist_weights=res.weights,
@@ -1262,12 +1678,12 @@ def _install(*, intent, variant, target, player_name, res, batch, viability,
                 write_error = str(exc)[:200]
                 logger.warning("station programmer opening append failed or "
                                "was ambiguous: %s", write_error)
-            verdict, why, after = _judge(claim, target)
+            verdict, why, after = _judge(claim, target, empty=empty)
             if write_error and verdict == station_recovery.NOT_LANDED:
                 # A write that errored may still be applied late (a lost
                 # response): look once more before calling it not landed.
                 _write_error_wait()
-                verdict, why, after = _judge(claim, target)
+                verdict, why, after = _judge(claim, target, empty=empty)
             if verdict == station_recovery.NOT_LANDED:
                 station_store.resolve_batch(claim["batch_id"],
                                             station_store.NOT_LANDED,
@@ -1283,6 +1699,9 @@ def _install(*, intent, variant, target, player_name, res, batch, viability,
                 return {"ok": False, "reason": R_UNPROVEN,
                         "message": _MESSAGES[R_UNPROVEN], "station_id": sid,
                         "reconciliation": why, "write_error": write_error}
+            if silence is not None:
+                after, why = _start_from_silence(sid, claim, after, target,
+                                                 now_dt, db_path)
             _activate(sid, claim, after, target, why, now_dt, db_path)
             live = station_store.get_station(sid, db_path=db_path) or {}
             if live.get("status") != station_store.ACTIVE:
@@ -1299,7 +1718,8 @@ def _install(*, intent, variant, target, player_name, res, batch, viability,
                 # active: exactly the songs the person was shown, by id.
                 replaced = _retire_items(handover["uris"], target,
                                          db_path=db_path)
-            handed = (None if handover is None else
+            handed = (dict(program["handover"]) if silence is not None
+                      else None if handover is None else
                       {"mode": handover["mode"],
                        "autoplay_before": handover["autoplay"],
                        "restore_autoplay": handover["autoplay"] is True,
@@ -1346,17 +1766,137 @@ def _install(*, intent, variant, target, player_name, res, batch, viability,
                         for t in tracks],
             "opening_count": len(uris), "viability": viability,
             "retired_old": retired, "ownership": ownership,
-            "handover": handed,
+            "handover": handed, "started_playback": silence is not None,
             "runway": check, "loop_guarded": batch.get("loop_guarded", 0)}
 
 
-def _judge(claim: dict[str, Any], target: str
+def _confirm_silence(raw: Any, target: str, player: dict[str, Any],
+                     state: dict[str, Any]) -> dict[str, Any]:
+    """An idle house speaker, cleared for a start from silence:
+    {autoplay, interrupts, token}. A speaker that is free needs no
+    question. One playing something outside its queue (a Cast app, another
+    source) is interrupted only after the person confirms that exact
+    question (`takeover`, its token); anything else asks, writing nothing."""
+    flag = state.get("autoplay_enabled")
+    out = {"autoplay": flag if isinstance(flag, bool) else None,
+           "interrupts": speaker_busy(player), "token": None}
+    if not out["interrupts"]:
+        return out
+    with _handover_lock:
+        now = _handover_now()
+        rec = _handovers.get(raw) if isinstance(raw, str) else None
+        fresh = (rec is not None and rec.get("kind") == "takeover"
+                 and rec["target"] == target
+                 and now - rec["at"] <= HANDOVER_TTL_S)
+    if fresh:
+        return {**out, "token": raw}
+    raise _Refusal(R_TAKEOVER_REQUIRED,
+                   takeover=_takeover_view(target, player, out))
+
+
+def _takeover_view(target: str, player: dict[str, Any],
+                   silence: dict[str, Any]) -> dict[str, Any]:
+    """The question before interrupting another source, and its token
+    (remembered like a handover question: bounded, short-lived, in memory)."""
+    import secrets
+    token = secrets.token_hex(12)
+    with _handover_lock:
+        now = _handover_now()
+        for key in [k for k, v in _handovers.items()
+                    if now - v["at"] > HANDOVER_TTL_S]:
+            _handovers.pop(key, None)
+        while len(_handovers) >= HANDOVER_CAP:
+            _handovers.pop(min(_handovers, key=lambda k: _handovers[k]["at"]))
+        _handovers[token] = {"kind": "takeover", "target": target, "at": now}
+    return {"token": token,
+            "target": {"queue_id": target,
+                       "name": str(player.get("name") or target)},
+            "playing": silence["interrupts"], "autoplay": silence["autoplay"],
+            "restore_autoplay": silence["autoplay"] is True,
+            "expires_in_s": int(HANDOVER_TTL_S)}
+
+
+def _still_silent(silence: dict[str, Any], target: str,
+                  player: dict[str, Any]) -> dict[str, Any]:
+    """Under the lock, the last look before the write: the speaker became
+    busy since the press -> ask; a confirmed token is used up now."""
+    busy = speaker_busy(player)
+    if busy and not silence.get("token"):
+        raise _Refusal(R_TAKEOVER_REQUIRED, takeover=_takeover_view(
+            target, player, {**silence, "interrupts": busy}))
+    if silence.get("token"):
+        _forget_handover(silence["token"])
+    return {**silence, "interrupts": busy or silence["interrupts"]}
+
+
+def _start_from_silence(sid: str, claim: dict[str, Any],
+                        after: dict[str, Any], target: str, now_dt,
+                        db_path) -> tuple[dict[str, Any], str]:
+    """Play the first of the station's proven songs and believe it only
+    when Music Assistant shows it playing; returns (fresh evidence, why).
+    Otherwise the preparation fails BEFORE activation -- so no station is
+    on air, no ownership was taken and Autoplay was never written -- its
+    songs are retired where Music Assistant allows, and the start refuses."""
+    appended = station_recovery.appended_items(claim, after)
+    first = str((appended[0] if appended else {}).get("queue_item_id") or "")
+    play_error, why = "", "not_playing"
+    if first:
+        try:
+            ma_queue.play_queue_item(target, first)
+        except ma_queue.MAQueueError as exc:
+            # the answer may be lost while playback starts: look anyway
+            play_error = str(exc)[:200]
+        waited = 0.0
+        while True:
+            fresh = station_recovery.read_queue_evidence(
+                target, history=station_recovery.PROOF_HISTORY)
+            if fresh is not None and \
+                    fresh["state"].get("state") == "playing" and \
+                    fresh["current_queue_item_id"] == first:
+                # Playing the station's own first song IS the proof that
+                # matters here; the opening's proof stands either way.
+                verdict, again = station_recovery.classify_append(claim,
+                                                                  fresh)
+                return ((fresh, again) if verdict == station_recovery.LANDED
+                        else (after, "playing_" + again))
+            if waited >= PLAYBACK_START_WAIT_S:
+                break
+            _playback_wait()
+            waited += PLAYBACK_POLL_S
+    logger.warning("station_live_start_playback_failed station=%s target=%s "
+                   "(%s) %s", sid[:8], target, why, play_error)
+    station_store.resolve_batch(claim["batch_id"], station_store.ABANDONED,
+                                resolution="playback_not_started",
+                                now=now_dt, db_path=db_path)
+    station_store.fail_prepared_station(sid, reason="playback_not_started",
+                                        now=now_dt, db_path=db_path)
+    retired = _retire_items({str(it.get("queue_item_id")): _uri(it)
+                             for it in appended if it.get("queue_item_id")},
+                            target, db_path=db_path)
+    raise _Refusal(R_PLAYBACK_NOT_STARTED, play_error=play_error,
+                   retired=retired, station_id=sid)
+
+
+def _playback_wait() -> None:
+    time.sleep(PLAYBACK_POLL_S)
+
+
+def _judge(claim: dict[str, Any], target: str, empty: bool = False
            ) -> tuple[str, str, dict[str, Any] | None]:
     """(verdict, reason, evidence) for the opening append, read with history
-    so a song boundary since the write cannot hide the anchor."""
+    so a song boundary since the write cannot hide the anchor. Onto an
+    `empty` queue, a queue that still has no items at all is NOT_LANDED."""
     after = station_recovery.read_queue_evidence(
         target, history=station_recovery.PROOF_HISTORY)
     if after is None:
+        if empty:
+            try:
+                count = (ma_queue.queue_state(target) or {}).get("items")
+            except ma_queue.MAQueueError:
+                count = None
+            if count == 0:
+                return (station_recovery.NOT_LANDED, "queue_still_empty",
+                        None)
         return station_recovery.UNPROVEN, "readback_unreadable", None
     verdict, why = station_recovery.classify_append(claim, after)
     return verdict, why, after
@@ -1423,6 +1963,19 @@ def resolve_preparation(station: dict[str, Any], evidence: dict[str, Any],
                                             now=now_dt, db_path=db_path)
         return station_recovery.NOT_LANDED
     verdict, why = station_recovery.classify_append(claim, evidence)
+    silent = ((station.get("program") or {}).get("handover") or {}).get(
+        "mode") == "start"
+    if verdict == station_recovery.LANDED and silent and \
+            ((evidence or {}).get("state") or {}).get("state") not in (
+                "playing", "paused", "buffering"):
+        # A start from silence that never got its songs playing is not a
+        # station on air: it fails, and its songs simply sit in the queue.
+        _abandon_pending(station, "playback_not_started", now_dt, db_path)
+        station_store.fail_prepared_station(sid, reason="playback_not_started",
+                                            now=now_dt, db_path=db_path)
+        logger.info("station_live_start_recovery_not_playing station=%s",
+                    sid[:8])
+        return station_recovery.NOT_LANDED
     if verdict == station_recovery.LANDED:
         _activate(sid, claim, evidence, station.get("queue_id") or "", why,
                   now_dt, db_path)
@@ -1590,8 +2143,14 @@ def _acquire_ownership(sid: str, target: str, now_dt: datetime, db_path
 
 # --- stop -------------------------------------------------------------------------
 
+#: The stop reason when Music Assistant was seen to stop AND empty the
+#: station's queue (playback_lifecycle, Lab 5930afc F10 / NMD-01).
+REASON_QUEUE_CLEARED = "queue_cleared"
+
+
 def stop_station(*, now: datetime | None = None, db_path=None,
-                 reason: str = "stopped") -> dict[str, Any]:
+                 reason: str = "stopped",
+                 station_id: str | None = None) -> dict[str, Any]:
     """Stop PROGRAMMING. Mode 2 goes inactive and no refill will ever be
     added for this station again. Deliberately nothing else:
 
@@ -1604,11 +2163,18 @@ def stop_station(*, now: datetime | None = None, db_path=None,
         station is inactive, so the speaker returns to ordinary Music
         Assistant listening with one refill authority at a time.
 
+    `station_id` stops THAT station only (NMD-01: the one whose queue Music
+    Assistant was seen stopped and emptied). The lock can be waited for, and
+    a start that won it first may have put another station on air -- that
+    one is never stopped on the old one's behalf, and a preparation in
+    flight is never abandoned for it.
+
     Idempotent: stopping when nothing is on air answers ok."""
     now_dt = now or service_clock.legacy_now()
     try:
         with station_lock.station_mutation():
-            stranded = station_store.get_preparing_station(db_path=db_path)
+            stranded = (station_store.get_preparing_station(db_path=db_path)
+                        if station_id is None else None)
             if station_store.is_programmer(stranded):
                 # A start that never proved itself: it will never be
                 # activated now. Its songs, if they landed, simply play.
@@ -1621,6 +2187,9 @@ def stop_station(*, now: datetime | None = None, db_path=None,
                 return {"ok": True, "was_active": False,
                         "legacy_station_active": active is not None,
                         "message": "No station is on air."}
+            if station_id is not None and active["station_id"] != station_id:
+                return {"ok": True, "was_active": False, "superseded": True,
+                        "message": "Another station is on air now."}
             _abandon_pending(active, "station_stopped", now_dt, db_path)
             station_store.update_live_status(
                 active["station_id"], {"stopped": {"at": _iso(now_dt),
@@ -1628,8 +2197,9 @@ def stop_station(*, now: datetime | None = None, db_path=None,
                 db_path=db_path)
             # The restore is decided -- and written down as OWED -- before the
             # station stops. Only THIS moment may restore automatically: the
-            # person has just pressed Stop, ParlorWave still holds the queue
-            # uncontested, and the flag is read now. If it cannot finish here
+            # person has just pressed Stop (or stopped and emptied the queue
+            # in Music Assistant: REASON_QUEUE_CLEARED), ParlorWave still
+            # holds the queue uncontested, and the flag is read now. If it cannot finish here
             # (Music Assistant silent, the write unproven, the process ending
             # between the two steps) the debt becomes a PENDING DECISION the
             # person answers -- never a later automatic write, because an OFF
@@ -1668,6 +2238,44 @@ def stop_station(*, now: datetime | None = None, db_path=None,
             "station_id": active["station_id"], "target": target,
             "stopped_at": _iso(now_dt), "autoplay_restore": restored,
             "message": message}
+
+
+def release_emptied_queue(queue_id: str, *, now: datetime | None = None,
+                          db_path=None) -> dict[str, Any] | None:
+    """NMD-01 (Carbon High review of the L4 correction): the listening
+    session of a queue Music Assistant was seen to stop and EMPTY has just
+    ended (playback_lifecycle, on the observer's stop marked queue_empty).
+    A Station Programmer station on that SAME queue ends with it -- until
+    now it stayed on air: the Station tab and the Request Line kept aiming
+    their next start at it, POST /announcements/now kept choosing it, and
+    an Autoplay restore its handover owed was never made.
+
+    Through the one Stop there is (stop_station, REASON_QUEUE_CLEARED): the
+    row is deactivated with its queue ownership released, and an owed
+    Autoplay restore is made now or left as the person's pending decision.
+    No second cleanup path. Bound to THAT station: a start that won the lock
+    meanwhile is never stopped on its behalf. No transport call; no other
+    queue is read or written. None when no Station Programmer station is on
+    that queue (a legacy Start Radio station is left to its own path)."""
+    if not queue_id:
+        return None
+    active = station_store.get_active_station(db_path=db_path)
+    if not station_store.is_programmer(active) or \
+            str(active.get("queue_id") or "") != queue_id:
+        return None
+    out = stop_station(now=now, db_path=db_path, reason=REASON_QUEUE_CLEARED,
+                       station_id=active["station_id"])
+    restore = out.get("autoplay_restore") or {}
+    released = {"station_id": active["station_id"],
+                "stopped": bool(out.get("was_active")),
+                "autoplay_restore": restore.get("state")}
+    if not out.get("ok"):
+        released["reason"] = out.get("reason")
+    logger.info("station_live_released_emptied_queue station=%s queue=%s "
+                "stopped=%s autoplay_restore=%s%s", active["station_id"][:8],
+                queue_id, released["stopped"], restore.get("state", "-"),
+                f" reason={out.get('reason')}" if not out.get("ok") else "")
+    return released
 
 
 #: Debt states. `owed` exists only between the decision and the attempt at
@@ -1990,10 +2598,15 @@ def _refill(station: dict[str, Any], decision, evidence: dict[str, Any],
     # no group it belongs to has started playing.
     handed = bool((station.get("program") or {}).get("handover"))
     try:
+        doc = _settings_doc()
         verdict = check_target(queue_id, ma_queue.player_topology(),
-                               authorized=authorized_targets(_settings_doc()),
+                               authorized=authorized_targets(doc),
                                house_outputs={queue_id} if handed else (),
-                               flow=queue_flow(queue_id) if handed else None)
+                               flow=queue_flow(queue_id) if handed else None,
+                               # a group station refills only while groups
+                               # are still on and the group is still safe
+                               cast_groups=cast_groups_enabled(doc),
+                               allowed=_allowed_outputs(doc))
     except ma_queue.MAQueueError:
         verdict = {"ok": False, "reason": R_INVENTORY_UNREADABLE}
     if not verdict["ok"]:

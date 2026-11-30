@@ -980,6 +980,17 @@ def facts_for(artist: str, title: str, album: str | None = None, *,
             if built is None:
                 continue
             text, anchor, grounds, spoken_object = built
+            credits = None
+            if pred == "album_producer":
+                # fact_editorial speaks a sole credit, says "co-produced"
+                # for two, and holds a committee back; it cannot count
+                credits = sum(1 for r in rows
+                              if r["predicate"] == "album_producer"
+                              and r["subject_id"] == row["subject_id"])
+                if credits == 2:
+                    text = text.replace(" was produced by ",
+                                        " was co-produced by ")
+                    grounds = grounds + ["co-produced", "co-producer"]
             factor = _rank_factor(pred, meta, str(row["object_value"] or ""))
             score = (float(row["interestingness"] or 0.5)
                      * _RELEVANCE.get(pred, 0.5)
@@ -1014,6 +1025,8 @@ def facts_for(artist: str, title: str, album: str | None = None, *,
             # member identity two bands could share. Bounded fields, no
             # provenance payload.
             entry["artist"] = m["canonical_artist"] or ""
+            if credits is not None:
+                entry["producer_credits"] = credits
             if row["subject_type"] == "release_group":
                 # fact_editorial derives date RELATIONSHIPS only from a
                 # studio album (see _resolve_album)

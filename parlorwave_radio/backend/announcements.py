@@ -126,6 +126,12 @@ SOURCE_DESELECTED = "source_deselected"
 #: on another calendar id (same instant, same words): a renamed or
 #: re-added calendar is a new identity, and must not air the event again.
 DUPLICATE_OF = "duplicate_of:"
+#: D7-1 (Lab, Delta 7): an ANNOUNCE NOW occurrence -- calendar or typed --
+#: whose same words had aired on its speaker a moment before (announce_now's
+#: DEDUPE_WINDOW_S rule): not aired again, and not marked as aired by that
+#: other airing. An EXPIRED reason (`not_repeated:already_announced`), not a
+#: new state, like SOURCE_DESELECTED.
+NOT_REPEATED = "not_repeated"
 
 # --- hand-off evidence (the no-replay contract) --------------------------------
 #
@@ -392,7 +398,9 @@ def _payload_sha(mode: str, payload: str) -> str:
 # --- observation sync (the integration's report of the calendars) ------------
 
 def _selected(state: dict[str, Any], source: str) -> bool:
-    return source in (state.get("sources") or {})
+    # A Request Line announcement belongs to no calendar: no calendar sync can
+    # deselect it, withdraw it or treat it as an operator deletion.
+    return source == REQUEST_SOURCE or source in (state.get("sources") or {})
 
 
 def _instant_key(start: Any) -> str:
@@ -432,6 +440,17 @@ def _withdraw(occ: dict[str, Any], stamp: str, db_path=None) -> bool:
                    updated_at=stamp)
         return True
     if occ["state"] != COMMITTED:
+        return False
+    if occ.get("now_request_id"):
+        # ANNOUNCE NOW: cancellable until the audio is handed to MA
+        import announce_now
+        try:
+            rec = announce_now.cancel(occ["now_request_id"])
+        except KeyError:
+            return False
+        if rec.get("state") == announce_now.CANCELLED:
+            occ.update(state=EXPIRED, expire_reason=SOURCE_DESELECTED, updated_at=stamp)
+            return True
         return False
     import dj_engine
     token = occ.get("break_token") or ""
@@ -677,9 +696,43 @@ def _pass(session: dict[str, Any], queue_id: str, now_dt: datetime,
         inflight = [o for o in state["occurrences"].values()
                     if o["state"] == COMMITTED]
         due = _due_occurrence(state, local_now, cfg)
-        if changed:
+        req_due, req_changed = _due_request(state, queue_id, session,
+                                            local_now, cfg)
+        if changed or req_changed:
             _save_state(state)
 
+    now_due = _due_now_mode(state, local_now, cfg)
+    if now_due is not None:
+        # ANNOUNCE NOW never waits for a boundary: it goes straight to the
+        # interruption path (announce_now), idempotent on the occurrence id.
+        # Except on a queue this Music Assistant cannot carry ParlorWave's
+        # audio in (queue_compat: an Endless Mix). There the listener was
+        # promised "your music will continue uninterrupted", and a calendar
+        # event is not the listener asking (Owner 2026-11-18): it does not
+        # interrupt. It waits inside its NOW window, saying why -- a
+        # listener who starts an album, a playlist or a station inside the
+        # window gets it then -- and a window that runs out on the mix
+        # expires as queue_incompatible (_reconcile_outcomes). Nothing is
+        # requested from announce_now, rendered or sent while it waits.
+        incompatible = _now_unsafe(queue_id, deps)
+        _note_waiting(now_due.get("id"), incompatible)
+        if incompatible:
+            return incompatible
+        return _commit_now(now_due, queue_id, local_now, cfg)
+    request_hold = None
+    if req_due is not None:
+        # A Request Line announcement (see the REQUEST LINE section): the
+        # same interruption path as a calendar ANNOUNCE NOW, once nothing is
+        # ahead of it. While it waits, the rest of this pass still runs: a
+        # News event or an announcement already on its way must be able to
+        # air, or the two would wait on each other until the window closed.
+        request_hold = (_now_unsafe(queue_id, deps)
+                        or _program_ahead(queue_id, db_path))
+        _note_waiting(req_due.get("id"), request_hold)
+        if not request_hold:
+            return _commit_now(req_due, queue_id, local_now, cfg,
+                               source=REQUEST_SOURCE)
+    inflight = [o for o in inflight if not o.get("now_request_id")]
     if inflight:
         occ = inflight[0]
         if occ.get("carrier"):
@@ -690,12 +743,22 @@ def _pass(session: dict[str, Any], queue_id: str, now_dt: datetime,
                                  cfg, deps, db_path)
         return "in_flight"
     if due is None:
-        return "idle"
+        return f"request_waiting:{request_hold}" if request_hold else "idle"
     prior = _prior_airing(due, db_path)
     if prior == PRIOR_UNKNOWN:
         return "prior_airing_unknown"    # cannot tell: hold, ask again
     if prior is not None:
         return _adopt_prior_airing(due, prior, local_now)
+    # A queue this Music Assistant cannot carry (queue_compat, an Endless
+    # Mix): no copy, no Smart draft, no TTS for audio that could not air.
+    # The occurrence keeps waiting inside its late window -- a listener who
+    # starts an album gets it -- and remembers why, so a window that runs
+    # out says so (expire_reason queue_incompatible). Before the carrier
+    # wait: on such a queue no DJ break will come to carry it either.
+    incompatible = _queue_incompatible(queue_id, deps)
+    _note_waiting(due.get("id"), incompatible)
+    if incompatible:
+        return incompatible
     if cfg.get("combine_with_dj"):
         waiting = _carrier_wait(due, session, queue_id, now_dt, local_now,
                                 cfg, db_path)
@@ -723,7 +786,13 @@ def _reconcile_outcomes(state: dict[str, Any], local_now: datetime,
     import program_tokens
     changed = False
     for occ in state["occurrences"].values():
+        if occ.get("source") == REQUEST_SOURCE:
+            changed = _reconcile_request(occ, local_now, cfg) or changed
+            continue
         start_dt = _start_local(occ, local_now)
+        if occ["state"] == COMMITTED and occ.get("now_request_id"):
+            changed = _reconcile_now(occ, local_now, cfg) or changed
+            continue
         if occ["state"] == COMMITTED:
             token = occ.get("break_token") or ""
             row = dj_engine.get_break(token, db_path)
@@ -786,7 +855,7 @@ def _reconcile_outcomes(state: dict[str, Any], local_now: datetime,
                         occ.update(state=EXPIRED,
                                    expire_reason=("attempts_exhausted"
                                                   if attempts >= MAX_ATTEMPTS
-                                                  else "late_window_passed"))
+                                                  else _waited_out(occ)))
                 occ["updated_at"] = local_now.isoformat()
                 changed = True
         elif occ["state"] in (SCHEDULED, INVALID):
@@ -799,10 +868,45 @@ def _reconcile_outcomes(state: dict[str, Any], local_now: datetime,
                     changed = True
                 continue
             if local_now > _window_end(start_dt, cfg):
-                occ.update(state=EXPIRED, expire_reason="late_window_passed",
+                occ.update(state=EXPIRED,
+                           expire_reason=_waited_out(occ),
+                           updated_at=local_now.isoformat())
+                changed = True
+            elif (occ["state"] == SCHEDULED and _now_mode_on(occ, cfg)
+                  and local_now > (_now_deadline(occ, cfg, local_now)
+                                   or _now_window_end(start_dt, cfg))):
+                # an interruption is for NOW: a late one (the service was
+                # down, the station idle) expires instead of cutting in;
+                # one that waited out its window on an Endless Mix says so
+                occ.update(state=EXPIRED, expire_reason=_now_waited_out(occ),
                            updated_at=local_now.isoformat())
                 changed = True
     return changed
+
+
+def _waited_out(occ: dict[str, Any]) -> str:
+    """Why a late window closed on an occurrence: the queue it waited on
+    could not carry it (queue_compat), or simply time."""
+    import queue_compat
+    if occ.get("waiting_reason") == queue_compat.BLOCK_REASON:
+        return queue_compat.BLOCK_REASON
+    return "late_window_passed"
+
+
+def _now_waited_out(occ: dict[str, Any]) -> str:
+    """Why an ANNOUNCE NOW occurrence's interruption window closed unaired:
+    it waited on a queue that could not carry it (queue_compat), or -- a
+    typed request -- behind News or program audio that held the air, or it
+    was simply late."""
+    import announce_now
+    import queue_compat
+    why = occ.get("waiting_reason")
+    if why in (queue_compat.BLOCK_REASON, announce_now.WAIT_DYNAMIC):
+        return why
+    if occ.get("source") == REQUEST_SOURCE and why in (
+            WAIT_NEWS, WAIT_BREAK, WAIT_ANNOUNCEMENT):
+        return why
+    return "now_late"
 
 
 def _adopt_delivery(occ: dict[str, Any], tel: dict[str, Any]) -> None:
@@ -935,10 +1039,535 @@ def _record_handoff(oid: str, token: str, handoff_state: str | None,
         return False
 
 
+#: A calendar ANNOUNCE NOW interrupts only this long past its start (the
+#: same bound as a waiting API request, announce_now.REQUEST_TTL_S).
+NOW_LATE_S = 600
+
+
+def _now_mode_on(occ: dict[str, Any], cfg: dict[str, Any]) -> bool:
+    """An ANNOUNCE NOW occurrence takes the interruption path only while
+    station.announcements.now_enabled is on. Off (the default), it is an
+    ordinary announcement of the exact words, at the next boundary."""
+    return occ.get("mode") == announce_copy.MODE_NOW and bool(cfg.get("now_enabled"))
+
+
+def _now_window_end(start_dt: datetime, cfg: dict[str, Any]) -> datetime:
+    return min(_window_end(start_dt, cfg), start_dt + timedelta(seconds=NOW_LATE_S))
+
+
+def _now_deadline(occ: dict[str, Any], cfg: dict[str, Any],
+                  local_now: datetime) -> datetime | None:
+    """THE deadline of an ANNOUNCE NOW occurrence (B3, Lab Part A on Delta 4):
+    the instant after which it may not air, whichever stage it is in. A typed
+    request's is fixed when it is typed (`now_deadline`); a calendar one's is
+    its NOW window. The scheduler expires by it, hands announce_now what is
+    left of it (expires_in), and closes a hand-over still unsent when it
+    passes. None for an unreadable start."""
+    stored = _parse_dt(occ.get("now_deadline"))
+    if stored is not None and stored.tzinfo is not None:
+        return stored.astimezone(local_now.tzinfo)
+    start = _start_local(occ, local_now)
+    return None if start is None else _now_window_end(start, cfg)
+
+
+def _due_now_mode(state: dict[str, Any], local_now: datetime,
+                  cfg: dict[str, Any]) -> dict[str, Any] | None:
+    """The earliest due ANNOUNCE NOW occurrence on a selected calendar."""
+    due = [o for o in state["occurrences"].values()
+           if o["state"] == SCHEDULED and _now_mode_on(o, cfg)
+           and o["source"] != REQUEST_SOURCE
+           and _selected(state, o["source"])
+           and (start := _start_local(o, local_now)) is not None
+           and start <= local_now
+           and local_now <= (_now_deadline(o, cfg, local_now) or start)]
+    due.sort(key=lambda o: str(o.get("start") or ""))
+    return due[0] if due else None
+
+
+def _commit_now(occ: dict[str, Any], queue_id: str, local_now: datetime,
+                cfg: dict[str, Any], source: str = "calendar") -> str:
+    """Hand a due ANNOUNCE NOW occurrence to announce_now (once: the request
+    key is the occurrence id, so a repeated pass returns the same request).
+    A Request Line occurrence is keyed `rl:<id>`, a calendar one `cal:<id>`.
+    B3: announce_now is handed what is LEFT of the occurrence's deadline, so
+    a hand-over late in the window never buys a fresh ten minutes."""
+    import announce_now
+    key = "rl" if source == REQUEST_SOURCE else "cal"
+    deadline = _now_deadline(occ, cfg, local_now)
+    left = None if deadline is None else (deadline - local_now).total_seconds()
+    try:
+        rec = announce_now.submit(occ["payload"], voice_id=occ.get("voice_request"),
+                                  request_id=f"{key}:{occ['id']}", source=source,
+                                  queue_id=queue_id, expires_in=left)
+    except announce_now.Refused as exc:
+        if exc.reason == announce_now.REFUSED_BUSY:
+            return "now_busy"            # stays scheduled: the next pass asks again
+        if exc.reason == announce_now.REFUSED_LATE:
+            with _state_lock:
+                state = load_state()
+                o = state["occurrences"].get(occ["id"])
+                if o and o["state"] == SCHEDULED:
+                    o.update(state=EXPIRED, expire_reason=_now_waited_out(o),
+                             updated_at=local_now.isoformat())
+                    _save_state(state)
+            return "now_late"
+        if exc.reason == announce_now.REFUSED_DISABLED \
+                and source != REQUEST_SOURCE:
+            return "now_disabled"        # switched off just now: the next pass
+                                         # airs it at a boundary, as EXACT
+        if exc.reason == announce_now.REFUSED_DISABLED:
+            _expire_request(occ["id"], REQUEST_SWITCHED_OFF, local_now)
+            return "now_disabled"        # a typed request is cancelled, never
+                                         # moved to a boundary
+        with _state_lock:
+            state = load_state()
+            o = state["occurrences"].get(occ["id"])
+            if o and o["state"] == SCHEDULED:
+                o.update(state=EXPIRED, expire_reason=f"now_refused:{exc.reason}",
+                         updated_at=local_now.isoformat())
+                _save_state(state)
+        return "now_refused"
+    # bound to a request still live with the same words (duplicate_of): its
+    # airing is still to come, after this occurrence was due, so its outcome
+    # is this one's. A NOT_REPEATED record is this occurrence's OWN (D7-1).
+    rid = rec.get("duplicate_of") or rec["id"]
+    not_repeated = rec.get("state") == announce_now.NOT_REPEATED
+    with _state_lock:
+        state = load_state()
+        o = state["occurrences"].get(occ["id"])
+        if o and o["state"] == SCHEDULED:
+            o.update(state=COMMITTED, now_request_id=rid, committed_at=local_now.isoformat(),
+                     origin=announce_copy.MODE_NOW, updated_at=local_now.isoformat())
+            if not_repeated:
+                # closed at once: the same words had just aired; never SPENT
+                # (it did not air) and never "sending" (nothing will)
+                _reconcile_now(o, local_now, cfg)
+            _save_state(state)
+    return "now_not_repeated" if not_repeated else "now_committed"
+
+
+def _reconcile_now(occ: dict[str, Any], local_now: datetime,
+                   cfg: dict[str, Any]) -> bool:
+    """A committed ANNOUNCE NOW occurrence adopts its request's outcome. An
+    unconfirmed request may have aired: it is never offered again.
+
+    B3 (and R-2, which did this for typed requests only): one deadline. A
+    hand-over still unsent when the occurrence's deadline passes -- waiting
+    in announce_now, rendering, or rendered and held back -- is cancelled
+    there before anything reaches Music Assistant and expires here saying
+    why. However the deadline is noticed (here, or by announce_now itself),
+    the occurrence's expire_reason is the same: what it waited on, else
+    now_late."""
+    import announce_now
+    rec = announce_now.get(occ["now_request_id"])
+    stamp = local_now.isoformat()
+    if rec is None:
+        occ.update(state=EXPIRED, expire_reason="now_request_lost", updated_at=stamp)
+        return True
+    st = rec.get("state")
+    occ["confirmation"] = st
+    if st == announce_now.COMPLETED:
+        occ.update(state=SPENT, aired_at=rec.get("started_at"), spoken_text=rec.get("text"),
+                   voice=rec.get("voice"), updated_at=stamp)
+        return True
+    if st == announce_now.UNCONFIRMED:
+        occ.update(state=EXPIRED, expire_reason=UNCONFIRMED_AFTER_INSERT, spoken_text=rec.get("text"),
+                   updated_at=stamp)
+        return True
+    if st == announce_now.NOT_REPEATED:
+        # D7-1: the same words had just aired on this speaker (repeat_of). This
+        # occurrence did not air: expired, saying so -- never SPENT
+        occ.update(state=EXPIRED,
+                   expire_reason=f"{NOT_REPEATED}:{rec.get('reason') or announce_now.ALREADY_ANNOUNCED}",
+                   updated_at=stamp)
+        return True
+    if st == announce_now.EXPIRED:
+        why = rec.get("reason")
+        occ.update(state=EXPIRED,
+                   expire_reason=why if why and why != announce_now.LATE else "now_late",
+                   updated_at=stamp)
+        return True
+    if st in (announce_now.FAILED, announce_now.CANCELLED):
+        occ.update(state=EXPIRED, expire_reason=f"now_{st}:{rec.get('reason') or ''}".rstrip(":"),
+                   updated_at=stamp)
+        return True
+    deadline = _now_deadline(occ, cfg, local_now)
+    if deadline is None or local_now <= deadline:
+        return False
+    if st not in (announce_now.REQUESTED, announce_now.RENDERING, announce_now.RENDERED):
+        return False                     # handed to MA: its outcome is adopted
+    why = rec.get("waiting_reason") or "now_late"
+    key = "rl" if occ.get("source") == REQUEST_SOURCE else "cal"
+    if rec.get("request_id") != f"{key}:{occ['id']}":
+        # bound to another caller's request (announce_now's same-words rule):
+        # this occurrence's deadline is not that request's, so it is left to
+        # its own, and only this occurrence closes -- unaired here
+        occ.update(state=EXPIRED, expire_reason=why, updated_at=stamp)
+        return True
+    try:
+        rec = announce_now.cancel(occ["now_request_id"])
+    except KeyError:
+        return False
+    if rec.get("state") != announce_now.CANCELLED:
+        return False
+    occ.update(state=EXPIRED, expire_reason=why, updated_at=stamp)
+    return True
+
+
+# --- REQUEST LINE announcements ------------------------------------------------
+#
+# Owner 2026-11-18: a typed "tell everyone dinner's ready" from the Request Line
+# is an ANNOUNCE NOW occurrence in THIS store, scheduled by THIS pass -- not a
+# second queue. It inherits the store's durability (a restart keeps it; a spent
+# or expired one never comes back), the D1 Endless Mix wait, the NOW window and
+# the outcome adopted from announce_now (only `completed` is SPENT: it aired).
+# What it adds:
+#   * IDENTITY from the caller's request_id (sha1 of request_line|request_id):
+#     the same typed line sent twice -- or again after a restart -- is the
+#     same occurrence, never a second airing;
+#   * BINDING to the speaker and the session the DJ was on when it was typed:
+#     only that queue's pass may air it, and a new session there expires it
+#     (session_changed); it never follows the listener to another speaker;
+#   * ORDERING: it waits while a News event or any program audio -- a DJ
+#     break, a liner, a calendar announcement -- is prepared, ready, queued as
+#     next or on air for that queue (_program_ahead), and an ordinary DJ break
+#     does not start in front of it (ordinary_dj_block_reason);
+#   * no boundary airing, ever: switched off while it waits, it is cancelled
+#     (now_disabled), not moved to a song boundary;
+#   * its OWN outcome (D7-1, Lab on Delta 7): the same words while an earlier
+#     one still waits are that one (duplicate_of: it airs after both were
+#     typed). The same words a moment after they AIRED on the speaker are a
+#     new occurrence closed at once as not_repeated:already_announced --
+#     never the earlier one, never `aired`. A typed line whose announcement
+#     has already ended is never mistaken for one still waiting: its outcome
+#     is adopted before the comparison.
+REQUEST_SOURCE = "request_line"
+#: Typed announcements live (queued or on their way) PER SPEAKER. B2 (Lab
+#: Part A on Delta 4): three waiting for one speaker -- behind its News, on
+#: its Endless Mix -- refused every other speaker as busy.
+REQUEST_LIVE_CAP = 3
+REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+REQUEST_SWITCHED_OFF = "now_disabled"
+SESSION_CHANGED = "session_changed"
+WAIT_NEWS = "news_ahead"
+WAIT_BREAK = "break_ahead"
+WAIT_ANNOUNCEMENT = "announcement_ahead"
+#: news_schedule states in which a bulletin is prepared, ready, queued as the
+#: next item or on air (ARMED: a fresh bulletin holds the next boundary)
+NEWS_AHEAD_STATES = ("armed", "rendering", "ready", "queued",
+                     "intro_airing", "bulletin_airing")
+#: dj_breaks states in which a row is prepared, ready, queued or on air (a
+#: merely planned intent has rendered nothing and is not ahead)
+ROW_AHEAD_STATES = ("rendering", "ready", "queued", "airing")
+
+
+class RequestRefused(ValueError):
+    """A typed announcement that will not be accepted. `reason` uses
+    announce_now's words where one exists (disabled, busy,
+    no_active_station, empty, too_long, control_characters)."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def request_occurrence_id(request_id: str) -> str:
+    return hashlib.sha1(f"{REQUEST_SOURCE}|{request_id}".encode("utf-8")
+                        ).hexdigest()[:16]
+
+
+def submit_request(text: Any, *, request_id: Any, queue_id: str | None,
+                   session_id: str | None, now: datetime | None = None
+                   ) -> dict[str, Any]:
+    """Accept one typed announcement for the speaker (queue_id) and session
+    the DJ is on. Returns its status view (`replayed: True` for a request_id
+    already known; `duplicate_of` when the same words are already waiting for
+    the same speaker; phase `not_repeated` when they aired there a moment
+    ago, D7-1). Raises RequestRefused. Nothing airs from here: the
+    scheduler pass decides when."""
+    import announce_now
+    import dj_context
+    import settings as settings_mod
+    if not isinstance(request_id, str) or not REQUEST_ID_RE.match(request_id):
+        raise RequestRefused(announce_now.INVALID_REQUEST_ID)
+    try:
+        words = announce_now.clean_text(text)
+    except announce_now.Refused as exc:
+        raise RequestRefused(exc.reason) from None
+    now_dt = now or service_clock.legacy_now()
+    local_now = dj_context.station_now(now_dt)
+    oid = request_occurrence_id(request_id)
+    cfg = settings_mod.announcements_config()
+    with _state_lock:
+        state = load_state()
+        occs = state["occurrences"]
+        known = occs.get(oid)
+        if known is not None:
+            # the same typed line again (a resend, a reload, a restart): its
+            # outcome so far, adopted now -- never a second announcement
+            if local_now is not None and not cfg.get("problem") \
+                    and _reconcile_request(known, local_now, cfg):
+                _save_state(state)
+            view = _request_view(known)
+            view["replayed"] = True
+            return view
+        # refusals in the order a listener can act on them
+        if cfg.get("problem"):
+            raise RequestRefused("config_unavailable")
+        if not cfg.get("enabled"):
+            raise RequestRefused("announcements_disabled")
+        if not cfg.get("now_enabled"):
+            raise RequestRefused(announce_now.REFUSED_DISABLED)
+        if not queue_id or not session_id:
+            raise RequestRefused(announce_now.REFUSED_NO_TARGET)
+        if local_now is None:
+            raise RequestRefused("station_clock_unknown")
+        sha = _payload_sha(announce_copy.MODE_NOW, words)
+        # D7-1: a typed line handed over whose announcement has already ended
+        # (aired, failed, ...) is not waiting. Its outcome is adopted first, so
+        # a repeat is never bound to it -- and never says its "aired".
+        settled = False
+        for o in occs.values():
+            if o.get("source") == REQUEST_SOURCE and o["state"] == COMMITTED \
+                    and o.get("queue_id") == queue_id:
+                settled = _reconcile_request(o, local_now, cfg) or settled
+        if settled:
+            _save_state(state)
+        live = [o for o in occs.values() if o.get("source") == REQUEST_SOURCE
+                and o["state"] in (SCHEDULED, COMMITTED)
+                and o.get("queue_id") == queue_id]
+        for o in live:
+            if o.get("payload_sha") == sha:
+                view = _request_view(o)
+                view["duplicate_of"] = o["id"]
+                return view
+        # D7-1: the same words AIRED on this speaker a moment ago (announce_now's
+        # same-words rule, which would not air them again): this line's own
+        # occurrence, closed now -- it takes no waiting slot and nothing airs
+        aired = announce_now.recently_aired(words, queue_id)
+        if aired is None and len(live) >= REQUEST_LIVE_CAP:
+            raise RequestRefused(announce_now.REFUSED_BUSY)
+        stamp = local_now.isoformat()
+        occs[oid] = {
+            "id": oid, "source": REQUEST_SOURCE, "start": stamp, "end": None,
+            "mode": announce_copy.MODE_NOW, "payload": words,
+            "payload_sha": sha, "state": SCHEDULED, "invalid_reason": None,
+            "first_seen": stamp, "updated_at": stamp, "break_token": None,
+            "origin": None, "spoken_text": None, "aired_at": None,
+            "attempts": 0, "expire_reason": None,
+            "edited_after_commit": False, "voice_request": None,
+            "voice": None, "request_id": request_id, "queue_id": queue_id,
+            "session_id": session_id,
+            # B3: the one deadline, fixed when it is typed
+            "now_deadline": _now_window_end(local_now, cfg).isoformat(),
+        }
+        if aired is not None:
+            occs[oid].update(state=EXPIRED, repeat_of=aired["id"],
+                             expire_reason=f"{NOT_REPEATED}:{announce_now.ALREADY_ANNOUNCED}")
+            logger.info("announcement %s (typed): not repeated -- the same words aired "
+                        "on %s a moment ago (%s)", oid, queue_id, aired["id"])
+        _prune(state, local_now)
+        _save_state(state)
+        return _request_view(occs[oid])
+
+
+def request_status(oid: str, now: datetime | None = None
+                   ) -> dict[str, Any] | None:
+    """One typed announcement's status, its outcome adopted on read (so it is
+    truthful even when no pass runs: the music stopped, the speaker idle).
+    None for an id this store does not hold."""
+    import dj_context
+    import settings as settings_mod
+    now_dt = now or service_clock.legacy_now()
+    local_now = dj_context.station_now(now_dt)
+    cfg = settings_mod.announcements_config()
+    with _state_lock:
+        state = load_state()
+        occ = state["occurrences"].get(str(oid))
+        if occ is None or occ.get("source") != REQUEST_SOURCE:
+            return None
+        if local_now is not None and not cfg.get("problem") \
+                and _reconcile_request(occ, local_now, cfg):
+            _save_state(state)
+        return _request_view(occ)
+
+
+def _request_view(occ: dict[str, Any]) -> dict[str, Any]:
+    """queued -> sending -> aired, or unconfirmed / failed / cancelled /
+    expired / not_repeated. `aired` only once announce_now reported
+    `completed` (a start was seen and Music Assistant finished) for THIS
+    typed line: nothing else may say it was heard. not_repeated (D7-1): the
+    same words had just aired on the speaker, so this one was not aired."""
+    st, why = occ["state"], str(occ.get("expire_reason") or "")
+    if st == SCHEDULED:
+        phase = "queued"
+    elif st == COMMITTED:
+        phase = "sending"
+    elif st == SPENT:
+        phase = "aired"
+    elif why == UNCONFIRMED_AFTER_INSERT:
+        phase = "unconfirmed"
+    elif why.startswith(("now_failed", "now_refused")):
+        phase = "failed"
+    elif why.startswith("now_cancelled") or why == REQUEST_SWITCHED_OFF:
+        phase = "cancelled"
+    elif why.startswith(NOT_REPEATED + ":"):
+        phase = "not_repeated"
+    else:
+        phase = "expired"
+    out = {"id": occ["id"], "request_id": occ.get("request_id"),
+           "phase": phase, "state": st, "queue_id": occ.get("queue_id"),
+           "created_at": occ.get("first_seen")}
+    deadline = _parse_dt(occ.get("now_deadline"))
+    start = _parse_dt(occ.get("start"))
+    if deadline is not None:
+        out["wait_until"] = deadline.isoformat()
+    elif start is not None:
+        out["wait_until"] = (start + timedelta(seconds=NOW_LATE_S)).isoformat()
+    if st == SCHEDULED and occ.get("waiting_reason"):
+        out["waiting_reason"] = occ["waiting_reason"]
+    if why:
+        out["expire_reason"] = why
+        if ":" in why:
+            out["reason"] = why.split(":", 1)[1]
+    if st == SPENT and occ.get("aired_at"):
+        out["aired_at"] = occ["aired_at"]
+    return out
+
+
+def _reconcile_request(occ: dict[str, Any], local_now: datetime,
+                       cfg: dict[str, Any]) -> bool:
+    """A typed announcement's own reconciliation. True when it changed."""
+    stamp = local_now.isoformat()
+    if occ["state"] == COMMITTED and occ.get("now_request_id"):
+        # R-2 (ten minutes at most, in all) is B3's one deadline: there
+        return _reconcile_now(occ, local_now, cfg)
+    if occ["state"] != SCHEDULED:
+        return False
+    if not cfg.get("now_enabled"):
+        occ.update(state=EXPIRED, expire_reason=REQUEST_SWITCHED_OFF,
+                   updated_at=stamp)
+        return True
+    deadline = _now_deadline(occ, cfg, local_now)
+    if deadline is None or local_now > deadline:
+        occ.update(state=EXPIRED, expire_reason=_now_waited_out(occ),
+                   updated_at=stamp)
+        return True
+    return False
+
+
+def _due_request(state: dict[str, Any], queue_id: str, session: Any,
+                 local_now: datetime, cfg: dict[str, Any]
+                 ) -> tuple[dict[str, Any] | None, bool]:
+    """The earliest waiting typed announcement for THIS speaker and session.
+    One for the same speaker under a different session is expired
+    (session_changed): it belonged to the music that was playing then.
+    Returns (occurrence or None, whether the store changed)."""
+    if not cfg.get("now_enabled"):
+        return None, False
+    sid = _session_id(session)
+    changed = False
+    mine = sorted((o for o in state["occurrences"].values()
+                   if o.get("source") == REQUEST_SOURCE
+                   and o["state"] == SCHEDULED
+                   and o.get("queue_id") == queue_id),
+                  key=lambda o: str(o.get("start") or ""))
+    due = None
+    for o in mine:
+        if o.get("session_id") != sid:
+            o.update(state=EXPIRED, expire_reason=SESSION_CHANGED,
+                     updated_at=local_now.isoformat())
+            changed = True
+            continue
+        start = _start_local(o, local_now)
+        deadline = _now_deadline(o, cfg, local_now)
+        if due is None and start is not None and deadline is not None \
+                and start <= local_now <= deadline:
+            due = o
+    return due, changed
+
+
+def _program_ahead(queue_id: str, db_path=None) -> str | None:
+    """Is a News event or program audio ahead of a typed announcement on this
+    queue -- prepared, ready, queued as the next item, or on air? Unreadable
+    is ahead (the announcement waits; its window bounds the wait)."""
+    try:
+        import news_schedule
+        ns = news_schedule.load_state()
+        if ns.get("state") in NEWS_AHEAD_STATES \
+                and ns.get("queue_id") in (None, "", queue_id):
+            return WAIT_NEWS
+    except Exception:  # noqa: BLE001 - fail closed: wait
+        logger.warning("news state unreadable (typed announcement waits)",
+                       exc_info=True)
+        return "news_check_failed"
+    import dj_engine
+    try:
+        rows = dj_engine.active_breaks(queue_id, db_path)
+    except Exception:  # noqa: BLE001
+        logger.warning("break rows unreadable (typed announcement waits)",
+                       exc_info=True)
+        return "rows_unreadable"
+    for row in rows:
+        if row["state"] in ROW_AHEAD_STATES:
+            purpose = dj_engine.break_purpose(row.get("telemetry"))
+            return (WAIT_ANNOUNCEMENT
+                    if purpose == dj_engine.PURPOSE_ANNOUNCEMENT else WAIT_BREAK)
+    return None
+
+
+def _expire_request(oid: str, reason: str, local_now: datetime) -> None:
+    with _state_lock:
+        state = load_state()
+        o = state["occurrences"].get(oid)
+        if o and o["state"] == SCHEDULED:
+            o.update(state=EXPIRED, expire_reason=reason,
+                     updated_at=local_now.isoformat())
+            _save_state(state)
+
+
+def _request_waiting_on(state: dict[str, Any], queue_id: str) -> bool:
+    """A typed announcement is waiting for this queue inside its window: the
+    DJ does not start a new break in front of it. ONLY while it waits on
+    nothing yet or on News. The DJ's pass reads this as a whole-pass block,
+    so a request waiting BEHIND a DJ break or an announcement row must not
+    block that row's own insertion (each would wait for the other until the
+    window closed); on an Endless Mix no DJ break airs anyway. Reads the
+    station clock only when such a request exists (the DJ asks every pass)."""
+    waiting = [o for o in state["occurrences"].values()
+               if o.get("source") == REQUEST_SOURCE and o["state"] == SCHEDULED
+               and o.get("queue_id") == queue_id
+               and o.get("waiting_reason") in (None, WAIT_NEWS)]
+    if not waiting:
+        return False
+    try:
+        import dj_context
+        local_now = dj_context.station_now(service_clock.legacy_now())
+    except Exception:  # noqa: BLE001
+        return False
+    if local_now is None:
+        return False
+    for o in waiting:
+        start = _start_local(o, local_now)
+        if start is None:
+            continue
+        # B3: exactly until the request's own deadline (an older record
+        # without one: the ten minutes it was accepted under)
+        stored = _parse_dt(o.get("now_deadline"))
+        deadline = (stored.astimezone(local_now.tzinfo)
+                    if stored is not None and stored.tzinfo is not None
+                    else start + timedelta(seconds=NOW_LATE_S))
+        if start <= local_now <= deadline:
+            return True
+    return False
+
+
 def _due_occurrence(state: dict[str, Any], local_now: datetime,
                     cfg: dict[str, Any]) -> dict[str, Any] | None:
     due = [o for o in state["occurrences"].values()
            if o["state"] == SCHEDULED and _selected(state, o["source"])
+           and o["source"] != REQUEST_SOURCE      # never a boundary airing
+           and not _now_mode_on(o, cfg)
            and (start := _start_local(o, local_now)) is not None
            and start <= local_now <= _window_end(start, cfg)]
     due.sort(key=lambda o: str(o.get("start") or ""))
@@ -1050,6 +1679,68 @@ def _boundary_blocked(session: dict[str, Any], queue_id: str,
 MIN_INSERT_LEAD_S = 15.0
 
 
+def _queue_incompatible(queue_id: str, deps: dict[str, Any]) -> str | None:
+    """queue_compat's answer on one fresh read of the queue: its reason when
+    Music Assistant confirms a dynamic queue it cannot carry ParlorWave's
+    audio in, else None -- and None when the queue cannot be read (the
+    claim door in dj_engine.try_insert still asks before anything is sent).
+    Never raises."""
+    try:
+        import ma_queue
+        import queue_compat
+        read = deps.get("state_fn") or ma_queue.queue_state
+        return queue_compat.blocks(read(queue_id), queue_id)
+    except Exception:  # noqa: BLE001 - unreadable: the old path decides
+        return None
+
+
+def _now_unsafe(queue_id: str, deps: dict[str, Any]) -> str | None:
+    """May ANNOUNCE NOW hold this queue? One fresh read. queue_compat's
+    reason first (an Endless Mix this MA cannot carry audio in); then R-1
+    (owner, 11-18 final Lab review): a queue MA CONFIRMS is dynamic is not
+    held even when playback.dynamic_queue_sound_effects says 'supported' --
+    that setting is about inserts, and a safe pause/resume of a dynamic queue
+    has not been demonstrated (announce_now.WAIT_DYNAMIC). Unreadable, or a
+    queue that does not say: None (announce_now's own reads still decide, and
+    it applies the same rule before any hold). Never raises."""
+    try:
+        import announce_now
+        import ma_queue
+        import queue_compat
+        read = deps.get("state_fn") or ma_queue.queue_state
+        st = read(queue_id)
+        blocked = queue_compat.blocks(st, queue_id)
+        if blocked:
+            return blocked
+        if isinstance(st, dict) and st.get("is_dynamic") is True \
+                and not announce_now.DYNAMIC_PAUSE_RESUME_VERIFIED:
+            return announce_now.WAIT_DYNAMIC
+        return None
+    except Exception:  # noqa: BLE001 - unreadable: the old path decides
+        return None
+
+
+def _note_waiting(oid: str | None, reason: str | None) -> None:
+    """Remember (or forget) why a SCHEDULED occurrence is waiting. Written
+    only when it changes; a store that cannot be read is left alone."""
+    if not oid:
+        return
+    try:
+        with _state_lock:
+            state = load_state()
+            occ = state["occurrences"].get(oid)
+            if occ is None or occ.get("state") != SCHEDULED \
+                    or occ.get("waiting_reason") == reason:
+                return
+            if reason:
+                occ["waiting_reason"] = reason
+            else:
+                occ.pop("waiting_reason", None)
+            _save_state(state)
+    except StoreUnavailable:
+        return
+
+
 def _too_late_in_track(queue_id: str, deps: dict[str, Any]) -> str | None:
     """'late_in_track' when the current track has less than
     MIN_INSERT_LEAD_S left; None otherwise, and whenever that cannot be
@@ -1098,7 +1789,7 @@ def _build_copy(occ: dict[str, Any], cfg: dict[str, Any],
     otherwise (or on any failure) renders deterministically. This can
     not return empty for a valid occurrence."""
     payload = str(occ.get("payload") or "")
-    if occ.get("mode") == announce_copy.MODE_EXACT:
+    if announce_copy.is_exact_words(occ.get("mode")):
         return payload, "exact"
     if cfg.get("smart_rewriting") and _writer_usable(deps):
         draft, reject = _smart_draft(payload, deps)
@@ -1198,6 +1889,7 @@ def _commit(occ: dict[str, Any], session: dict[str, Any], queue_id: str,
             dj_engine.revoke(token, service_clock.legacy_now(), db_path,
                              reason="announcement_occurrence_gone")
             return "occurrence_gone"
+        live.pop("waiting_reason", None)    # it no longer waits
         live.update(state=COMMITTED, break_token=token, origin=origin,
                     spoken_text=copy, voice=voice,
                     attempts=int(live.get("attempts") or 0) + 1,
@@ -1236,10 +1928,10 @@ def _resolve_voice(occ: dict[str, Any], cfg: dict[str, Any]
     lost announcement."""
     requested = occ.get("voice_request") or None
     default = cfg.get("default_voice_id") or None
-    if cfg.get("combine_with_dj") and occ.get("mode") != announce_copy.MODE_EXACT:
-        # Combined with the DJ, the announcement voice setting is EXACT's.
-        # A plain ANNOUNCE is the DJ's line, in the on-air DJ voice,
-        # standalone or not; an explicit per-event `voice:` request still applies.
+    if cfg.get("combine_with_dj") and not announce_copy.is_exact_words(occ.get("mode")):
+        # V2: the announcement voice setting is EXACT's. A plain ANNOUNCE
+        # is the DJ's line, in the on-air DJ voice, standalone or not; an
+        # explicit per-event `voice:` request still applies.
         default = None
     out: dict[str, Any] = {"requested": requested, "voice_id": None,
                            "voice_identity": None, "reason": None,
@@ -1325,7 +2017,8 @@ def _insert_ready(occ: dict[str, Any], session: dict[str, Any],
         insert_fn=deps.get("insert_fn"), db_path=db_path,
         items_fn=deps.get("items_fn"),
         # durable evidence BEFORE the claim; no evidence, no claim
-        before_claim=lambda: _record_handoff(oid, token, HANDOFF_PENDING))
+        before_claim=lambda: _record_handoff(oid, token, HANDOFF_PENDING),
+        verify_fn=deps.get("verify_fn"))
     if result == "queued":
         _record_handoff(oid, token, HANDOFF_INSERTED, strict=False)
         return "queued"
@@ -1370,7 +2063,7 @@ def _insert_ready(occ: dict[str, Any], session: dict[str, Any],
 
 def _combinable(occ: dict[str, Any]) -> bool:
     return (occ.get("state") == SCHEDULED
-            and occ.get("mode") != announce_copy.MODE_EXACT
+            and not announce_copy.is_exact_words(occ.get("mode"))
             and not occ.get("voice_request"))
 
 
@@ -1567,6 +2260,8 @@ def ordinary_dj_block_reason(queue_id: str, db_path=None) -> str | None:
     boundary gate itself still serializes actual insertion."""
     try:
         state = load_state()
+        if _request_waiting_on(state, queue_id):
+            return "announcement_requested"
         committed = [o for o in state["occurrences"].values()
                      if o["state"] == COMMITTED and not o.get("carrier")]
         if not committed:
@@ -1626,6 +2321,8 @@ def status_snapshot(db_path=None) -> dict[str, Any]:
             out["spoken_text"] = occ["spoken_text"]
         if occ.get("expire_reason"):
             out["expire_reason"] = occ["expire_reason"]
+        if occ["state"] == SCHEDULED and occ.get("waiting_reason"):
+            out["waiting_reason"] = occ["waiting_reason"]
         if occ.get("edited_after_commit"):
             out["edited_after_commit"] = True
         if occ.get("voice_request"):
@@ -1636,11 +2333,14 @@ def status_snapshot(db_path=None) -> dict[str, Any]:
             out["delivery"] = occ["delivery"]
         if occ.get("confirmation"):
             out["confirmation"] = occ["confirmation"]
+        if occ.get("now_request_id"):   # ANNOUNCE NOW: the request that carried it
+            out["now_request_id"] = occ["now_request_id"]
         if occ.get("voice"):
             out["voice"] = occ["voice"]
         return out
 
-    occs = list(state["occurrences"].values())
+    occs = [o for o in state["occurrences"].values()
+            if o.get("source") != REQUEST_SOURCE]   # their own status route
     active = sorted((o for o in occs
                      if o["state"] in (SCHEDULED, COMMITTED, INVALID)),
                     key=lambda o: str(o.get("start") or ""))

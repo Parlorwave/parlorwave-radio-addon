@@ -62,7 +62,7 @@ _TOKEN = re.compile(r"^[a-f0-9]{32}$")
 _REF = re.compile(r"^[a-f0-9]{16}$")
 _CODE = re.compile(r"[a-z][a-z0-9_]*")
 _EVENTS = {"planner_decision", "aired", "insert", "completed", "opportunity_suppressed"}
-OUTCOMES = ("accepted", "fallback", "rejected", "suppressed", "delivery_failure", "program", "unknown")
+OUTCOMES = ("accepted", "talk", "fallback", "rejected", "suppressed", "delivery_failure", "program", "unknown")
 KINDS = ("dj_break", "news_intro", "announcement", "all")
 OBLIGATION_KEYS = ("station_time", "weather", "calendar")
 #: stands in for every free-text field of a break that carried an announcement
@@ -77,9 +77,25 @@ _POLICY_REVOKES = {"news_boundary_owned", "announcement_boundary_owned", "statio
 #: (the public Alpha's default). Only deterministic_fallback -- a writer that
 #: failed, and the floor that hosted instead -- is a fallback.
 _AS_WRITTEN = {"smart_planner", "ollama_primary", "story_prepared", "deterministic_primary"}
+#: TALK MODE (dj.nuggets = talk) hosts from Music Assistant's own sentences
+#: with no writer asked, by design, and airs under the floor's writer mode
+#: with this fallback reason. It is its own outcome, `talk`, and never a
+#: rejection: counted as a writer fallback it made one day's card read
+#: "91 % fell to the floor" when 7 % had (Lab 2026-11-08, F1).
+_TALK_REASON = "music_talk"
+#: the writer as the panel names it: the free-text writer's mode carries the
+#: inference provider's name, which no panel source may (the integration's
+#: standing invariant), so it is published as `free_text`
+_PUBLIC_WRITERS = {"ollama_primary": "free_text"}
+
+
+def public_writer(mode: str | None) -> str | None:
+    """A writer mode as the diagnostics answer publishes it for display."""
+    return _PUBLIC_WRITERS.get(mode, mode) if mode else mode
 _PLANNER_OWN = {"model_said_nothing", "no_material"}
 _GENERATION = {"timeout", "provider_error", "invalid_result", "truncated_generation"}
-_INSERT_FAILED = {"insert_rejected", "successor_mismatch", "head_changed", "ma_api_failure", "lifecycle_unsafe"}
+_INSERT_FAILED = {"insert_rejected", "successor_mismatch", "head_changed", "ma_api_failure", "lifecycle_unsafe",
+                  "insert_vanished"}
 #: the deterministic floor's fact names -> the obligation they pay
 _FLOOR_FACTS = {"ending": "ending_track", "next": "next_track", "station_time": "station_time",
                 "current_weather": "weather", "calendar_event": "calendar"}
@@ -93,6 +109,7 @@ _HEADLINES = {
     "fact_subject_not_said": "A cited fact's subject was not said",
     "fact_relationship_drift": "A cited relationship was restated differently",
     "required_hosting_unmet": "Owed hosting (tracks, time, weather) not met",
+    "music_talk_unavailable": "Talk mode could not host it, so the station floor did",
     "model_said_nothing": "The model chose silence",
     "no_material": "Nothing to host",
     "timeout": "The writer timed out",
@@ -105,6 +122,7 @@ _HEADLINES = {
     "too_late": "Too late for its boundary",
     "head_changed": "The playing item changed before insertion",
     "insert_rejected": "Insertion refused before air",
+    "insert_vanished": "Music Assistant accepted the break, then rebuilt the upcoming songs without it",
     "cut": "Cut short on air",
 }
 
@@ -292,6 +310,8 @@ def _why(outcome: str, ev: dict[str, Any]) -> dict[str, Any]:
     elif dec and dec.get("action") == "say_nothing":
         code, source, guard = dec.get("reason"), "planner_decision.reason", dec.get("guard_category")
         stage = _stage_for_planner(code)
+    elif outcome == "talk":
+        stage = "talk_mode"
     elif aired and (aired.get("writer") or {}).get("fallback_reason"):
         code, source = aired["writer"]["fallback_reason"], "aired.writer.fallback_reason"
         wag = tel.get("writer_authority_guard") or {}
@@ -442,7 +462,15 @@ def _outcome(ev: dict[str, Any], kind: str) -> str:
     mode = aired.get("writer_mode")
     if mode in _AS_WRITTEN:
         return "accepted"
+    if _is_talk(aired):
+        return "talk"
     return "fallback" if mode == "deterministic_fallback" else "unknown"
+
+
+def _is_talk(aired: dict | None) -> bool:
+    """A break talk mode hosted (no writer asked), as the aired record says."""
+    return bool(aired) and aired.get("writer_mode") == "deterministic_fallback" and \
+        (aired.get("writer") or {}).get("fallback_reason") == _TALK_REASON
 
 
 def _writer_outcome(ev: dict[str, Any]) -> str | None:
@@ -450,6 +478,8 @@ def _writer_outcome(ev: dict[str, Any]) -> str | None:
     mode = (aired or {}).get("writer_mode")
     if mode in _AS_WRITTEN:
         return "accepted"
+    if _is_talk(aired):
+        return "talk"
     if mode == "deterministic_fallback":
         return "floor"
     if mode:
@@ -468,6 +498,8 @@ def _completion(aired: dict | None) -> tuple[str | None, dict]:
         return "station_tail", comp
     if not aired:
         return None, {}
+    if _is_talk(aired):
+        return "talk", {}
     return ("floor" if aired.get("writer_mode") == "deterministic_fallback" else "none"), {}
 
 
@@ -593,6 +625,7 @@ def _detail(token: str, recs: list[dict[str, Any]], row: dict | None) -> dict[st
         "final_text": mask(aired.get("text")) if ev["aired"] else None,
         "lifecycle": "rendered" if ev["aired"] else None,   # heard only if delivery says so
         "word_count": aired.get("word_count"), "writer_mode": aired.get("writer_mode"),
+        "writer_label": "talk" if _is_talk(ev["aired"]) else public_writer(aired.get("writer_mode")),
         "template_id": writer.get("template_id"),
         "floor_aired": (aired.get("writer_mode") == "deterministic_fallback") if ev["aired"] else None,
         "service_completion": mode,

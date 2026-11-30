@@ -80,6 +80,11 @@ def writer_block(writer: dict[str, Any],
     """
     llm = writer["mode"] == "llm"
     reachable = bool(llm_probe.get("ok")) if llm_probe else None
+    # What the model's answers have amounted to (Lab Alpha 5 candidate
+    # acceptance 2026-11-04, W2b): the drafts it has written since the DJ
+    # started, and the reason its latest answers were no break, if that is
+    # what they were. Reachable is the health probe; written is writing.
+    record = _planner_backoff() if llm else {}
     return {
         "configured": True,       # the deterministic writer always is
         "provider": writer["provider"] if llm else "deterministic",
@@ -93,6 +98,9 @@ def writer_block(writer: dict[str, Any],
                 "provider": writer["provider"] if llm else None,
                 "model": writer["model"] or None},
         "llm_reachable": reachable,
+        "llm_written": int(record.get("written") or 0) if llm else None,
+        "llm_last_failure": ((record.get("last_failure") or None)
+                             if llm and int(record.get("failures") or 0) else None),
     }
 
 
@@ -105,10 +113,48 @@ def writer_problem(writer: dict[str, Any], llm_probe: dict[str, Any] | None
     somebody who chose a model on the Settings screen to go and check an
     environment variable they have never set sends them looking for a
     configuration that does not exist."""
-    if writer["mode"] != "llm" or not llm_probe or llm_probe.get("ok"):
+    if writer["mode"] != "llm" or not llm_probe:
         return None
     where = ("the writing model in Settings"
              if writer["source"] == "settings" else _config.ENV_OLLAMA_URL)
+    if llm_probe.get("ok"):
+        # Reachable is not writing. A model that answers /api/tags at once
+        # and never finishes a generation (a CPU-only server with a model
+        # too large for it) read "Connected" the whole time the DJ had
+        # stopped asking it (Lab Alpha 5 candidate acceptance 2026-11-04,
+        # W2). The planner's own backoff is the evidence, and the same
+        # problem code carries it: the row reads as not answering, which
+        # for a break it is not.
+        backoff = _planner_backoff()
+        strikes = int(backoff.get("strikes") or 0)
+        if strikes:
+            return _config.problem(
+                "optional_writer_unavailable", _config.SEVERITY_WARNING, "writer",
+                f"the LLM writer at {llm_probe.get('url')} answers but has not "
+                f"written a break in time ({strikes} timed-out "
+                f"{'call' if strikes == 1 else 'calls'}); the DJ stopped waiting "
+                "for it and asks again from time to time; breaks are written "
+                "deterministically meanwhile",
+                f"check {where}: the model must be loaded and answer a break "
+                f"within {int(backoff.get('timeout_s') or 60)} s on this machine")
+        # Answering at once is not writing either (W2b): a server that
+        # returns HTTP 500 to every generation, as one that cannot load
+        # its model does, or an answer that is not a decision, costs the
+        # break nothing and starts no backoff -- and read "Connected" through
+        # eight of them in a row. The planner's own record says what its
+        # last calls came to.
+        failures = int(backoff.get("failures") or 0)
+        if not failures:
+            return None
+        return _config.problem(
+            "optional_writer_unavailable", _config.SEVERITY_WARNING, "writer",
+            f"the LLM writer at {llm_probe.get('url')} answers its health "
+            f"check but its last {failures} {'call' if failures == 1 else 'calls'} "
+            f"produced no break ({backoff.get('last_failure') or 'no usable answer'}); "
+            "the DJ asks it again at each break; breaks are written "
+            "deterministically meanwhile",
+            f"check {where}: the model must be loaded and answer a "
+            "generation request, not only its health check")
     return _config.problem(
         "optional_writer_unavailable", _config.SEVERITY_WARNING, "writer",
         f"the LLM writer at {llm_probe.get('url')} is not answering "
@@ -134,10 +180,10 @@ def writer_settings_problem(writer: dict[str, Any]) -> dict[str, Any] | None:
     if reason == optional_services.WRITER_PROVIDER_UNSUPPORTED:
         return _config.problem(
             "writer_provider_unsupported", _config.SEVERITY_WARNING, "writer",
-            f"the writing model is saved as '{writer['provider']}', which the "
-            "DJ cannot write breaks with; breaks are written deterministically",
-            "choose the ollama provider for the writing model, or leave it "
-            "switched off")
+            optional_services.WRITER_LEGACY_DETAIL
+            + " Breaks are written by the built-in writer.",
+            "choose Ollama for the writing model in Settings, or switch the "
+            "writing model off")
     if reason == optional_services.WRITER_NO_MODEL:
         return _config.problem(
             "writer_model_missing", _config.SEVERITY_WARNING, "writer",
@@ -254,13 +300,22 @@ def selected_provider_problems(cfg: _config.Config, route: dict[str, Any] | None
         "Voice) or configure that provider")]
 
 
-def outputs_problems(dj: dict[str, Any]) -> list[dict[str, Any]]:
+def outputs_problems(dj: dict[str, Any],
+                     obs: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """The DJ-enabled output allow-list (settings.dj.outputs.enabled) is
     what lets a break be scheduled at all. Empty is a valid configuration
     state, and it is DIAGNOSED: an error when the DJ is switched on (the
     customer expects breaks and none can come), a warning otherwise
     (setup is incomplete). A selected default output outside the
-    allow-list is a warning: the observer will not follow it."""
+    allow-list is a warning: the observer will not follow it.
+
+    With the observer's status (`obs`), one more warning: a station is
+    playing on one speaker while the selection names another
+    (`station_speaker_differs`). The selection only aims the NEXT station
+    start (ma_observer.resolve_target: an active session wins), so breaks
+    and News stay where the station is -- correct routing, but the person
+    who picked the other speaker must be told. Without `obs` the answer is
+    exactly what it was before it was added."""
     out: list[dict[str, Any]] = []
     outputs = (dj or {}).get("outputs") or {}
     enabled = [o for o in (outputs.get("enabled") or []) if o]
@@ -288,7 +343,37 @@ def outputs_problems(dj: dict[str, Any]) -> list[dict[str, Any]]:
             "the output; until one is selected (or a station is started) no "
             "playback is followed",
             "pick the Output in ParlorWave Radio, or DJ-enable one output only"))
+    differs = _station_speaker_differs(outputs, obs)
+    if differs:
+        out.append(differs)
     return out
+
+
+def _station_speaker_differs(outputs: dict[str, Any],
+                             obs: dict[str, Any] | None
+                             ) -> dict[str, Any] | None:
+    """The station_speaker_differs warning, or None. Raised only for an
+    active session on one speaker while an allowed selection names another;
+    never for no session, a stopped observer, two sessions, a fixed target,
+    no selection, or a selection outside the allow-list (those have their
+    own codes). A malformed `obs` is no warning, never an exception."""
+    if not isinstance(obs, dict) or not obs.get("running"):
+        return None
+    if obs.get("target_reason") != "active_session":
+        return None
+    station = str(obs.get("resolved_queue_id") or obs.get("queue_id") or "").strip()
+    enabled = [o for o in (outputs.get("enabled") or []) if o]
+    selected = str(outputs.get("default_request_output") or "").strip()
+    if not station or not selected or selected not in enabled \
+            or selected == station:
+        return None
+    return _config.problem(
+        "station_speaker_differs", _config.SEVERITY_WARNING, "outputs",
+        f"the station is playing on {station}; the selected output "
+        f"{selected} applies only to the next station start; breaks and "
+        f"News stay on {station} until that station ends",
+        f"choose {station} again to make them match, or end the station on "
+        f"{station} and start the next one on {selected}")
 
 
 def observer_problems(cfg: _config.Config,
@@ -352,9 +437,19 @@ def ha_tts_problems(cfg: _config.Config, route: dict[str, Any] | None,
                        or (selected_ref and not cfg.ha_configured))
     entity_id = (str(route.get("voice") or "") if route and route.get("provider") == "home_assistant"
                  else selected_ref) if selected_ha else ""
+    try:
+        # Does this voice send each break's words to an internet service?
+        # Said, never second-guessed (Lab Alpha 5 customer test, F1): the
+        # automatic choice now prefers a local voice, but an install whose
+        # only voice is online, or an owner who picks one, is told so.
+        import voice_library
+        online = bool(entity_id) and voice_library._online_voice(entity_id)
+    except Exception:  # noqa: BLE001 - a diagnosis never breaks the report
+        online = False
     summary: dict[str, Any] = {
         "provider": (route or {}).get("provider") or None,
-        "entity_id": entity_id or None, "name": None, "state": None}
+        "entity_id": entity_id or None, "name": None, "state": None,
+        "online": online}
     problems: list[dict[str, Any]] = []
     if not cfg.ha_configured:
         if selected_ha:
@@ -429,6 +524,41 @@ def knowledge_block() -> dict[str, Any]:
     }
 
 
+def talk_block() -> dict[str, Any]:
+    """Talk mode (dj.nuggets = "talk") as a feature fact: whether its
+    derived cache can be read from, how much of Music Assistant's text it
+    holds, and the one-line reason every break would be the ordinary DJ
+    (floor_reason: not synced yet, or synced from a Music Assistant that
+    has no descriptions). Off: only the mode. Counts only, never a path
+    and never a sentence from the cache. Never raises."""
+    try:
+        import dj_engine
+        st = dj_engine.talk_status()
+    except Exception:  # noqa: BLE001
+        return {"mode": "unknown"}
+    out: dict[str, Any] = {"mode": st.get("mode")}
+    if "usable" not in st:
+        return out
+    m = st.get("material") or {}
+    sync = st.get("sync") or {}
+    last = st.get("last_break") or {}
+    out.update({
+        "usable": bool(st.get("usable")),
+        "why": st.get("why"),
+        "facts": st.get("facts") or 0,
+        "material": m.get("level"),
+        "artists": m.get("artists"),
+        "artists_described": m.get("artists_described"),
+        "albums": m.get("albums"),
+        "albums_described": m.get("albums_described"),
+        "last_sync": st.get("last_sync"),
+        "sync_error": sync.get("last_error"),
+        "floor_reason": st.get("floor_reason"),
+        "last_break": {k: last.get(k) for k in ("at", "outcome", "reason", "facts")} if last else None,
+    })
+    return out
+
+
 def dj_speech_problem() -> dict[str, Any] | None:
     """A hand-damaged dj.speech_enabled: reported, never acted on. The DJ
     already speaks (the historical default) because only an explicit false
@@ -446,6 +576,42 @@ def dj_speech_problem() -> dict[str, Any] | None:
         "the saved Speak DJ breaks setting is not on or off, so it is being "
         "read as on and DJ breaks are spoken as before",
         "switch Speak DJ breaks off and on again to save a valid value")
+
+
+def _planner_backoff() -> dict[str, Any]:
+    """The DJ's own planner backoff (dj_engine.planner_backoff_state), or
+    nothing: a diagnosis never breaks the report."""
+    try:
+        import dj_engine
+        return dj_engine.planner_backoff_state()
+    except Exception:  # noqa: BLE001
+        return {"strikes": 0}
+
+
+def speech_render_problem(db_path=None, now=None) -> dict[str, Any] | None:
+    """Breaks are being written and then cannot be SPOKEN -- a WARNING.
+
+    Lab Alpha 5 customer test F5: with the speech service stopped, every
+    render failed ("render_failed: HTTP 500") while Settings said "Ready --
+    Breaks are spoken by piper": Home Assistant keeps a Wyoming voice
+    `available` when its server is down, and the selected entity's state
+    was all readiness looked at. The evidence is the break rows'
+    (dj_engine.speech_failing, which owns their stamps): since Lab 5930afc
+    F2 the first break the voice could not speak is enough. The next
+    render that speaks clears it. Never raises."""
+    try:
+        import dj_engine
+        failing = dj_engine.speech_failing(db_path, now=now)
+    except Exception:  # noqa: BLE001 - a diagnosis never breaks the report
+        return None
+    if not failing:
+        return None
+    return _config.problem(
+        "tts_render_failing", _config.SEVERITY_WARNING, "tts",
+        "the last render (a break, news intro or announcement) failed at "
+        "speech synthesis and nothing has been spoken since; music continues "
+        "without it",
+        "check that the chosen voice's speech service is running")
 
 
 def knowledge_problem() -> dict[str, Any] | None:
@@ -540,7 +706,7 @@ def report(cfg: _config.Config | None = None,
                                        ha_entity_fn or ha_tts.entity_state)
     problems.extend(ha_probs)
     problems.extend(selected_provider_problems(cfg, route, tts=tts_block))
-    problems.extend(outputs_problems(dj))
+    problems.extend(outputs_problems(dj, obs))
     problems.extend(observer_problems(cfg, obs))
     problems.extend(autoplay_watch.problems())
     problems.extend(_config.feature_problems(cfg))
@@ -550,6 +716,9 @@ def report(cfg: _config.Config | None = None,
     sp = dj_speech_problem()
     if sp:
         problems.append(sp)
+    rp = speech_render_problem()
+    if rp:
+        problems.append(rp)
     try:
         import announcements
         problems.extend(announcements.health_problems())
@@ -602,6 +771,9 @@ def report(cfg: _config.Config | None = None,
             # fact: an install whose pack is absent is a working install
             # with one fewer thing to say, not a broken one.
             "music_knowledge": knowledge_block(),
+            # Talk mode's material: synced is not the same as having
+            # something to say (Lab talk knowledge reality 2026-11-05).
+            "talk": talk_block(),
             "outputs": {"dj_enabled": bool((dj or {}).get("enabled")),
                         "enabled": list(outputs.get("enabled") or []),
                         "selected": outputs.get("default_request_output") or None},

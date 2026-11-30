@@ -84,6 +84,24 @@ _PROVENANCE_RE = re.compile(r"\s*(?:" + "|".join(_PROVENANCE) + r")\s*\Z",
 #: two places a catalog puts an edition tag; nothing else is touched.
 _TRAILING_BRACKET_RE = re.compile(r"\s*[\(\[]([^()\[\]]*)[\)\]]\s*\Z")
 _TRAILING_DASH_RE = re.compile(r"\s+[-–—]\s+([^-–—]+)\Z")
+#: A quoted working title at the head of a bracketed tag: `(“Night Ferry”
+#: take 3)`, `("Night Ferry" Slow Bloom mix)`. The quote names the session
+#: or the earlier title; what follows it is the tag. Read aloud four
+#: times on one observed day (Lab 2026-11-08, F9), because the provenance shapes
+#: only matched bare words.
+_QUOTED_HEAD_RE = re.compile(r"^\s*(?:“[^”]{1,60}”|\"[^\"]{1,60}\"|‘[^’]{1,60}’)\s*")
+
+
+def _is_provenance(segment: str) -> bool:
+    """A bracketed or dashed tail that is an edition/provenance tag: a
+    known shape, optionally after a quoted working title. A quote alone
+    is never a tag -- "(“Night Ferry”)" may be part of the name."""
+    seg = segment.strip()
+    if _PROVENANCE_RE.fullmatch(" " + seg):
+        return True
+    rest = _QUOTED_HEAD_RE.sub("", seg, count=1)
+    return rest != seg and bool(rest) and bool(
+        _PROVENANCE_RE.fullmatch(" " + rest))
 
 
 def spoken_title(title: str | None, canonical: str | None = None) -> str:
@@ -105,7 +123,7 @@ def spoken_title(title: str | None, canonical: str | None = None) -> str:
     for _ in range(3):                    # at most three stacked tags
         for rx in (_TRAILING_BRACKET_RE, _TRAILING_DASH_RE):
             m = rx.search(out)
-            if m and _PROVENANCE_RE.fullmatch(" " + m.group(1).strip()):
+            if m and _is_provenance(m.group(1)):
                 out = out[:m.start()].rstrip(" -–—")
                 break
         else:

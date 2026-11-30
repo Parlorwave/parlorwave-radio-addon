@@ -40,8 +40,10 @@ own bytes.
 
 from __future__ import annotations
 
+import functools
 import logging
 import re
+import threading
 from typing import Any
 
 logger = logging.getLogger("musicbrain")
@@ -116,6 +118,21 @@ NO_ENGINE_MESSAGE = (
 ENGINE_FAILED_MESSAGE = (
     "The ParlorWave Voice Engine could not complete that. Check that it is "
     "running, then try again.")
+#: A preview whose engine was reached, asked, and still had not answered at
+#: VOICE_ENGINE_PREVIEW_TIMEOUT_S (owner, 11-18 evening): slow is not the
+#: same as unreachable (CLONING_UNREACHABLE) or failed (ENGINE_FAILED_MESSAGE),
+#: and a slower computer is the usual reason. {seconds} is the bound.
+ENGINE_SLOW_PREVIEW_MESSAGE = (
+    "The ParlorWave Voice Engine took longer than {seconds} seconds to speak "
+    "that line, so the preview was stopped. It may just be slow: on a slower "
+    "computer a voice engine can need this long. Try again in a moment, or "
+    "try a shorter line.")
+#: A preview asked of the service default (Lab HA OS rehearsal, 11-18). It is
+#: not a voice of its own -- the DJ speaks with the voice the service picks --
+#: so it has nothing to say, and says that instead of "unknown voice".
+SERVICE_DEFAULT_PREVIEW_MESSAGE = (
+    "The service default is not a voice of its own, so it has no preview. "
+    "Preview the voice it speaks with, shown as the current DJ.")
 
 #: The acknowledgement an enrollment requires, word for word as a UI
 #: shows it, and the version a client sends back to say it showed THIS
@@ -159,6 +176,15 @@ class VoiceEngineFailed(VoiceError):
     code = "voice_engine_failed"
 
 
+class VoiceEngineSlow(VoiceEngineFailed):
+    """The voice engine was reached and asked, and had not answered when its
+    time ran out. A VoiceEngineFailed for every caller that only needs to
+    know the operation did not complete; its own code (and HTTP 504) so a
+    person is told the engine is slow rather than broken or unreachable."""
+
+    code = "voice_engine_slow"
+
+
 class VoiceSlotsFull(VoiceError):
     """Every custom voice this release can hold is already in use."""
 
@@ -199,6 +225,59 @@ class VoiceNotAuthorized(VoiceError):
     can say "allow it first" rather than "something went wrong"."""
 
     code = "voice_not_authorized"
+
+
+class VoiceChangeInProgress(VoiceError):
+    """Something else holds the voice engine's store (see
+    _one_store_change): another voice change, or a Saved recordings
+    listing copying the voices' recordings into the library
+    (voice_collection.keep_all). Not the caller's mistake and not a fault:
+    the API answers 409 with the settled sentence, and nothing was
+    changed."""
+
+    code = "voice_change_in_progress"
+
+
+#: Names BOTH things that hold the store. A person who pressed one button
+#: and is told "another voice change" when nobody else changed a voice --
+#: only the Saved recordings list was being brought up to date -- is told
+#: something untrue (A5-02/A5-03 closeout, Owner 2026-11-26).
+CHANGE_IN_PROGRESS_MESSAGE = (
+    "Another voice change, or an update to Saved recordings, is still in "
+    "progress. Try again once it has finished.")
+
+#: ONE CHANGE TO THE ENGINE'S STORE AT A TIME (TASK-A5-02). Creating,
+#: replacing, uploading into, assigning into and deleting a slot are each
+#: several engine calls on FIXED names -- pick a free slot, upload, confirm,
+#: speak, swap through the staged and set-aside names -- and none of them
+#: was written to share the store with another. Two that overlap pick the
+#: same "free" slot; the second's upload meets the first's recording, takes
+#: it for an orphan (_store_sample) and deletes it; a put-back
+#: (_put_back_set_aside) undoes a swap that is still running. Until the
+#: voice routes left the event loop (F-01-01) the loop itself kept them
+#: apart; this lock is what keeps them apart now, for every caller.
+#:
+#: A second change is REFUSED, not queued: Home Assistant waits for each of
+#: these calls only a little longer than the backend may spend on one
+#: (api.VOICE_PROOF_TIMEOUT_S), so one that waited behind another could be
+#: given up on while it went on to finish -- the person told it failed, the
+#: voice changed anyway. Held by the worker thread doing the change, so an
+#: abandoned request (its coroutine cancelled) cannot release it while the
+#: change is still running. Lock order: this one, then voice_collection's,
+#: then settings' -- never the other way.
+_STORE_LOCK = threading.RLock()
+
+
+def _one_store_change(fn):
+    @functools.wraps(fn)
+    def change(*args, **kwargs):
+        if not _STORE_LOCK.acquire(blocking=False):
+            raise VoiceChangeInProgress(CHANGE_IN_PROGRESS_MESSAGE)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _STORE_LOCK.release()
+    return change
 
 
 def _display_name(voice_id: str, asset: str) -> str:
@@ -685,6 +764,20 @@ def reset_automatic_cache() -> None:
     _automatic.update(at=None, value=None)
 
 
+#: Home Assistant voices that send each break's words to an online service.
+#: The AUTOMATIC choice takes any other available voice first. A new Home
+#: Assistant ships the Google Translate voice, and a listener who then adds
+#: Piper -- as the README suggests, to keep the words local -- was still
+#: spoken for by Google, because voices were taken in entity-id order
+#: (tts.google_translate_* sorts before tts.piper). An explicit choice in
+#: Booth is never second-guessed; this only orders the automatic one.
+ONLINE_TTS_PREFIXES = ("tts.google_translate", "tts.home_assistant_cloud", "tts.cloud")
+
+
+def _online_voice(entity_id: Any) -> bool:
+    return str(entity_id or "").startswith(ONLINE_TTS_PREFIXES)
+
+
 def _automatic_choice() -> dict[str, Any] | None:
     import kokoro_voices
     import providers
@@ -695,7 +788,8 @@ def _automatic_choice() -> dict[str, Any] | None:
         first = kokoro_voices.shelf()[0]["voice_id"]
         return {"voice_id": first, "refs": {tts_router.KOKORO_REF: first}}
     voices, _status = _ha_shelf()
-    for v in voices:
+    # stable: local voices first, otherwise the shelf's own order
+    for v in sorted(voices, key=lambda v: _online_voice(v.get("entity_id"))):
         if v.get("available"):
             return {"voice_id": v["voice_id"],
                     "refs": {tts_router.HA_REF: v["entity_id"]}}
@@ -705,6 +799,36 @@ def _automatic_choice() -> dict[str, Any] | None:
 #: What speak_check says, after the voice's name, for each reason
 #: tts_router.synthesize_voice gives. Never a provider's own words.
 SPEAK_CHECK_TEXT = "Testing, one, two."
+#: How long ONE verification synthesis may wait for the voice engine: the
+#: short check phrase spoken before a voice is chosen (selection, Switch DJ,
+#: a shift) or kept (the create, first-upload and replace proofs). 45 s is
+#: the Lab's own bound (9d42589 VERIFY_TIMEOUT_S, Custom Voice Reliability
+#: V1); the owner rejected the 30 s the first port used (11-18): a healthy
+#: but slow engine -- Chatterbox on a CPU, a cold model -- must not be
+#: failed. Measured by the Lab: 5-15 s on CPU, 1-3 s on CUDA, for this phrase.
+#: Every client that waits for one of these answers waits LONGER (api.py:
+#: VOICE_SELECT_TIMEOUT_S 60 s for one check, VOICE_SHIFTS_TIMEOUT_S for up
+#: to three, VOICE_PROOF_TIMEOUT_S for an upload plus its proof), so the
+#: answer the owner sees is the backend's own (row 8b). The final number
+#: waits for the Lab's slow-engine evidence (ALPHA5_VOICE_TIMEOUTS.md).
+#: Actual DJ and announcement speech is NOT bound by this: it renders in the
+#: background with the engine's own bound (providers.DJ_TTS_TIMEOUT_S).
+SPEAK_CHECK_TIMEOUT_S = 45.0
+#: A preview (an audition the owner asked for) in a CUSTOM voice: the same
+#: engine as a check, and a longer phrase -- up to PREVIEW_MAX_CHARS of the
+#: owner's own words. 75 s by owner decision (11-18, after the Lab's
+#: slow-engine measurements): a preview on a slower computer must not be
+#: cut off at the 45 s a short check gets. The Home Assistant client waits
+#: longer (api.VOICE_PREVIEW_TIMEOUT_S, 90 s), so the answer shown is this
+#: one (row 8b). Home Assistant and built-in voices keep PREVIEW_TIMEOUT_S.
+VOICE_ENGINE_PREVIEW_TIMEOUT_S = 75.0
+
+
+def _bounded_chatterbox(text: str, asset: str) -> bytes:
+    """The engine's speech call, held to SPEAK_CHECK_TIMEOUT_S."""
+    import providers
+    return providers.chatterbox_synthesize(text, asset,
+                                           timeout=SPEAK_CHECK_TIMEOUT_S)
 _CANNOT_SPEAK = {
     "home_assistant_unconfigured":
         "Home Assistant's voices cannot be reached from ParlorWave Radio "
@@ -745,7 +869,8 @@ def speak_check(voice_id: str, synth_fn=None, *,
     if voice_id == (cur.get("id") or "") and check_dj_voice(
             voice_id, (cur.get("refs") or {}).get(IDENTITY_REF)) is None:
         return
-    fn = synth_fn or tts_router.synthesize_voice
+    fn = synth_fn or (lambda text, vid: tts_router.synthesize_voice(
+        text, vid, chatterbox_fn=_bounded_chatterbox))
     try:
         fn(SPEAK_CHECK_TEXT, voice_id)
     except tts_router.VoiceUnavailable as exc:
@@ -800,6 +925,53 @@ def dj_voice_in_force() -> dict[str, Any]:
     return out
 
 
+#: How long the render path remembers that the engine's inventory could
+#: not be read: an engine that is down costs a render at most one listing
+#: attempt per this many seconds, not one per dj_voice() call (a render asks
+#: several times). Remembering a failure decides nothing either way.
+RENDER_INVENTORY_RETRY_S = 30.0
+_render_inventory_miss: dict[str, float] = {"at": -1e9}
+
+
+def _asset_absent(slot: str, fetch_fn=None) -> bool:
+    """True only when a READABLE engine inventory does not list the slot's
+    recording (Custom Voice Reliability V1, ported). An unreadable one
+    decides nothing: the engine is down, speech fails on its own and the
+    break is skipped, as it always was."""
+    import time
+    import tts_voices
+    if fetch_fn is None and \
+            time.monotonic() - _render_inventory_miss["at"] < RENDER_INVENTORY_RETRY_S:
+        return False
+    try:
+        return CUSTOM_ASSET[slot] not in set(tts_voices.inventory(fetch_fn))
+    except tts_voices.VoiceCatalogUnavailable:
+        if fetch_fn is None:
+            _render_inventory_miss["at"] = time.monotonic()
+        return False
+
+
+def dj_voice_for_render(fetch_fn=None) -> dict[str, Any]:
+    """dj_voice_in_force, plus the one engine fact the registry cannot hold:
+    whether the engine still has the selected custom recording.
+
+    A recording that vanished from the engine (a rebuilt container, a delete
+    outside ParlorWave) was still "in force" here, so every break asked the
+    engine for an asset it no longer had -- refused by a strict engine
+    (every break skipped while the Booth said all was well), or spoken in
+    the engine's own default voice by one that falls back silently. It is
+    now voice_missing: the service default speaks, the break records it,
+    and the Booth says why. The owner's selection is not rewritten: a
+    recording that comes back is in force again. The inventory is the
+    shelf's cached one (tts_voices.CACHE_TTL_S), so a render costs at most
+    one listing a minute. (Lab 9d42589 rows 4a/4b, hand-ported.)"""
+    out = dj_voice_in_force()
+    if (out["reason"] is None and kind_of(out["voice_id"]) == CUSTOM_KIND
+            and _asset_absent(out["voice_id"], fetch_fn)):
+        out.update(voice_id=SERVICE_DEFAULT_ID, refs={}, reason=CHECK_MISSING)
+    return out
+
+
 def _dj_lineup(lib: dict[str, Any]) -> list[dict[str, Any]]:
     """Every shelved voice in rotation order -- the curated built-ins in
     their curated order, the custom voices by slot, then Home Assistant's
@@ -839,6 +1011,15 @@ def _dj_block(lib: dict[str, Any]) -> dict[str, Any]:
     force (and what speaks when it is not), the voices that may be
     picked, and which one "Switch DJ" would move to."""
     force = dj_voice_in_force()
+    if force["reason"] is None and kind_of(force["voice_id"]) == CUSTOM_KIND:
+        # the one engine fact the registry cannot know: the engine listed
+        # the shelf just now (has_sample is False only for a READABLE
+        # inventory) and the selected recording is not on it
+        row = next((c for c in lib.get("customs") or []
+                    if c.get("voice_id") == force["voice_id"]), None)
+        if row is not None and row.get("has_sample") is False:
+            force = dict(force, voice_id=SERVICE_DEFAULT_ID, refs={},
+                         reason=CHECK_MISSING)
     lineup = _dj_lineup(lib)
     vid = force["selected_voice_id"]
     cur = lib.get("current") or {}
@@ -1820,6 +2001,73 @@ REPLACE_UNSPOKEN_MESSAGE = (
     "The ParlorWave Voice Engine stored the new recording but could not "
     "speak with it, so {name} keeps the recording it had. Try a clearer "
     "recording.")
+#: When a NEW voice was stored and could not speak (Custom Voice
+#: Reliability V1, 3a): the voice is not saved, its engine copy removed.
+CREATE_UNSPOKEN_MESSAGE = (
+    "The ParlorWave Voice Engine stored the recording but could not speak "
+    "with it, so the voice was not saved. Try a clearer recording, or check "
+    "that the engine is running, then try again.")
+#: The same for a first recording put into an empty slot (3b).
+UPLOAD_UNSPOKEN_MESSAGE = (
+    "The ParlorWave Voice Engine stored the recording but could not speak "
+    "with it, so it was not kept. Try a clearer recording, or check that "
+    "the engine is running, then try again.")
+
+
+#: Less audio than this, or flat silence, does not prove a voice (row 3d).
+VERIFY_MIN_AUDIO_S = 0.3
+VERIFY_MIN_PEAK = 64
+
+
+def _audio_proves_voice(audio: Any) -> bool:
+    """Did the engine's answer prove it spoke with the recording? Measured
+    (voice_sample_check.speech_audio_ok): at least VERIFY_MIN_AUDIO_S of
+    audio that is not flat silence -- a WAV header, a fraction of a second
+    or silence is not speech (Lab 9d42589, row 3d; before, any 128 bytes)."""
+    import voice_sample_check
+    return voice_sample_check.speech_audio_ok(
+        audio, min_seconds=VERIFY_MIN_AUDIO_S, min_peak=VERIFY_MIN_PEAK)
+
+
+def _verifies(upload_fn, synth_fn) -> bool:
+    """A NEW recording is proven by speech whenever the real engine is used
+    -- and, under an injected engine double (a test, a harness), only when a
+    speech double is injected too, exactly as _require_engine is skipped for
+    an injected upload. (The replace path always proves: it has always had
+    its own synthesis seam.)"""
+    return synth_fn is not None or upload_fn is None
+
+
+def _prove_new_recording(slot: str, synth_fn, message: str) -> None:
+    """One short synthesis in the slot's just-stored recording, through the
+    call a DJ break makes (providers.chatterbox_synthesize), or
+    VoiceEngineFailed(message). A listing proves the recording was STORED;
+    only this proves the engine can SPEAK with it (Lab 9d42589, 3a/3b).
+    Nothing is played, kept or logged."""
+    synth = synth_fn or _bounded_chatterbox
+    try:
+        audio = synth(SPEAK_CHECK_TEXT, CUSTOM_ASSET[slot])
+    except Exception as exc:  # noqa: BLE001 - the engine boundary
+        logger.warning("voice engine could not speak the new recording for "
+                       "%s: %s: %s", slot, type(exc).__name__, str(exc)[:160])
+        raise VoiceEngineFailed(message) from exc
+    if not _audio_proves_voice(audio):
+        logger.warning("voice engine answered the new recording for %s with "
+                       "no usable audio (%d bytes)", slot, len(audio or b""))
+        raise VoiceEngineFailed(message)
+
+
+def _discard_unspoken(slot: str, delete_fn=None) -> None:
+    """A first recording that could not speak: remove the engine copy. Best
+    effort; nothing about the slot was written, so nothing else to undo."""
+    import providers
+    import tts_voices
+    try:
+        (delete_fn or providers.chatterbox_delete_voice)(CUSTOM_ASSET[slot])
+    except Exception as exc:  # noqa: BLE001 - already failing
+        logger.warning("voice upload for %s: the unspoken recording could "
+                       "not be removed: %s", slot, type(exc).__name__)
+    tts_voices.reset_cache()
 
 
 def _fresh_inventory(fetch_fn=None) -> set[str]:
@@ -1905,7 +2153,7 @@ def _replace_sample(slot: str, data: bytes, kind: str, *, upload_fn=None,
     upload = upload_fn or providers.chatterbox_upload_voice
     delete = delete_fn or providers.chatterbox_delete_voice
     rename = rename_fn or providers.chatterbox_rename_voice
-    synth = synth_fn or providers.chatterbox_synthesize
+    synth = synth_fn or _bounded_chatterbox
     asset = CUSTOM_ASSET[slot]
     staged, aside = asset + STAGED_SUFFIX, asset + ASIDE_SUFFIX
     name = _custom_name(slot, _slots().get(slot) or {}) or "The voice"
@@ -1960,7 +2208,7 @@ def _replace_sample(slot: str, data: bytes, kind: str, *, upload_fn=None,
                            "speak: %s", slot, str(exc)[:160])
             raise VoiceEngineFailed(
                 REPLACE_UNSPOKEN_MESSAGE.format(name=name)) from exc
-        if not audio or len(audio) < 128:
+        if not _audio_proves_voice(audio):
             raise VoiceEngineFailed(REPLACE_UNSPOKEN_MESSAGE.format(name=name))
     except VoiceError:
         quietly("removing the staged recording", delete, staged)
@@ -2062,6 +2310,7 @@ def upload_sample(slot: str, data: bytes, upload_fn=None, *,
                        synth_fn=synth_fn)
 
 
+@_one_store_change
 def _put_sample(slot: str, data: bytes, kind: str, *,
                 stats: dict[str, Any] | None = None, authorized: Any = False,
                 consent_version: Any = "", source: Any = "file",
@@ -2093,6 +2342,14 @@ def _put_sample(slot: str, data: bytes, kind: str, *,
         _forget_identity(slot)
         _store_sample(slot, data, kind, upload_fn, delete_fn)
     _confirm_stored(slot, fetch_fn)
+    if not had_sample and _verifies(upload_fn, synth_fn):
+        # a first recording is a voice only once it has spoken (3b); a
+        # replacement was proven on its staged copy by _replace_sample
+        try:
+            _prove_new_recording(slot, synth_fn, UPLOAD_UNSPOKEN_MESSAGE)
+        except VoiceError:
+            _discard_unspoken(slot, delete_fn)
+            raise
     patch: dict[str, Any] = {"voice_slots": {slot: {
         "identity": sample_identity(data),
         "authorization": _authorization_record(source, now_fn)}}}
@@ -2110,6 +2367,7 @@ def _put_sample(slot: str, data: bytes, kind: str, *,
             "warnings": stats.get("warnings") or []}
 
 
+@_one_store_change
 def create_voice(name: str, data: bytes, note: str = "", *,
                  authorized: Any = False, consent_version: Any = "",
                  scope: Any = SCOPE_DJ, source: Any = "file",
@@ -2139,12 +2397,14 @@ def create_voice(name: str, data: bytes, note: str = "", *,
     it the default announcement voice, which needs announcement scope --
     choosing a default never grants one.
 
-    `synth_fn` is accepted so ONE engine seam serves create, replace and
-    upload alike; a create fills an empty slot and never needs it.
+    The voice must also SPEAK (Custom Voice Reliability V1, 3a): after the
+    engine confirms the recording, one short synthesis in it through the
+    call a DJ break makes (`synth_fn`, the same seam replace and upload
+    use). A recording the engine stored but cannot speak with is rolled
+    back like any other failure -- listed is not speakable.
     `rename_fn` puts back a recording a failed replace left set aside
     (_put_back_set_aside) before a free slot is chosen."""
     import settings
-    del synth_fn
     _require_enrollment()
     _require_engine()
     _require_authorization(authorized, consent_version)
@@ -2176,6 +2436,8 @@ def create_voice(name: str, data: bytes, note: str = "", *,
     _store_sample(slot, data, kind, upload_fn, delete_fn)
     try:
         _confirm_stored(slot, fetch_fn)
+        if _verifies(upload_fn, synth_fn):
+            _prove_new_recording(slot, synth_fn, CREATE_UNSPOKEN_MESSAGE)
         settings.save_section("dj", {
             "voice_slots": {slot: {
                 "name": name, "identity": sample_identity(data),
@@ -2210,6 +2472,7 @@ def create_voice(name: str, data: bytes, note: str = "", *,
                               if s != slot and not _slot_has_sample(s, fetch_fn))}
 
 
+@_one_store_change
 def replace_voice(voice_id: str, data: bytes, *, authorized: Any = False,
                   consent_version: Any = "", scope: Any = None,
                   source: Any = "file", upload_fn=None, fetch_fn=None,
@@ -2342,6 +2605,7 @@ def _slot_has_sample(slot: str, fetch_fn=None) -> bool:
         return False
 
 
+@_one_store_change
 def delete_sample(slot: str, delete_fn=None, fetch_fn=None, keep_fn=None
                   ) -> dict[str, Any]:
     """Remove a custom voice: its recording from the engine's store, and
@@ -2431,9 +2695,15 @@ def preview(voice_id: str, synth_fn=None, fetch_fn=None, *,
     a setting before saving it. Neither applies to a cloned voice, which
     is spoken through tts_router.synthesize_voice -- the SAME call an
     announcement naming that voice makes, so what the owner hears is what
-    a calendar event would get."""
+    a calendar event would get. The owner's line is voiced through the
+    same speech copy as the air (speech.normalize_for_tts: a clock,
+    "Dr.", "oz." said as words; no station name is supplied, so no
+    frequency is spelled); the fixed phrase has nothing in it to change."""
     import providers
-    phrase = preview_text(text)
+    import speech
+    phrase = speech.normalize_for_tts(preview_text(text))
+    if voice_id == SERVICE_DEFAULT_ID:
+        raise VoiceError(SERVICE_DEFAULT_PREVIEW_MESSAGE)
     if _is_ha(voice_id):
         fn = synth_fn or providers.ha_tts_synthesize
         return fn(phrase, ha_entity_for(voice_id), timeout=PREVIEW_TIMEOUT_S)
@@ -2453,7 +2723,7 @@ def preview(voice_id: str, synth_fn=None, fetch_fn=None, *,
         return tts_router.synthesize_voice(
             phrase, voice_id, fetch_fn=fetch_fn,
             chatterbox_fn=lambda t, asset: fn(t, asset,
-                                               timeout=PREVIEW_TIMEOUT_S))
+                                               timeout=VOICE_ENGINE_PREVIEW_TIMEOUT_S))
     except tts_router.VoiceUnavailable as exc:
         if exc.reason == tts_router.UNAVAILABLE_ENGINE:
             raise VoiceEngineUnavailable(
@@ -2461,6 +2731,12 @@ def preview(voice_id: str, synth_fn=None, fetch_fn=None, *,
                 else CLONING_UNREACHABLE) from exc
         if exc.reason == tts_router.UNAVAILABLE_NO_SAMPLE:
             raise VoiceError("That voice has no recording stored yet.") from exc
+        if (exc.reason == tts_router.UNAVAILABLE_PROVIDER
+                and providers.speech_timed_out(exc)):
+            logger.warning("voice engine preview for %s had not answered after "
+                           "%g s", voice_id, VOICE_ENGINE_PREVIEW_TIMEOUT_S)
+            raise VoiceEngineSlow(ENGINE_SLOW_PREVIEW_MESSAGE.format(
+                seconds=f"{VOICE_ENGINE_PREVIEW_TIMEOUT_S:g}")) from exc
         logger.warning("voice engine preview failed for %s: %s", voice_id,
                        exc.reason)
         raise VoiceEngineFailed(ENGINE_FAILED_MESSAGE) from exc

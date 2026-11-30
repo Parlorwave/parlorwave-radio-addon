@@ -1,5 +1,50 @@
 # Changelog
 
+## 0.1.0-alpha.6
+
+A maintenance release of Alpha 5. The service behaves exactly as in 0.1.0-alpha.5: example text in code comments
+was rewritten. Added the ParlorWave Radio icon and logo to the Home Assistant app store. Install the integration
+at the same version.
+Updating keeps your data directory, settings, stations, voices and saved recordings.
+
+## 0.1.0-alpha.5
+
+Alpha 5 of ParlorWave Radio. Install the integration at the same version; its changelog lists what changed on
+screen.
+Updating keeps your data directory, settings, stations, voices and saved recordings.
+
+**Service changes**
+
+- The service reports speech that failed at synthesis (`tts_render_failing`: a warning from the first break, news
+  intro or announcement the voice could not speak until something is spoken) and a writing model that answers but
+  never writes.
+- When no voice has been chosen, the DJ prefers a local Home Assistant voice (such as Piper) over an online one. A
+  voice you choose is used as chosen.
+- Written news sources, the story reservoir and generated briefings.
+- The Christmas mix: `POST /mix`, `/mix/status`, and the boundary pass that places a theme track.
+- Endless-mix detection: DJ and News stay off dynamic queues.
+- Diagnostics Export.
+- Calendar reminders through the built-in writer with no model configured.
+- New files in `/data`: `dj_memory.db` (created at first start), `mix_directives.json` (only when a mix is set), and
+  the Newsroom's reservoir.
+- Announce Now: its rendered audio (`announce_now/*.mp3`) is left out of the add-on's backups; its record
+  (`announce_now/state.json`) stays in.
+- **Saved keys stay home.** The writing model's and the voice engine's saved key is sent only to the address it was
+  saved with, and is dropped from any redirect to another scheme, host or port — for Test Connection and for every
+  runtime call (writing, speech, the voice library).
+- **Voice work leaves the event loop.** Recording uploads, voice creation, replacement and the reaper run off the
+  service's event loop; one change to the voice store runs at a time and a second answers 409
+  `voice_change_in_progress`. Settings writes are serialised.
+- The connected Music Assistant version is read again every ten minutes (a failed read keeps the last one), so an
+  upgrade under a running service is noticed without a restart.
+- A news bulletin airing on one queue is no longer completed by music starting on another.
+- A listening session whose queue is stopped and emptied in Music Assistant ends once the queue has stayed empty for
+  30 s, instead of after 20 minutes idle, and a Station Programmer station on that queue ends with it through the
+  ordinary Stop (an Autoplay restore its handover owed included); a pause, or a stop that keeps the queue, is
+  unchanged.
+- The station refusals for Flow Mode (`target_not_flow_mode`, `target_group_not_flow_mode`) say where Music Assistant
+  keeps the setting. ParlorWave only reads it.
+
 ## 0.1.0-alpha.4
 
 The second public Alpha: a polish and reliability release on top of
@@ -370,7 +415,7 @@ change. The limitations at the end of this entry are part of the release.
 
 ## 0.1.0-alpha.1 (development preview)
 
-First public Alpha.
+The development preview, before the public Alphas (the first public Alpha is 0.1.0-alpha.3).
 
 - The ParlorWave Radio backend as a Home Assistant add-on, published as a
   prebuilt multi-architecture image (amd64, aarch64) so nothing is compiled

@@ -4,7 +4,7 @@ This is the add-on repository for **[ParlorWave
 Radio](https://github.com/parlorwave/parlorwave-radio)**, a radio station
 built on the music you already play in Music Assistant.
 
-> **Alpha — `0.1.0-alpha.4`.** The second public Alpha of ParlorWave Radio. It works
+> **Alpha — `0.1.0-alpha.6`.** Alpha 5 of ParlorWave Radio, maintenance release. It works
 > end to end; some of it will still change. Bug reports are wanted:
 > [open an issue](https://github.com/parlorwave/parlorwave-radio-addon/issues).
 
@@ -57,10 +57,10 @@ No GPU, no language model, no local music catalogue, no account.
 
 ## The Music Assistant token is required
 
-This is the one thing you must type. In **Music Assistant → Profile →
-Access tokens**, create a token (a Music Assistant token, not a Home
-Assistant one), and paste it into this add-on's **Configuration** tab.
-Restart the add-on.
+This is the one thing you must type. In Music Assistant, open **Settings →
+Profile** and, under **Long-lived access tokens**, create a new token (a
+Music Assistant token, not a Home Assistant one), and paste it into this
+add-on's **Configuration** tab. Restart the add-on.
 
 The `music_assistant_url` option defaults to `http://homeassistant:8095` —
 the Music Assistant add-on on this same machine. Change it only if your Music

@@ -246,7 +246,19 @@ def synthesize_voice(text: str, voice_id: str, *,
                        type(exc).__name__, str(exc)[:160])
         raise VoiceUnavailable(UNAVAILABLE_PROVIDER,
                                type(exc).__name__) from exc
-    if not audio or len(audio) < 128:
+    if kind == voice_library.CUSTOM_KIND:
+        # a custom voice is a recording the ENGINE conditions on: its answer
+        # is measured (a header, a blip or silence is not the voice speaking:
+        # Custom Voice Reliability V1, row 3d). Kokoro and Home Assistant
+        # keep the byte floor they always had.
+        import voice_sample_check
+        if not voice_sample_check.speech_audio_ok(
+                audio, min_seconds=voice_library.VERIFY_MIN_AUDIO_S,
+                min_peak=voice_library.VERIFY_MIN_PEAK):
+            logger.warning("tts: voice %s answered no usable audio (%d bytes)",
+                           voice_id, len(audio or b""))
+            raise VoiceUnavailable(UNAVAILABLE_EMPTY)
+    elif not audio or len(audio) < 128:
         raise VoiceUnavailable(UNAVAILABLE_EMPTY)
     return audio
 

@@ -1924,6 +1924,20 @@ def handle_event(session_id: str, kind: str, payload: dict[str, Any] | None = No
                              or ""), now_dt, db_path=db_path)
         except Exception:
             pass
+    elif kind == "stop" or (kind == "idle" and not result.get("ignored")):
+        # Playback ENDED (off/gone or idle, debounced upstream). A bulletin
+        # airing on this queue left the air with no music after it; News
+        # closes its own event as interrupted or unverified -- never aired.
+        # A paused session's idle is a representation change, not an end.
+        # Strictly after commit and strictly fenced, like the hooks above.
+        try:
+            import news_schedule
+            news_schedule.on_playback_ended(
+                str(payload.get("queue_id") or session.get("queue_id") or ""),
+                kind, payload.get("position"), payload.get("duration"),
+                now_dt, db_path=db_path)
+        except Exception:
+            pass
     return result
 
 

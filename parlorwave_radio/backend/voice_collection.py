@@ -332,18 +332,35 @@ def keep_all(*, records_fn=None, download_fn=None) -> list[str]:
     With no voice engine configured there is no slot recording to keep, so
     nothing is reported: a fresh installation's Saved recordings must not
     say a recording "could not be copied" when there is neither engine nor
-    recording. keep_slot itself stays fail-closed for a replace or delete."""
+    recording. keep_slot itself stays fail-closed for a replace or delete.
+
+    NEVER WHILE A VOICE CHANGE RUNS (voice_library._STORE_LOCK). Mid-change
+    a slot's recording and its acknowledgement do not belong together: a
+    replace swaps the new recording in before it writes the new grant, and
+    a create's recording is on the engine before its grant -- and is taken
+    off again if it cannot speak. A copy made then would file the new
+    recording under the old grant, or keep a voice whose creation failed.
+    So the best-effort keep holds the store lock, without waiting for it:
+    while a change runs nothing is kept and nothing is reported (the change
+    kept what it replaces itself, strictly, and the next listing keeps what
+    it put in); a change that arrives while this keeps is refused like any
+    second change. A keep from inside a change re-enters the lock."""
     if records_fn is None:
         import providers
         if not providers.chatterbox_voices_url():
             return []
-    problems = []
-    for slot in vl.CUSTOM_SLOTS:
-        try:
-            keep_slot(slot, records_fn=records_fn, download_fn=download_fn)
-        except vl.VoiceError as exc:
-            problems.append(str(exc))
-    return problems
+    if not vl._STORE_LOCK.acquire(blocking=False):
+        return []
+    try:
+        problems = []
+        for slot in vl.CUSTOM_SLOTS:
+            try:
+                keep_slot(slot, records_fn=records_fn, download_fn=download_fn)
+            except vl.VoiceError as exc:
+                problems.append(str(exc))
+        return problems
+    finally:
+        vl._STORE_LOCK.release()
 
 
 # --- the library's own actions -------------------------------------------------

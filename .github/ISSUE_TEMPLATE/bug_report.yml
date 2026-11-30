@@ -1,0 +1,82 @@
+name: Bug report
+description: Something in ParlorWave Radio does not work as it should.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting this. Please read SUPPORT.md in this repository first: Settings often names
+        the problem already.
+
+        **Do not attach `parlorwave-diagnostics-….zip` (ParlorWave's own Diagnostics Export) here.** It contains
+        what the DJ said and the song and artist names from your library, even with "Mask personal information"
+        ticked. A maintainer will ask for it privately if it is needed.
+
+        **Do not attach Home Assistant's whole diagnostics file either.** Paste only its `"data"` section, below.
+  - type: input
+    id: version
+    attributes:
+      label: ParlorWave Radio version
+      description: "Settings → Devices & services → ParlorWave Radio, or the add-on's page. For example 0.1.0-alpha.5."
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How Home Assistant is installed
+      options:
+        - Home Assistant OS
+        - Home Assistant Supervised
+        - Something else (say what below)
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Home Assistant and Music Assistant versions
+      placeholder: "Home Assistant 2026.11.3, Music Assistant 2.10.13"
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw or heard, and when.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How to make it happen again
+      placeholder: "1. …"
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: ParlorWave's diagnostics (the "data" section only)
+      description: >-
+        Settings → Devices & services → ParlorWave Radio → ⋮ → Download diagnostics. Open the file in a text
+        editor, read it, and paste only the section that starts with "data": { — ParlorWave's own versions,
+        counts, yes/no states and codes. Do not attach or paste the whole file: around that section Home
+        Assistant adds your time zone, the folder it runs from and the other custom integrations you have
+        installed.
+      render: json
+  - type: textarea
+    id: log
+    attributes:
+      label: Add-on log (optional)
+      description: >-
+        Settings → Apps → ParlorWave Radio → Log: the lines around the problem. Remove addresses and the names of
+        your speakers before posting.
+      render: shell
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Before you send it
+      options:
+        - label: I have not attached or pasted Home Assistant's whole diagnostics file, only its "data" section.
+          required: true
+        - label: I have not attached the DJ diagnostics ZIP or anything else I would not want public.
+          required: true

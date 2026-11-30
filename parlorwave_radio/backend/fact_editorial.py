@@ -118,6 +118,7 @@ SAME_RECORDING_CITY = "same_recording_city"
 RELEASE_ANNIVERSARY = "release_anniversary"
 BIRTHDAY = "birthday"
 RECENT_RELEASE = "recent_release"
+RELEASE_MILESTONE = "release_milestone"
 #: Derived so the forensics can show them, and deliberately NOT offered.
 SAME_LABEL = "same_label"
 SAME_DECADE = "same_decade"
@@ -125,7 +126,8 @@ SAME_DECADE = "same_decade"
 BRIDGE_TYPES = (SHARED_MEMBER, SAME_PRODUCER, SAME_RECORDING_STUDIO,
                 RELEASE_ANNIVERSARY, BIRTHDAY, RELEASE_YEAR_GAP, CAREER_SPAN,
                 SAME_RELEASE_YEAR, SAME_RECORDING_CITY, SAME_ORIGIN,
-                SAME_FORMED_YEAR, RECENT_RELEASE, SAME_LABEL, SAME_DECADE)
+                SAME_FORMED_YEAR, RECENT_RELEASE, RELEASE_MILESTONE,
+                SAME_LABEL, SAME_DECADE)
 
 #: Why a derivable relationship is withheld.
 LABEL_BRIDGES_DISABLED = "label_bridges_disabled"
@@ -135,6 +137,47 @@ SPAN_TOO_SHORT = "span_below_threshold"
 SAME_ACT = "same_act_both_sides"
 
 #: A release gap has to be a JUMP to be worth remarking on: two decades.
+#: EVERYDAY KNOWLEDGE (owner correction, 2026-11-03). Story Host A held
+#: every bare producer credit and all year arithmetic back (offers 210 ->
+#: 76 on the week of 2026-10-26); the owner wants a knowledgeable DJ, not
+#: only a narrator of exceptional anecdotes, so ordinary facts are judged
+#: by relevance and rotation, not by a featured-story bar. Reading the 54
+#: observed drafts that cited one of these, the FACTS were mostly fine and
+#: two shapes were not:
+#:   * a gap between two unrelated acts' records ("Gullwing arrived
+#:     twenty years before Northern Static") -- arithmetic, held
+#:     (ROUTINE_METADATA);
+#:   * a span from formation to an OLD record ("came back twenty-three
+#:     years later with Gullwing", of a band that never left) -- a span
+#:     says something only when the record is current: "forty-two years
+#:     in and still making albums" (SPAN_NOT_CURRENT otherwise).
+#: A producer credit is spoken when it is attributable: a sole credit, or
+#: "co-produced by" for two; a committee of three or more (a five-name
+#: credit aired one name at a time) stays reference (COMMITTEE_CREDIT). A
+#: release year is offered as a recent release, a milestone year ("turns
+#: thirty this year") or an anniversary today; at most ONE date-derived
+#: bridge per offer, and the per-fact cooldown spends an album's date for
+#: every date bridge built on it.
+ROUTINE_CREDIT = "routine_credit"
+ROUTINE_METADATA = "routine_metadata"
+ROUTINE_BRIDGES = frozenset({RELEASE_YEAR_GAP})
+SPAN_NOT_CURRENT = "span_to_an_old_record"
+COMMITTEE_CREDIT = "committee_credit"
+#: A credit shared by more producers than this is a committee, not a name.
+MAX_SPOKEN_CREDITS = 2
+#: A span is spoken when the record is this recent: the act is still at it.
+CAREER_SPAN_CURRENT_YEARS = 3
+#: An album's age is remarked on in whole decades only (10, 20, 30, ...):
+#: occasional by construction, and a natural reason to say a year. Every
+#: five years was tried on the recorded week and made dates almost half of
+#: what aired: a 1990s library in 2026 is full of 1991 and 1996 records.
+MILESTONE_EVERY = 10
+MIN_MILESTONE = 10
+#: Date-derived bridges: one per offer, so the dates never crowd the break.
+DATE_BRIDGES = frozenset({RELEASE_ANNIVERSARY, RECENT_RELEASE,
+                          RELEASE_MILESTONE, CAREER_SPAN, RELEASE_YEAR_GAP,
+                          SAME_RELEASE_YEAR, SAME_FORMED_YEAR})
+
 MIN_YEAR_GAP = 20
 #: A band still releasing this long after forming is a story.
 MIN_CAREER_SPAN = 20
@@ -146,7 +189,7 @@ RECENT_RELEASE_YEARS = 1
 _RANK = {
     SHARED_MEMBER: 1.00, SAME_PRODUCER: 0.95, SAME_RECORDING_STUDIO: 0.95,
     RELEASE_ANNIVERSARY: 0.94, BIRTHDAY: 0.93, RECENT_RELEASE: 0.90,
-    CAREER_SPAN: 0.86, RELEASE_YEAR_GAP: 0.85, SAME_RELEASE_YEAR: 0.80,
+    CAREER_SPAN: 0.86, RELEASE_MILESTONE: 0.84, RELEASE_YEAR_GAP: 0.85, SAME_RELEASE_YEAR: 0.80,
     SAME_RECORDING_CITY: 0.80, SAME_ORIGIN: 0.75, SAME_FORMED_YEAR: 0.70,
 }
 
@@ -202,6 +245,9 @@ _REQUIRE = {
                "milestone day"),
     RECENT_RELEASE: _RELEASE_WORDS + ("new", "latest", "this year",
                                       "last year"),
+    RELEASE_MILESTONE: ("turns", "turned", "this year", "years old",
+                        "years ago", "ago", "anniversary", "birthday",
+                        "since"),
 }
 
 _PERSONNEL = fact_relevance.PERSONNEL
@@ -341,6 +387,14 @@ def classify(fact: dict[str, Any],
             return REFERENCE_ONLY, SELF_PRODUCED
         if any(_same(value, m) for m in (member_names or ()) if m):
             return REFERENCE_ONLY, SELF_PRODUCED
+        if fact.get("relation") in fact_relevance.STRONG:
+            return DJ_READY, None
+        credits = fact.get("producer_credits")
+        if not isinstance(credits, int):
+            # a caller that predates the count: the conservative answer
+            return REFERENCE_ONLY, ROUTINE_CREDIT
+        if credits > MAX_SPOKEN_CREDITS:
+            return REFERENCE_ONLY, COMMITTEE_CREDIT
         return DJ_READY, None
     if pred in ("recording_studio", "recording_location", "recording_city"):
         return DJ_READY, None
@@ -633,6 +687,8 @@ def _side_bridges(pool: list[dict[str, Any]], side: dict[str, Any],
         fy, ry = _year(formed.get("value")), _year(rel.get("value"))
         if fy and ry and ry > fy:
             span = ry - fy
+            current = today is not None and \
+                today.year - ry <= CAREER_SPAN_CURRENT_YEARS
             if span >= MIN_CAREER_SPAN:
                 out.append(_bridge(
                     CAREER_SPAN, about, [formed, rel],
@@ -645,7 +701,9 @@ def _side_bridges(pool: list[dict[str, Any]], side: dict[str, Any],
                     grounds=[str(fy), str(ry), f"{span} years",
                              f"{number_words(span)} years", "formed",
                              "came out", "released", "later",
-                             "years later", "decades"]))
+                             "years later", "decades"],
+                    eligible=current,
+                    reason=None if current else SPAN_NOT_CURRENT))
             else:
                 out.append(_bridge(
                     CAREER_SPAN, about, [formed, rel],
@@ -686,6 +744,19 @@ def _side_bridges(pool: list[dict[str, Any]], side: dict[str, Any],
                 objects=[str(ry), when],
                 grounds=[str(ry), when, "came out", "released", "new",
                          "latest"]))
+        elif ry and today.year - ry >= MIN_MILESTONE and \
+                (today.year - ry) % MILESTONE_EVERY == 0:
+            n = today.year - ry
+            out.append(_bridge(
+                RELEASE_MILESTONE, about, [rel],
+                text=(f"{album_said} came out in {ry}, so it turns "
+                      f"{number_words(n)} this year."),
+                subjects=[subj],
+                values={"released": str(ry), "years": n},
+                objects=[str(ry), str(n), number_words(n)],
+                grounds=[str(ry), f"{n} years", f"{number_words(n)} years",
+                         str(n), number_words(n), "turns", "this year",
+                         "came out", "released", "years old", "years ago"]))
     # birthday (a person, and not a memorial)
     born = _one(pool, "date_of_birth")
     if born and artist and not _one(pool, "date_of_death"):
@@ -738,6 +809,10 @@ def derive_bridges(ending_pool: list[dict[str, Any]] | None,
         if br["id"] in seen:
             continue
         seen.add(br["id"])
+        if br["bridge_type"] in ROUTINE_BRIDGES and br.get("eligible"):
+            # derived (the forensics see it, the validator's reference rows
+            # still vouch for a bare year), never offered
+            br["eligible"], br["reason"] = False, ROUTINE_METADATA
         uniq.append(br)
     return uniq
 
@@ -768,6 +843,8 @@ def compose(eligible: list[dict[str, Any]] | None,
             continue
         if br["bridge_type"] in types_seen or len(offered) >= MAX_BRIDGES:
             continue
+        if br["bridge_type"] in DATE_BRIDGES and types_seen & DATE_BRIDGES:
+            continue                 # one date per break is plenty
         if consumed & set(br.get("evidence") or []):
             # two relationships built on the same row are one point made
             # twice; the stronger one has already been taken
@@ -798,11 +875,13 @@ def compose(eligible: list[dict[str, Any]] | None,
                         it[0]))
     for _, f in ranked:
         cls, why = classify(f, member_names)
+        if f.get("fact_id") in consumed:
+            # a row an OFFERED bridge is built on was used, in the bridge:
+            # said first, whatever the row's own class would have been
+            hold(f, cls, FOLDED_INTO_BRIDGE)
+            continue
         if cls != DJ_READY:
             hold(f, cls, why)
-            continue
-        if f.get("fact_id") in consumed:
-            hold(f, cls, FOLDED_INTO_BRIDGE)
             continue
         if (ready >= MAX_DJ_READY or len(offered) >= MAX_OFFER
                 or f.get("predicate") in preds

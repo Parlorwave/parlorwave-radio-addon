@@ -10,9 +10,18 @@ these functions, so tests and future providers plug in above this layer
 without touching the engine.
 
 Deliberately NOT a plugin framework: the two current providers, plain
-functions. urllib.request.urlopen must stay late-bound (module-attribute
-call, never `from urllib.request import urlopen`) -- several tests patch
-it globally.
+functions.
+
+Every call that can carry the configured writer's or voice engine's key
+(ollama_generate, chatterbox_synthesize and the five voice-library calls)
+opens through _urlopen, the ONE credential-safe transport: a redirect to
+any other origin never carries the key (optional_services.urlopen_safe,
+TASK-A5-01B / A5-01-F1). Unconditionally -- production and every test run
+the same transport, and a test that fakes these calls patches
+providers._urlopen. The keyless calls (ollama_probe, ollama_warm, Kokoro)
+still use urllib.request.urlopen, which must stay late-bound
+(module-attribute call, never `from urllib.request import urlopen`) --
+several tests patch it globally.
 """
 
 import json
@@ -49,6 +58,21 @@ HA_URL = _cfg.ha_url                              # Home Assistant Core API base
 DJ_KOKORO_URL = _cfg.kokoro_url                  # Kokoro /audio/speech
 DJ_KOKORO_TIMEOUT_S = float(os.environ.get("DJ_KOKORO_TIMEOUT_S", "90"))
 DJ_KOKORO_ENABLED = "1" if _cfg.kokoro_enabled else "0"
+
+
+def _urlopen(req: urllib.request.Request, timeout: float | None = None):
+    """The credential-safe transport every keyed provider call opens through.
+
+    urllib's own redirect handler copies Authorization onto a redirect
+    wherever it points, so a writer or voice engine at the saved address
+    that answered 30x to another host handed that host the saved key on
+    every break, voice listing and upload. This always delegates to
+    optional_services.urlopen_safe (_KeyStaysHome): same-origin redirects
+    keep the key, every other loses it before it is sent. There is no
+    condition and no fallback: tests that fake provider HTTP patch THIS
+    function, so what they exercise is what production runs."""
+    import optional_services
+    return optional_services.urlopen_safe(req, timeout=timeout)
 
 
 def ollama_probe(*, timeout: float = 3.0, url: str | None = None) -> dict[str, Any]:
@@ -124,7 +148,7 @@ def ollama_generate(prompt: str, model: str, *, timeout: float,
     # for -- every call that comes through here (writer_gate). Signalled,
     # never queued: this never waits on anything background work holds.
     with writer_gate.live():
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout=timeout) as resp:
             return json.load(resp)
 
 
@@ -272,8 +296,28 @@ def chatterbox_synthesize(text: str, voice: str = "", *,
         headers["Authorization"] = f"Bearer {key}"
     req = urllib.request.Request(
         url, data=json.dumps(payload).encode("utf-8"), headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout or DJ_TTS_TIMEOUT_S) as resp:
+    with _urlopen(req, timeout=timeout or DJ_TTS_TIMEOUT_S) as resp:
         return resp.read()
+
+
+def speech_timed_out(exc: BaseException | None) -> bool:
+    """Did a speech call run out of time WAITING FOR ITS ANSWER -- the
+    engine reached, asked, and still working at the bound -- rather than
+    refuse, fail, or not be reached at all? Callers see the provider's
+    exception wrapped (tts_router.VoiceUnavailable from it), so the chain is
+    followed. urllib raises a bare TimeoutError while it waits for the
+    answer; when it cannot even CONNECT in time it raises a URLError whose
+    reason is the timeout, and an engine that was never reached is not a
+    slow one (an HTTPError is a URLError too: the engine answered)."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, urllib.error.URLError):
+            return False
+        if isinstance(exc, TimeoutError):          # socket.timeout too
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 def chatterbox_endpoint() -> tuple[str, str]:
@@ -292,12 +336,32 @@ def chatterbox_endpoint() -> tuple[str, str]:
         import optional_services
         cfg = optional_services.resolve(optional_services.VOICE_ENGINE)
         if cfg["usable"]:
-            return cfg["base_url"], cfg["api_key"]
+            return _speech_url(cfg["base_url"]), cfg["api_key"]
     except Exception:  # noqa: BLE001 - settings must not break speech
         pass
     # The environment as it is NOW: the module constant was captured at
-    # import, so a configuration reload never reached it.
+    # import, so a configuration reload never reached it. Used exactly as
+    # given -- an installation that has always used the variable named the
+    # whole speech URL.
     return DJ_TTS_URL or _config.current().chatterbox_url, ""
+
+
+def _speech_url(base: str) -> str:
+    """A stored Settings address as the URL speech is POSTed to: unchanged
+    when it names a path, completed with /audio/speech when it is a bare
+    address (Custom Voice Reliability V1, row 2c). The Settings screen asks
+    for the address "ending in /audio/speech"; an owner who typed only the
+    machine and port got speech POSTed to the bare address while Test
+    Connection and the voice shelf (optional_services.voices_url) already
+    read it as the engine's root -- one stored address, two meanings."""
+    try:
+        parts = urllib.parse.urlsplit(base)
+    except Exception:  # noqa: BLE001 - an odd string is tried as given
+        return base
+    if parts.netloc and parts.path.strip("/") == "":
+        return urllib.parse.urlunsplit(
+            (parts.scheme, parts.netloc, "/audio/speech", parts.query, ""))
+    return base
 
 
 def chatterbox_voices_url() -> str:
@@ -337,7 +401,7 @@ def chatterbox_voices(*, timeout: float = 5.0) -> list[dict[str, Any]]:
     if not url:
         raise RuntimeError("DJ_TTS_URL not configured")
     req = urllib.request.Request(url, headers=_engine_headers())
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         doc = json.loads(resp.read().decode("utf-8"))
     voices = doc.get("voices") if isinstance(doc, dict) else None
     if not isinstance(voices, list):
@@ -450,7 +514,7 @@ def chatterbox_upload_voice(name: str, data: bytes, filename: str,
         base, data=body, method="POST",
         headers=_engine_headers(
             {"Content-Type": f"multipart/form-data; boundary={boundary}"}))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -463,7 +527,7 @@ def chatterbox_delete_voice(name: str, *, timeout: float = 15.0) -> None:
     req = urllib.request.Request(f"{base}/{urllib.parse.quote(name)}",
                                  method="DELETE", headers=_engine_headers())
     try:
-        with urllib.request.urlopen(req, timeout=timeout):
+        with _urlopen(req, timeout=timeout):
             return
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -483,7 +547,7 @@ def chatterbox_download_voice(name: str, *, timeout: float = 30.0,
         raise RuntimeError("DJ_TTS_URL not configured")
     req = urllib.request.Request(f"{base}/{urllib.parse.quote(name)}/download",
                                  headers=_engine_headers())
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _urlopen(req, timeout=timeout) as resp:
         data = resp.read(limit + 1)
     if len(data) > limit:
         raise RuntimeError("voice download larger than the limit")
@@ -505,5 +569,5 @@ def chatterbox_rename_voice(name: str, new_name: str, *,
         f"{base}/{urllib.parse.quote(name)}", data=body, method="PUT",
         headers=_engine_headers(
             {"Content-Type": "application/x-www-form-urlencoded"}))
-    with urllib.request.urlopen(req, timeout=timeout):
+    with _urlopen(req, timeout=timeout):
         return

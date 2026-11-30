@@ -5,9 +5,10 @@ import datetime as _dt
 import logging
 import os
 import secrets
+import threading
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from typing import Literal
+from typing import Any, Literal
 
 import re as _re
 
@@ -105,6 +106,24 @@ async def lifespan(app: FastAPI):
         logger.warning("config: %s -> %s", p["summary"], p["action"])
     logger.info("config: %s", _config.describe(cfg))
     init_db()
+    # The DJ memory exists from the first start, initialized and empty, so a
+    # reviewed story ledger can be checked and applied on a new install
+    # before Story-First is on or any writer has run (until 2026-11-15 only
+    # preparation, an aired story or feedback created it, and the ledger
+    # route answered 404 on every fresh install). Opening it is the store's
+    # own schema setup; it creates no story and never fails the start.
+    try:
+        import story_job
+        story_job.open_memory().close()
+    except Exception:
+        logger.exception("dj memory initialization failed")
+    # A diagnostics export interrupted by the previous process left its uncompressed private evidence in a
+    # work directory: nothing is building yet, so every one found now is an orphan.
+    try:
+        if _diag_export_sweep():
+            logger.warning("diagnostics export: removed work directories an interrupted export left")
+    except Exception:
+        logger.exception("diagnostics export sweep failed")
     # Restart recovery: verify/create sessions.db (archives on version mismatch).
     # Active sessions resume as-is from disk; the next HA event re-synchronizes.
     playback.ensure_sessions_schema()
@@ -117,6 +136,14 @@ async def lifespan(app: FastAPI):
         dj_engine.recover_orphaned_renders()
     except Exception:
         logger.exception("orphaned DJ render recovery failed")
+    # ANNOUNCE NOW: a request the previous process had in flight may have
+    # aired -- it becomes unconfirmed and is never replayed; an interrupted
+    # fade's volume is put back.
+    try:
+        import announce_now
+        announce_now.startup()
+    except Exception:
+        logger.exception("ANNOUNCE NOW start-up recovery failed")
     # In-process lifecycle reaper (expire > max-age, abandon > idle,
     # purge > TTL). First pass runs at boot -- deploy retires zombies itself.
     reaper = asyncio.create_task(playback_lifecycle.run_reaper())
@@ -453,6 +480,14 @@ def request_song(req: SongRequestBody):
     if req.queue_id:
         return pandora_runtime.handle_local_request(
             req.queue_id, req.artist or None, req.title or None)
+    # "Play the Beatles" names an artist, not a song (request_resolver:
+    # ARTIST_ONLY with the library's spelling). Answered before any speaker
+    # check: the panel plays an artist its own way, a station question,
+    # which needs nothing playing yet. A real song title is never caught.
+    if req.title and not req.artist:
+        named = pandora_runtime.title_names_artist(req.title)
+        if named is not None:
+            return {"action": "none", "result": named}
     # The panel's Request Line (alpha.4): ONE song, next, on the speaker the
     # DJ is on now -- pandora_runtime.request_next owns every rule
     # (never while paused, never past MA's buffer, re-read before and
@@ -463,6 +498,38 @@ def request_song(req: SongRequestBody):
         return {"action": "none", "reason": tgt.get("reason") or "no_target"}
     return pandora_runtime.request_next(tgt["queue_id"], req.artist or None,
                                         req.title or None)
+
+
+class MixRequestBody(BaseModel):
+    # The listener's words about the MUSIC MIX, from the panel's Request
+    # Line or Home Assistant Assist. An empty player means the speaker the
+    # DJ is on now (output_target), never a guess.
+    text: str = ""
+    player: str = ""
+
+
+@app.post("/mix", dependencies=[Depends(require_api_key)])
+def mix_request(req: MixRequestBody):
+    """The ONE door to mix directives for every surface (mix_api.handle):
+    "add a Christmas song every third song", "make that every other song",
+    "back to normal". `handled: False` means the words are not about the
+    mix and the caller carries on with its own flow."""
+    import mix_api
+    return mix_api.handle(req.text, player=req.player or None)
+
+
+@app.get("/mix/status", dependencies=[Depends(require_api_key)])
+def mix_status(queue_id: str = ""):
+    """The compact active-mix indication (READ ONLY): for `queue_id`, or
+    the speaker the DJ is on now. `mix` keeps the Christmas mix's shape;
+    `program` is everything asked for, requests lined up included."""
+    import mix_api
+    qid = queue_id
+    if not qid:
+        tgt = mix_api._target(None)
+        qid = tgt.get("queue_id") if tgt.get("ok") else ""
+    return {"mix": mix_api.status(qid) if qid else None, "queue_id": qid or None,
+            "program": mix_api.program_view(qid) if qid else None}
 
 
 @app.post("/playback/session/{session_id}/feedback", dependencies=[Depends(require_api_key)])
@@ -606,11 +673,18 @@ def get_services_settings():
     inference host of its own, which is a standing invariant and pinned as
     one."""
     import optional_services
-    return {**_get_settings_section("services"),
-            "writer_providers": [
-                {"id": "ollama", "label": "Ollama"},
-                {"id": "openai_compatible", "label": "OpenAI-compatible"},
-            ],
+    section = _get_settings_section("services")
+    # Ollama is the one writing model that can be chosen (owner, Alpha 5
+    # R-4). An upgraded install that STORED a legacy provider is shown it,
+    # named as unsupported, so the screen never displays a choice that is
+    # not the stored one; it cannot be chosen anew (settings.save).
+    providers = [{"id": "ollama", "label": "Ollama"}]
+    stored = ((section.get("settings") or {}).get("writer") or {}).get("provider")
+    import settings as settings_mod
+    if stored in settings_mod.LEGACY_WRITER_PROVIDERS:
+        providers.append({"id": stored, "label": "OpenAI-compatible (not supported in this release)",
+                          "unsupported": True})
+    return {**section, "writer_providers": providers,
             "status": optional_services.status()}
 
 
@@ -621,7 +695,19 @@ def put_services_settings(patch: dict):
     A null api_key means LEAVE THE STORED ONE -- the read above returns
     null for every key, so a screen that reads the section and sends it
     back would otherwise blank a credential it was never shown. An empty
-    string is the deliberate, and only, way to clear one."""
+    string is the deliberate, and only, way to clear one.
+
+    An address is completed exactly as Test Connection completes it
+    (optional_services.complete_saved_address), so a bare host name saves
+    as what it tested as instead of being refused."""
+    import optional_services
+    patch = dict(patch or {})
+    for kind in (optional_services.VOICE_ENGINE, optional_services.WRITER):
+        cfg = patch.get(kind)
+        if isinstance(cfg, dict) and "base_url" in cfg:
+            provider = cfg.get("provider") or optional_services.resolve(kind).get("provider")
+            patch[kind] = {**cfg, "base_url": optional_services.complete_saved_address(
+                kind, cfg["base_url"], provider)}
     return _put_settings_section("services", patch)
 
 
@@ -992,9 +1078,12 @@ def _voice_failure(exc) -> HTTPException:
     status = 422
     if isinstance(exc, voice_library.VoiceEngineUnavailable):
         status = 503
+    elif isinstance(exc, voice_library.VoiceEngineSlow):
+        status = 504                    # reached, but no answer in time
     elif isinstance(exc, voice_library.VoiceEngineFailed):
         status = 502
-    elif isinstance(exc, voice_library.VoiceSlotsFull):
+    elif isinstance(exc, (voice_library.VoiceSlotsFull,
+                          voice_library.VoiceChangeInProgress)):
         status = 409
     elif isinstance(exc, voice_library.VoiceEnrollmentUnavailable):
         status = 403
@@ -1043,9 +1132,18 @@ async def voices_upload(slot: str, request: Request, authorized: bool = False,
                    f"{voice_library.MAX_SAMPLE_BYTES // (1024 * 1024)} MB")
     data = await request.body()
     try:
-        return {"ok": True, **voice_library.upload_sample(
-            slot, data, authorized=authorized,
-            consent_version=consent_version, source=source)}
+        # OFF THE EVENT LOOP (F-01-01), like the recording routes below. These
+        # routes are async only to read the body; what follows is ffmpeg and
+        # the voice engine's upload and speech check, up to a minute, and on
+        # the loop it froze every other request -- the audio Music Assistant
+        # is fetching, the integration's polls, the Supervisor's watchdog.
+        # The worker thread holds the voice store's own lock, so a second
+        # change is refused rather than interleaved (voice_library
+        # _one_store_change); its errors arrive here unchanged.
+        stored = await asyncio.to_thread(
+            voice_library.upload_sample, slot, data, authorized=authorized,
+            consent_version=consent_version, source=source)
+        return {"ok": True, **stored}
     except voice_library.VoiceError as exc:
         raise _voice_failure(exc)
     except Exception as exc:  # noqa: BLE001 - speech-service boundary
@@ -1083,7 +1181,9 @@ async def voices_create(request: Request, name: str = "", note: str = "",
         raise _sample_too_large()
     data = await request.body()
     try:
-        created = voice_library.create_voice(
+        # off the event loop (F-01-01; see voices_upload)
+        created = await asyncio.to_thread(
+            voice_library.create_voice,
             name, data, note, authorized=authorized,
             consent_version=consent_version, scope=scope, source=source,
             announcement_default=announcement_default)
@@ -1112,7 +1212,9 @@ async def voices_replace(voice_id: str, request: Request,
         raise _sample_too_large()
     data = await request.body()
     try:
-        replaced = voice_library.replace_voice(
+        # off the event loop (F-01-01; see voices_upload)
+        replaced = await asyncio.to_thread(
+            voice_library.replace_voice,
             voice_id, data, authorized=authorized,
             consent_version=consent_version, scope=scope or None,
             source=source)
@@ -1217,9 +1319,16 @@ async def voices_collection_import(request: Request, name: str = "",
                                 voice_library.MAX_SAMPLE_BYTES):
         raise _sample_too_large()
     data = await request.body()
-    return _collection_call(lambda: voice_collection.import_recording(
-        name, data, authorized=authorized, consent_version=consent_version,
-        source=source), "library import")
+    # off the event loop (F-01-01; see voices_upload): the same ffmpeg checks.
+    # The Voice Library's own lock already serializes its index; this never
+    # reaches the voice engine. _collection_call's HTTPException comes back
+    # from the worker thread as raised.
+    return await asyncio.to_thread(
+        _collection_call,
+        lambda: voice_collection.import_recording(
+            name, data, authorized=authorized,
+            consent_version=consent_version, source=source),
+        "library import")
 
 
 @app.post("/voices/collection/{entry_id}/rename",
@@ -1417,6 +1526,119 @@ def dj_diagnostics_opportunity(opportunity_id: str):
     return out
 
 
+#: one export at a time; a second asks again later (409), it never queues behind the first. Held while the
+#: worker BUILDS, released before the bundle is sent: the body is read from an open handle whose directory is
+#: already gone, so the next request never waits on the previous download's transfer
+_DIAG_EXPORT_LOCK = threading.Lock()
+DIAG_EXPORT_TIMEOUT_S = 300
+#: a work directory's name under the base directory; the add-on's backups exclude it (config.yaml)
+DIAG_EXPORT_PREFIX = "diag-export-"
+
+
+def _diag_export_sweep() -> int:
+    """Remove every diagnostics work directory under the base directory: the uncompressed private evidence an
+    interrupted export (a restart, a killed worker) left behind. Called only when no export is building -- at
+    startup, and under the export lock -- so every directory it finds is an orphan."""
+    import shutil
+    import paths
+    n = 0
+    try:
+        names = os.listdir(paths.BASE_DIR)
+    except OSError:
+        return 0
+    for name in names:
+        p = os.path.join(paths.BASE_DIR, name)
+        if name.startswith(DIAG_EXPORT_PREFIX) and os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p, ignore_errors=True)
+            n += 1
+    return n
+
+
+@app.get("/dj/diagnostics/export", dependencies=[Depends(require_api_key)])
+def dj_diagnostics_export(window: str = "24h", mode: str = "private"):
+    """Diagnostics Export V1: every retained DJ diagnostic record in the window, as a ZIP (diagnostics_export).
+
+    Built by a SEPARATE, low-priority process (nice 15), one at a time, so the radio's own process never parses
+    the history. Nothing stays on disk while the bundle is sent: it is streamed from an open handle after its
+    work directory is removed. `X-Diagnostics-Completeness` (and a `-INCOMPLETE` file name) says when some
+    retained evidence could not be read. `mode=masked` masks personal information (best effort, said so inside;
+    `-masked` in the file name). `mode=support` (a verified support bundle) is not available yet: 501, never a
+    bundle that only claims to be safe."""
+    import json
+    import shutil
+    import subprocess
+    import sys
+    import tempfile
+    import diagnostics_export
+    import paths
+    from fastapi.responses import StreamingResponse
+    from starlette.background import BackgroundTask
+    if window not in diagnostics_export.WINDOWS or mode not in diagnostics_export.MODES:
+        raise HTTPException(status_code=422, detail=f"window must be one of {tuple(diagnostics_export.WINDOWS)}, "
+                                                    f"mode one of {diagnostics_export.MODES}")
+    if mode == "support":
+        raise HTTPException(status_code=501, detail={
+            "code": "support_bundle_unavailable",
+            "message": "A redacted support bundle is not available yet. The private bundle is the owner's own "
+                       "complete record; share it only with someone you would show it to."})
+    if not _DIAG_EXPORT_LOCK.acquire(blocking=False):
+        raise HTTPException(status_code=409, detail={"code": "export_running",
+                                                     "message": "An export is already being prepared."})
+    work = fh = None
+    complete = None
+    try:
+        swept = _diag_export_sweep()
+        if swept:
+            logger.warning("diagnostics export: removed %d work director%s an interrupted export left",
+                           swept, "y" if swept == 1 else "ies")
+        work = tempfile.mkdtemp(prefix=DIAG_EXPORT_PREFIX, dir=str(paths.BASE_DIR))
+        out = os.path.join(work, "export.zip")
+        here = os.path.dirname(os.path.abspath(diagnostics_export.__file__))
+        proc = subprocess.run([sys.executable, "-B", os.path.join(here, "diagnostics_export.py"),
+                               window, mode, out], cwd=here, capture_output=True, text=True,
+                              timeout=DIAG_EXPORT_TIMEOUT_S)
+        if proc.returncode != 0 or not os.path.exists(out):
+            code = {4: "export_too_large", 3: "support_bundle_unavailable"}.get(proc.returncode, "export_failed")
+            logger.warning("diagnostics export failed (%s): %s", proc.returncode, proc.stderr[-400:])
+            raise RuntimeError(code)
+        try:
+            complete = bool(json.loads(proc.stdout.strip().splitlines()[-1]).get("complete"))
+        except (ValueError, IndexError, AttributeError):
+            complete = None                  # the worker did not say: never claim "complete"
+        fh = open(out, "rb")
+        size = os.fstat(fh.fileno()).st_size
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
+        if fh is not None:
+            fh.close()
+        code = str(exc) if isinstance(exc, RuntimeError) else (
+            "export_timeout" if isinstance(exc, subprocess.TimeoutExpired) else "export_failed")
+        raise HTTPException(status_code=507 if code == "export_too_large" else 500, detail={
+            "code": code, "message": "The diagnostics bundle could not be prepared."})
+    finally:
+        if work:
+            shutil.rmtree(work, ignore_errors=True)  # the open handle keeps the bundle readable until sent
+        _DIAG_EXPORT_LOCK.release()
+
+    def body():
+        try:
+            while True:
+                chunk = fh.read(1 << 16)
+                if not chunk:
+                    return
+                yield chunk
+        finally:
+            fh.close()
+    import service_clock
+    stamp = service_clock.now().strftime("%Y%m%d-%H%M")
+    state = {True: "complete", False: "incomplete"}.get(complete, "unknown")
+    name = (f"parlorwave-diagnostics-{window}-{stamp}{'-masked' if mode == 'masked' else ''}"
+            f"{'' if complete else '-INCOMPLETE'}.zip")
+    return StreamingResponse(body(), media_type="application/zip", background=BackgroundTask(fh.close),
+                             headers={"Content-Disposition": f'attachment; filename="{name}"',
+                                      "Content-Length": str(size), "Cache-Control": "no-store",
+                                      "X-Diagnostics-Completeness": state})
+
+
 class StationFromCurrentRequest(BaseModel):
     queue_id: str | None = None
     count: int = Field(40, ge=10, le=80)
@@ -1552,8 +1774,8 @@ def dj_break_force(req: ManualBreakRequest):
     playing right now, airing at its natural ending boundary through the
     unchanged render/gate/insert machinery. Never a transport action; every
     refusal is honest (boundary_unavailable, break_imminent,
-    other_speech_in_flight, news blocks, queue_unreadable) and changes
-    nothing."""
+    other_speech_in_flight, news blocks, queue_unreadable,
+    queue_incompatible with the listener's message) and changes nothing."""
     import dj_engine
     import ma_queue
     queue_id, session, refusal = _manual_break_context(req.queue_id)
@@ -1602,6 +1824,9 @@ def dj_status():
         # Music Assistant's per-queue Autoplay flag. Local row only.
         active["ownership"] = queue_ownership.status_for(active)
     return {"ok": True, "dj": dj_engine.status_snapshot(),
+            # Talk mode (dj.nuggets = "talk"): is its cache usable, when did
+            # it last sync, and did the last sync fail. Read-only.
+            "talk": dj_engine.talk_status(),
             # Can music stories air right now? The listener's preference AND
             # whatever else this service requires (today the rollout gate),
             # decided here so no client reads the gate itself.
@@ -1624,10 +1849,13 @@ def dj_stories():
     import story_job
     out = {"ok": True, "enabled": settings.dj_stories_enabled(),
            "rollout": settings.dj_stories_rollout(),
-           "active": settings.dj_stories_active()}
+           "active": settings.dj_stories_active(),
+           # the last background preparation pass and the tally of every
+           # outcome since start (story_job.pass_status)
+           "preparation": story_job.pass_status()}
     if not story_job.memory_path().exists():
         # never prepared: report empty rather than create the file
-        return {**out, "counts": {}, "recent_airings": []}
+        return {**out, "counts": {}, "recent_airings": [], "quarantine": []}
     memory = story_job.open_memory()
     try:
         out["counts"] = memory.counts()
@@ -1638,6 +1866,21 @@ def dj_stories():
              "source": {k: (memory.source_of(a["story_id"]) or {}).get(k)
                         for k in ("provider", "field", "ref")}}
             for a in memory.recent_airings(10)]
+        out["eligible_now"] = memory.eligible_count()
+        # what may actually be heard: on-air kinds, approved tellings only
+        # while the canary allowlist is required
+        out["airable_now"] = memory.airable_count()
+        # the identity an editorial ledger must have been reviewed against
+        # (POST /dj/stories/ledger refuses any other)
+        out["corpus"] = memory.corpus_fingerprint()
+        # every ledger applied: document hash, corpus before/after, and the
+        # authorization exactly as the ledger stated it
+        out["ledger_imports"] = memory.ledger_imports(5)
+        # stories the broadcast guard refused, held out of selection
+        out["quarantine"] = [
+            {k: q.get(k) for k in ("story_id", "artist", "kind", "scope", "category",
+                                   "rejections", "last_at", "until")}
+            for q in memory.quarantine_rows(10)]
     finally:
         memory.close()
     return out
@@ -1661,6 +1904,30 @@ def dj_story_feedback(story_id: str, req: StoryFeedback):
     finally:
         memory.close()
     return {"ok": True, "story_id": story_id, "verdict": req.verdict}
+
+
+@app.post("/dj/stories/ledger", dependencies=[Depends(require_api_key)])
+def dj_story_ledger(ledger: dict[str, Any], apply: bool = False):
+    """The Lab's editorial ledger, checked against THIS station's story
+    memory (story_ledger.check) and, only with ?apply=true, recorded into
+    the canary allowlist -- all or nothing. A refused ledger records
+    nothing and answers 409 with every reason. No memory file is 404:
+    a ledger reviewed against nothing cannot be applied, and the route
+    never creates one (the service's start does: an empty, initialized
+    store on every install). Nothing here reads Music Assistant or a model,
+    and it does not touch the rollout switch."""
+    import story_job
+    import story_ledger
+    if not story_job.memory_path().exists():
+        raise HTTPException(status_code=404, detail="no DJ memory")
+    memory = story_job.open_memory()
+    try:
+        res = (story_ledger.apply if apply else story_ledger.check)(
+            ledger, memory)
+    finally:
+        memory.close()
+    return JSONResponse(status_code=200 if res["ok"] else 409,
+                        content={**res, "applied": res.get("applied", 0)})
 
 
 @app.post("/dj/context", dependencies=[Depends(require_api_key)])
@@ -1771,6 +2038,139 @@ def announcements_status():
     tab owns the calendar. They are never logged."""
     import announcements
     return announcements.status_snapshot()
+
+
+# --- ANNOUNCE NOW (V1) ----------------------------------------------------------
+# Off unless station.announcements.now_enabled: the route then answers 403
+# {"refused": "disabled"}. Status, cancel and the audio route stay readable.
+
+class AnnounceNowRequest(BaseModel):
+    text: str
+    voice: str | None = None
+    request_id: str | None = None
+    queue_id: str | None = None
+    priority: str = "normal"
+
+
+@app.post("/announcements/now", status_code=202, dependencies=[Depends(require_api_key)])
+def announcements_now(req: AnnounceNowRequest):
+    """Speak these exact words now: the queue is held (paused), Music
+    Assistant plays them, and the queue resumes where it was. The target is
+    the given queue, else the active station's, else the observed queue.
+    Returns the request record; poll its status. A repeated request_id
+    returns the first request; the same words while one is live return that
+    one (duplicate_of); the same words a moment after they aired on that
+    speaker return a request of their own, already closed as not_repeated
+    (reason already_announced, repeat_of the one that aired, D7-1)."""
+    import announce_now
+    queue_id = req.queue_id
+    if not queue_id:
+        try:
+            import station_store
+            queue_id = (station_store.get_active_station() or {}).get("queue_id")
+        except Exception:  # noqa: BLE001 - announce_now falls back to the observer
+            queue_id = None
+    try:
+        return announce_now.submit(req.text, voice_id=req.voice, request_id=req.request_id,
+                                   queue_id=queue_id, source="api", priority=req.priority)
+    except announce_now.Refused as exc:
+        code = 409 if exc.reason == announce_now.REFUSED_BUSY else \
+            422 if exc.reason == announce_now.REFUSED_NO_TARGET else \
+            403 if exc.reason == announce_now.REFUSED_DISABLED else 400
+        raise HTTPException(status_code=code, detail={"refused": exc.reason})
+
+
+# --- Request Line announcements (owner 2026-11-18) --------------------------------
+# A typed "tell everyone ..." becomes an ANNOUNCE NOW occurrence in the
+# announcement scheduler (announcements.submit_request): bound to the speaker
+# and session the DJ is on, waiting behind News and program audio already on
+# its way, D1's Endless Mix wait, one NOW window, and only `aired` once
+# announce_now reports `completed`. Never a second queue.
+
+class AnnounceRequestBody(BaseModel):
+    text: str
+    request_id: str
+
+
+@app.post("/announcements/request", status_code=202, dependencies=[Depends(require_api_key)])
+def announcements_request(req: AnnounceRequestBody):
+    """Queue one typed announcement for the speaker the DJ is on now.
+    Returns its status view (phase `queued`); poll
+    GET /announcements/request/{id}. The same request_id returns the same
+    announcement, also after a restart."""
+    import announcements
+    import announce_now
+    import output_target
+    import playback
+    tgt = output_target.resolve(None, require_playing=True)
+    queue_id = tgt.get("queue_id") if tgt.get("ok") else None
+    session_id = None
+    if queue_id:
+        session_id = (playback.get_active_for_queue(queue_id) or {}).get("session_id")
+    try:
+        return announcements.submit_request(req.text, request_id=req.request_id,
+                                            queue_id=queue_id, session_id=session_id)
+    except announcements.RequestRefused as exc:
+        code = 409 if exc.reason == announce_now.REFUSED_BUSY else \
+            422 if exc.reason == announce_now.REFUSED_NO_TARGET else \
+            403 if exc.reason in (announce_now.REFUSED_DISABLED, "announcements_disabled") else \
+            503 if exc.reason in ("config_unavailable", "station_clock_unknown") else 400
+        raise HTTPException(status_code=code, detail={"refused": exc.reason})
+    except announcements.StoreUnavailable:
+        raise HTTPException(status_code=503, detail={"refused": "store_unavailable"})
+
+
+@app.get("/announcements/request/{oid}", dependencies=[Depends(require_api_key)])
+def announcements_request_get(oid: str):
+    import announcements
+    try:
+        view = announcements.request_status(oid)
+    except announcements.StoreUnavailable:
+        raise HTTPException(status_code=503, detail={"refused": "store_unavailable"})
+    if view is None:
+        raise HTTPException(status_code=404)
+    return view
+
+
+@app.get("/announcements/now", dependencies=[Depends(require_api_key)])
+def announcements_now_status():
+    import announce_now
+    return announce_now.status()
+
+
+@app.get("/announcements/now/{rid}", dependencies=[Depends(require_api_key)])
+def announcements_now_get(rid: str):
+    import announce_now
+    rec = announce_now.get(rid)
+    if rec is None:
+        raise HTTPException(status_code=404)
+    return rec
+
+
+@app.post("/announcements/now/{rid}/cancel", dependencies=[Depends(require_api_key)])
+def announcements_now_cancel(rid: str):
+    import announce_now
+    try:
+        return announce_now.cancel(rid)
+    except KeyError:
+        raise HTTPException(status_code=404)
+
+
+@app.head("/announcements/now/audio/{token_file}")
+@app.get("/announcements/now/audio/{token_file}")
+def announcements_now_audio(token_file: str, request: Request):
+    """The rendered words, fetched by Music Assistant (unauthenticated, like
+    every program audio URL; the token is 128 random bits)."""
+    import announce_now
+    token = token_file[:-4] if token_file.endswith(".mp3") else token_file
+    path = announce_now.audio_path(token)
+    if path is None:
+        raise HTTPException(status_code=404)
+    resp = _serve_finite_audio(path, request)
+    if request.method == "GET" and _whole_file(resp, request):
+        from starlette.background import BackgroundTask
+        resp.background = BackgroundTask(announce_now.note_served, token)
+    return resp
 
 
 # --- Station Programmer: Dial Stations + Test Station -------------------------
@@ -1959,7 +2359,17 @@ def get_playback_settings():
 
 @app.put("/settings/playback", dependencies=[Depends(require_api_key)])
 def put_playback_settings(patch: dict):
-    return _put_settings_section("playback", patch)
+    """Partial patch of the playback section. Saving
+    dynamic_queue_sound_effects = 'supported' answers with a warning: on a
+    Music Assistant without the fix the first insert into an Endless Mix
+    can rebuild or destroy the listener's upcoming queue (queue_compat)."""
+    out = _put_settings_section("playback", patch)
+    if isinstance(patch, dict) and (out.get("settings") or {}).get(
+            "dynamic_queue_sound_effects") == "supported":
+        import queue_compat
+        logger.warning(queue_compat.SUPPORTED_WARNING)
+        out["warnings"] = [queue_compat.SUPPORTED_WARNING]
+    return out
 
 
 @app.get("/observer/status", dependencies=[Depends(require_api_key)])
@@ -2062,8 +2472,11 @@ def outputs():
     """Available ParlorWave DJ outputs + the currently selected one (READ ONLY).
 
     The inventory comes straight from Music Assistant; the selection is the
-    existing dj.outputs.default_request_output setting (falling back to the
-    first enabled DJ output). Selection is WRITTEN through the existing
+    existing dj.outputs.default_request_output setting, else the ONE enabled
+    DJ output when there is exactly one, else none -- the speaker the
+    observer will actually follow (ma_observer.resolve_target). Never the
+    first of several: Settings badged it "Active" while nothing followed it
+    (F-02-01). Selection is WRITTEN through the existing
     PUT /settings/dj partial-patch route -- this endpoint deliberately adds
     no second write path and performs no mutation of any kind: reading it,
     or changing the selection, never touches transport, queues or playback.
@@ -2080,9 +2493,11 @@ def outputs():
         return {"ok": False, "reason": "ma_unreachable",
                 "error": str(exc)[:200]}
     outs = _settings.load()["dj"]["outputs"]
-    selected = outs.get("default_request_output") or (
-        (outs.get("enabled") or [None])[0])
-    keep_ids = set(outs.get("enabled") or [])
+    enabled = [o for o in (outs.get("enabled") or []) if o]
+    selected = outs.get("default_request_output") or None
+    if selected not in enabled:
+        selected = enabled[0] if len(enabled) == 1 else None
+    keep_ids = set(enabled)
     if selected:
         keep_ids.add(selected)
     usable = [p for p in players
@@ -2108,12 +2523,28 @@ def put_bulletin_settings(patch: dict):
     storing 'generated_briefing' today would leave the console showing a
     selected mode that every downstream path refuses."""
     import news_bulletins
+    import news_sources
     mode = (patch or {}).get("mode")
     if mode is not None and mode not in news_bulletins.IMPLEMENTED_MODES:
         raise HTTPException(
             status_code=422,
             detail=("bulletins.mode '%s' is not implemented yet; supported: %s"
                     % (mode, ", ".join(news_bulletins.IMPLEMENTED_MODES))))
+    # `sources_complete` is not a setting: a screen that shows every kind of
+    # source (the M7 Newsroom) sends it to say its list is the whole list.
+    complete = False
+    if isinstance(patch, dict) and "sources_complete" in patch:
+        patch = dict(patch)
+        complete = patch.pop("sources_complete") is True
+    if isinstance(patch, dict) and "sources" in patch:
+        # A Save that sends the legacy five keys per source (every panel
+        # before M2 does) keeps each source's kind, licence, profile and
+        # validation record, and keeps the briefings it cannot show. A
+        # complete list (M7) removes what it leaves out.
+        patch = dict(patch)
+        patch["sources"] = news_sources.carry_extended(
+            settings.load().get("bulletins"), patch["sources"],
+            keep_unshown=not complete)
     return _put_settings_section("bulletins", patch)
 
 
@@ -2131,6 +2562,47 @@ def news_feed_test(payload: dict | None = None):
     import news_bulletins
     bulletins = (payload or {}).get("bulletins")
     return news_bulletins.test_feed(bulletins)
+
+
+@app.post("/news/sources/profile", dependencies=[Depends(require_api_key)])
+def news_source_profile(payload: dict | None = None):
+    """Test a TEXT news feed (RSS/Atom stories, not a podcast) as a
+    generated-briefing source: reachable, what kind of feed, how often
+    it publishes, which stories could air under the declared terms, and
+    sample stories. Writes nothing: no row, no settings, no audio. The
+    fetch takes the same vetted network seam as every other news fetch
+    (public addresses only, bounded)."""
+    import news_text_feeds
+    body = payload or {}
+    url = str(body.get("feed_url") or "").strip()
+    if not url or len(url) > 500:
+        raise HTTPException(status_code=422,
+                            detail="feed_url must be an http(s) URL of at "
+                                   "most 500 characters")
+    licence = str(body.get("licence") or "unknown")
+    if licence not in news_text_feeds.LICENCES:
+        raise HTTPException(status_code=422,
+                            detail="licence must be one of: "
+                                   + ", ".join(sorted(news_text_feeds.LICENCES)))
+    # Newsroom V1.1: a Test applies the feed's own "skip routine notices"
+    # choice -- said in the request, or else the stored text feed's at this
+    # address -- so the counts it shows are the ones a bulletin would see.
+    skip = body.get("skip_notices")
+    if not isinstance(skip, bool):
+        skip = False
+        try:
+            import news_bulletins
+            import news_sources
+            canon = news_bulletins.canonicalize_feed_url(url)
+            stored = settings.get_section("bulletins") or {}
+            for src in news_sources.sources_of(stored):
+                if (src["kind"] == news_sources.KIND_TEXT and src["feed_url"]
+                        and news_bulletins.canonicalize_feed_url(src["feed_url"]) == canon):
+                    skip = src["skip_notices"]
+                    break
+        except Exception:  # noqa: BLE001 - a Test never fails on a settings read
+            skip = False
+    return news_text_feeds.profile(url, {"licence": licence, "skip_notices": skip})
 
 
 @app.post("/news/fetch", dependencies=[Depends(require_api_key)])

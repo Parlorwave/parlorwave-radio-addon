@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from break_packet import BreakPacket, PURPOSE_STATION_REQUEST
+import calendar_hosting
 import dj_persona
 
 #: The salt on every template seed. Seventeen is arbitrary; what actually
@@ -153,9 +154,10 @@ JP_NX_FRAMES: tuple[Frame, ...] = (
     # First member is load-bearing: used for the album variant replacement
     Frame("both.that_was.up_next", "jp_nx", "that_was",
           "That was {ea} with {et}. Up next, {na} with {nt}."),
+    # carries the NEXT side on its artist alone (F-03-02): a partial frame
     Frame("both.wrapped.keep_moving", "jp_nx", "artist_led",
           "{ea} just wrapped up {et}. We'll keep it moving with {na} next.",
-          daypart_affinity=("morning", "afternoon")),
+          partial_side="next", daypart_affinity=("morning", "afternoon")),
     Frame("both.from.next_up", "jp_nx", "title_led",
           "That was {et} from {ea}. Next up, {nt} by {na}."),
     Frame("both.you_just_heard", "jp_nx", "you_heard",
@@ -301,10 +303,12 @@ JP_CK_WX_NX_FRAMES: tuple[Frame, ...] = (
           contains_time=True, contains_weather=True,
           clock_sub_id="clock.its", wx_sub_id="wx.outside",
           daypart_affinity=("morning",)),
+    # carries the NEXT side on its artist alone (F-03-02): a partial frame
     Frame("both.jp_ck_wx_nx.title_lead", "jp_ck_wx_nx", "title_led",
           "{et} from {ea}. It's {t}, and currently {w} outside. We'll keep it moving with {na} next.",
           contains_time=True, contains_weather=True,
-          clock_sub_id="clock.right_at", wx_sub_id="wx.currently"),
+          clock_sub_id="clock.right_at", wx_sub_id="wx.currently",
+          partial_side="next"),
     Frame("both.jp_ck_wx_nx.artist_right_now", "jp_ck_wx_nx", "artist_led",
           "{ea} there with {et}. Right now it's {t}, and {w} out there. Up next, {na} with {nt}.",
           contains_time=True, contains_weather=True,
@@ -566,12 +570,28 @@ def _label(artist: str, title: str) -> str:
 
 def _calendar_clause(event: dict[str, Any] | None, seed: int,
                      recent: tuple[str, ...],
-                     recent_ids: tuple[str, ...] = ()) -> tuple[str, str] | None:
-    """(template_id, sentence) for a DUE calendar event, or None."""
+                     recent_ids: tuple[str, ...] = (), *,
+                     words_left: int | None = None,
+                     chattiness: str | None = None) -> tuple[str, str] | None:
+    """(template_id, sentence) for a DUE calendar event, or None.
+
+    A shorthand title the glossary can read gets the guessing line
+    (calendar_hosting.line: "You've got something at 3 PM labeled Doc
+    appt. I'm assuming that's a doctor's appointment ..."), when it fits in
+    `words_left`; every other title, or a guessing line that does not fit,
+    gets the plain clause below. Both carry the title and the time, so the
+    entry is never what the budget sheds."""
     ev = event or {}
     title = str(ev.get("title") or "").strip()
     if not title:
         return None
+    recent_parts = tuple(part for i in list(recent_ids or ())[:AVOID_RECENT]
+                         for part in str(i).split("+"))
+    guessing = calendar_hosting.line(ev, seed=seed, chattiness=chattiness,
+                                     words_left=words_left,
+                                     avoid_ids=recent_parts)
+    if guessing:
+        return guessing
     if ev.get("all_day"):
         lead = str(ev.get("lead") or "").strip()
         if not lead:
@@ -629,9 +649,18 @@ def _pick_frame(frames: tuple[Frame, ...] | list[Frame],
     for f in frames:
         if f.contains_station and not can_name_station:
             continue
-        if f.partial_side == "next" and not _matchable(next_artist):
+        # A side the frame carries on its ARTIST ALONE -- tagged partial,
+        # or simply a template without that side's title -- is offered
+        # only when that artist is long enough for the anchor test to see
+        # it (F-03-02). The compact frames omit BOTH titles, and a tag
+        # names one side, so the template is read as well: "That was U2.
+        # It's 3:15 PM. The Fair Weather Club is next." left the ending
+        # unpaid.
+        if ((f.partial_side == "next" or "{nt}" not in f.template)
+                and not _matchable(next_artist)):
             continue
-        if f.partial_side == "ending" and not _matchable(ending_artist):
+        if ((f.partial_side == "ending" or "{et}" not in f.template)
+                and not _matchable(ending_artist)):
             continue
         candidates.append(f)
     if not candidates:
@@ -761,7 +790,10 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
             if frame.contains_station:
                 used.append("station_id")
             if cal_due:
-                c_clause = _calendar_clause(p.calendar_event, service_seed, recent_texts, recent_ids)
+                c_clause = _calendar_clause(
+                    p.calendar_event, service_seed, recent_texts, recent_ids,
+                    words_left=max_words - len(text.split()),
+                    chattiness=p.chattiness)
                 if c_clause:
                     text = f"{text} {c_clause[1]}"
                     used.append("calendar_event")
@@ -782,7 +814,10 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
             if frame.contains_station:
                 used.append("station_id")
             if cal_due:
-                c_clause = _calendar_clause(p.calendar_event, service_seed, recent_texts, recent_ids)
+                c_clause = _calendar_clause(
+                    p.calendar_event, service_seed, recent_texts, recent_ids,
+                    words_left=max_words - len(text.split()),
+                    chattiness=p.chattiness)
                 if c_clause:
                     text = f"{text} {c_clause[1]}"
                     used.append("calendar_event")
@@ -803,7 +838,10 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
             if frame.contains_station:
                 used.append("station_id")
             if cal_due:
-                c_clause = _calendar_clause(p.calendar_event, service_seed, recent_texts, recent_ids)
+                c_clause = _calendar_clause(
+                    p.calendar_event, service_seed, recent_texts, recent_ids,
+                    words_left=max_words - len(text.split()),
+                    chattiness=p.chattiness)
                 if c_clause:
                     text = f"{text} {c_clause[1]}"
                     used.append("calendar_event")
@@ -812,6 +850,31 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
             return {"text": text, "template_id": tid, "facts_used": used}
 
         # Sub-case A4: Calendar Due alone
+        if cal_due and calendar_hosting.reading(
+                str((cal_event or {}).get("title") or "")):
+            # A title the glossary reads gets its guessing line after a
+            # plain transition, when the two fit together; otherwise the
+            # calendar frames below, exactly as before.
+            frame, text = _pick_frame(
+                JP_NX_FRAMES, seed, recent_texts, recent_ids,
+                daypart=p.daypart, can_name_station=can_name_station,
+                ending_artist=ea, next_artist=na,
+                target_words=target, max_words=max_words, **values)
+            recent_parts = tuple(
+                part for i in list(recent_ids or ())[:AVOID_RECENT]
+                for part in str(i).split("+"))
+            guessing = calendar_hosting.line(
+                cal_event, seed=seed, chattiness=p.chattiness,
+                words_left=max_words - len(text.split()),
+                avoid_ids=recent_parts)
+            if guessing:
+                text = f"{text} {guessing[1]}"
+                used = ["ending", "next", "calendar_event"]
+                if frame.contains_station:
+                    used.append("station_id")
+                _check_no_leak(text)
+                return {"text": text, "template_id": f"{frame.id}+{guessing[0]}",
+                        "facts_used": used}
         if cal_due:
             is_allday = bool((cal_event or {}).get("all_day"))
             pool = JP_CL_NX_ALLDAY_FRAMES if is_allday else JP_CL_NX_TIMED_FRAMES
@@ -975,7 +1038,10 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
         tid = f"{tid}+{wtid}"
 
     if cal_due:
-        c_clause = _calendar_clause(p.calendar_event, service_seed, recent_texts, recent_ids)
+        c_clause = _calendar_clause(
+            p.calendar_event, service_seed, recent_texts, recent_ids,
+            words_left=max_words - len(" ".join(x for x in parts if x).split()),
+            chattiness=p.chattiness)
         if c_clause:
             parts.append(c_clause[1])
             used.append("calendar_event")

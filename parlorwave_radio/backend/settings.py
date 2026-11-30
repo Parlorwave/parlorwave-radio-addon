@@ -59,12 +59,14 @@ state, and nothing here changes DJ behaviour -- consumers land in later steps.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import re
 import shutil
 import tempfile
+import threading
 import unicodedata
 from copy import deepcopy
 from datetime import datetime
@@ -109,6 +111,14 @@ BULLETIN_MODES = (news_bulletins.ORIGIN_PUBLISHER,
                   news_bulletins.ORIGIN_GENERATED)
 
 BREAK_LENGTHS = ("short", "normal", "long")
+#: Music nuggets / talk (music_nugget, music_talk_adapter). "talk" composes
+#: the whole ordinary break from cached Music Assistant description
+#: sentences and claim-free frames, with no model.
+NUGGET_MODES = ("off", "floor", "talk")
+TALK_LEVELS = ("low", "normal", "high", "extended")
+TALK_ALBUM_EVIDENCE = ("require", "trust_tags")
+TALK_FACT_REST_H = (1, 168)
+TALK_MAX_S = (15, 90)
 VOICE_SOURCES = ("builtin", "cloned", "licensed", "custom")
 #: What a voice may be used for (dj.voice_scopes). Absent = "dj".
 VOICE_SCOPES = ("dj", "announcement", "both")
@@ -168,10 +178,63 @@ DEFAULTS: dict[str, Any] = {
         # preference; only an explicit true opens the gate.
         "stories_enabled": True,
         "stories_rollout": False,
+        # the most full stories a station day may carry (aired or chosen
+        # since the station's local midnight); 2 for the first canary.
+        # 0 means no stories at all. The act rest, the no-story-after-a-story
+        # rule and the chattiness controls still apply underneath it.
+        "stories_daily_limit": 2,
+        # STORY FREQUENCY AND SELECTION (story_complement), all reversible
+        # and all inert while stories_rollout is off. The defaults keep the
+        # budget exactly as before (stories_daily_limit per station day, no
+        # window, no gap):
+        #   stories_selection   "story_first": a verified story takes a break
+        #                       unless Talk would air a fresh story-grade
+        #                       fact; "complement": the 11-09 prototype's
+        #                       weaker bar; "first_eligible": the earlier
+        #                       behaviour (first eligible story, legacy text).
+        #   stories_window      "" (always) or "HH:MM-HH:MM", listener-local:
+        #                       outside it stories wait and Talk runs (Lab S1).
+        #   stories_budget      "station_day" (since local midnight) or
+        #                       "rolling_24h" (Lab S2): what
+        #                       stories_daily_limit counts against.
+        #   stories_min_gap_minutes  0..720 between two stories.
+        "stories_selection": "story_first",
+        "stories_window": "",
+        "stories_budget": "station_day",
+        "stories_min_gap_minutes": 0,
+        # EVERYDAY MUSIC NUGGETS (music_nugget), OFF by default: one
+        # approved, sourced sentence joined by code to the deterministic
+        # floor. "floor" is the only on value. Nothing airs without the
+        # approved pack whose SHA-256 is pinned here (an empty pin is no
+        # pack). Separate from stories: never counted toward their limit.
+        # The spacing and rests are the owner's minimums; they can be
+        # lengthened, not shortened below them.
+        "nuggets": "off",
+        "nuggets_pack_sha256": "",
+        "nugget_gap_min": 30,
+        "nugget_act_rest_h": 3,
+        "nugget_fact_rest_d": 30,
         # ATMOSPHERIC HOSTING (atmosphere.py), OFF by default: grounded
         # weather, daylight and time-of-day colour in story breaks -- now and
         # then, never in place of an owed report. Its own switch.
         "atmosphere": False,
+        # MUSIC NUGGETS / TALK, OFF by default. "talk" airs a break built
+        # from cached MA description sentences (several facts when the
+        # material supports it) with no model; any refusal airs the floor.
+        #   talk_level           low | normal | high | extended
+        #   talk_fact_rest_h     hours before the exact same fact may air
+        #                        again (the same act's OTHER facts may not
+        #                        wait at all)
+        #   talk_album_evidence  require: album sentences only with evidence
+        #                        beyond the file tag; trust_tags: a curated
+        #                        library whose tags are right
+        #   talk_max_s           spoken-seconds ceiling; the engine's own
+        #                        single-call limit may cap it lower
+        "nuggets": "off",
+        "talk_level": "normal",
+        "talk_fact_rest_h": 4,
+        "talk_album_evidence": "require",
+        "talk_max_s": 55,
         "outputs": {
             # MA player_ids (players and/or groups). Empty = DJ nowhere.
             "enabled": [],
@@ -330,6 +393,21 @@ DEFAULTS: dict[str, Any] = {
         # qualified Flow playback, grouping, loudness and the end of a queue
         # with it (ma_queue.program_media_ref).
         "program_audio_as_sound_effect": False,
+        # Program audio on a DYNAMIC queue (an Endless Mix) as a TRACK,
+        # because MA drops a sound effect sent there (ma_queue.TRACK_PREFIX).
+        # Off by default: a track is analysed into MA's Sonic Similarity and
+        # comes back as a "similar" song in Endless Mixes and radios (Lab
+        # 2026-11-08, endless-mix-qual), and it is scrobbled. On only where
+        # MA has no similarity indexing. Off, the break is lost on such a
+        # queue and ParlorWave says so (dj_engine.verify_placement).
+        "program_audio_track_on_dynamic": False,
+        # Does this Music Assistant keep a sound effect sent "next" on a
+        # DYNAMIC queue (an Endless Mix)? 'auto' decides on evidence
+        # (queue_compat: a read-back on this server, a release known to
+        # carry the fix, else no -- no release does yet); 'unsupported'
+        # always keeps DJ and News off such a queue; 'supported' lets them
+        # try until a read-back on this server shows the queue dropped one.
+        "dynamic_queue_sound_effects": "auto",
     },
     # Station programming feel: which RefillPolicy the next replenishment
     # uses (station_feel). Applies to FUTURE refills of whatever station is
@@ -389,6 +467,16 @@ DEFAULTS: dict[str, Any] = {
         # that break at most combine_wait_minutes past its start, then airs
         # standalone exactly as before. ANNOUNCE EXACT is never combined.
         # OFF by default: with it off every announcement path is unchanged.
+        # now_enabled (ANNOUNCE NOW V1): POST /announcements/now, the HA
+        # announce_now service and a calendar `ANNOUNCE NOW ...` event may
+        # INTERRUPT the music (hold the queue, speak, resume). OFF by
+        # default: the route refuses, and a calendar NOW event airs at the
+        # next boundary exactly as ANNOUNCE EXACT would. Turning it off
+        # also cancels every request not yet handed to Music Assistant.
+        # Even on, a calendar NOW event never interrupts a queue
+        # queue_compat refuses (an Endless Mix): it waits inside its NOW
+        # window and expires as queue_incompatible (Owner 2026-11-18).
+        # now_fade: step the volume down before the hold and back after.
         "announcements": {
             "enabled": True,
             "smart_rewriting": False,
@@ -396,6 +484,8 @@ DEFAULTS: dict[str, Any] = {
             "default_voice_id": "",
             "combine_with_dj": False,
             "combine_wait_minutes": 8,
+            "now_enabled": False,
+            "now_fade": True,
         },
         # Dial Stations (Station Programmer): the saved
         # station presets a Dial position or the Station tab selects by id.
@@ -415,6 +505,13 @@ DEFAULTS: dict[str, Any] = {
         # synced right now (station_live.check_target).
         "live": {
             "authorized_targets": [],
+            # Google Cast speaker GROUPS as Station Programmer targets.
+            # FALSE by default and never inferred: a group can carry a
+            # station only after a deliberate settings write, and even then
+            # only when station_live.check_cast_group proves no speaker the
+            # person did not choose is reached. Off until the Lab has
+            # qualified groups on real Cast devices.
+            "cast_groups": False,
         },
     },
     # News bulletins -- the Newsroom's own section. enabled gates LIVE
@@ -432,9 +529,14 @@ DEFAULTS: dict[str, Any] = {
         # means "derive something honest from the feed host".
         "source_name": "",
         # THE SOURCE LIST -- the Newsroom's real model since multi-source.
-        # Each entry is {id, name, feed_url, enabled, target_minute}; a
-        # station may carry a bulletin at :00 from one publisher and
-        # another at :30 from a second. news_sources owns the shape, the
+        # Each entry is {id, name, feed_url, enabled, target_minute} plus,
+        # since RSS Newsroom M2, {kind, licence, feeds, profile,
+        # last_validation} and since M6 {length, dayparts}
+        # (news_sources.EXTENDED_KEYS, every one with a default, carried
+        # across a Save that omits them). A station may carry a bulletin
+        # at :00 from one publisher and another at :30 from a second;
+        # publisher_audio sources and generated briefings (with feeds) are
+        # scheduled, text feeds never. news_sources owns the shape, the
         # validation and the migration; nothing reads this key directly.
         #
         # EMPTY IS THE FACTORY STATE and is never an error. No publisher
@@ -504,7 +606,22 @@ DEFAULTS["services"] = {
     },
 }
 
-WRITER_PROVIDERS = ("ollama", "openai_compatible")
+#: The writing-model protocols that can be CHOSEN: Ollama only (owner,
+#: Alpha 5 R-4). An OpenAI-compatible writer was offered by public alpha.3
+#: and alpha.4 but the DJ runtime never wrote a break with it; it is not an
+#: Alpha 5 feature (backlog: docs/public-alpha/POST_ALPHA5_BACKLOG.md).
+WRITER_PROVIDERS = ("ollama",)
+#: Accepted ONLY as an already-stored value, so an upgraded install that
+#: saved one keeps working -- every save validates the whole document, and
+#: refusing the stored value would make every other setting unsaveable. It
+#: is never accepted as a new choice (save) and never used to write a break
+#: (optional_services.effective_writer: provider_unsupported).
+LEGACY_WRITER_PROVIDERS = ("openai_compatible",)
+#: What a new choice of a legacy provider is told.
+WRITER_PROVIDER_REFUSED = (
+    "services.writer.provider: this release writes breaks with Ollama only, "
+    "so an OpenAI-compatible writing model can't be chosen. Choose ollama, or "
+    "leave the writing model off.")
 
 
 class SettingsError(ValueError):
@@ -666,8 +783,35 @@ def validate(doc: dict[str, Any]) -> None:
              "dj.stories_enabled must be a boolean")
     _require(isinstance(dj.get("stories_rollout"), bool),
              "dj.stories_rollout must be a boolean")
+    _require(_daily_limit_ok(dj.get("stories_daily_limit")),
+             f"dj.stories_daily_limit must be a whole number from 0 to "
+             f"{STORIES_DAILY_LIMIT_MAX}")
+    _require(dj.get("stories_selection") in STORY_SELECTIONS,
+             f"dj.stories_selection must be one of {', '.join(STORY_SELECTIONS)}")
+    _require(_story_window_ok(dj.get("stories_window")),
+             'dj.stories_window must be "" or "HH:MM-HH:MM"')
+    _require(dj.get("stories_budget") in STORY_BUDGETS,
+             f"dj.stories_budget must be one of {', '.join(STORY_BUDGETS)}")
+    _require(_story_gap_ok(dj.get("stories_min_gap_minutes")),
+             f"dj.stories_min_gap_minutes must be a whole number from 0 to "
+             f"{STORIES_MIN_GAP_MAX}")
     _require(isinstance(dj.get("atmosphere"), bool),
              "dj.atmosphere must be a boolean")
+    _require(dj.get("nuggets") in NUGGET_MODES,
+             f"dj.nuggets must be one of {', '.join(NUGGET_MODES)}")
+    _require(_nugget_pin_ok(dj.get("nuggets_pack_sha256")),
+             "dj.nuggets_pack_sha256 must be empty or a 64-character hex SHA-256")
+    for key, (lo, hi) in NUGGET_RESTS.items():
+        _require(_nugget_rest_ok(key, dj.get(key)),
+                 f"dj.{key} must be a whole number from {lo} to {hi}")
+    _require(dj.get("talk_level") in TALK_LEVELS,
+             "dj.talk_level must be one of: " + ", ".join(TALK_LEVELS))
+    _require(dj.get("talk_album_evidence") in TALK_ALBUM_EVIDENCE,
+             "dj.talk_album_evidence must be one of: " + ", ".join(TALK_ALBUM_EVIDENCE))
+    for key, (lo, hi) in (("talk_fact_rest_h", TALK_FACT_REST_H), ("talk_max_s", TALK_MAX_S)):
+        v = dj.get(key)
+        _require(isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi,
+                 f"dj.{key} must be a whole number from {lo} to {hi}")
 
     out = dj.get("outputs")
     _require(isinstance(out, dict), "dj.outputs must be an object")
@@ -880,6 +1024,10 @@ def validate(doc: dict[str, Any]) -> None:
              "playback.queue_hygiene must be a boolean")
     _require(isinstance(pb.get("program_audio_as_sound_effect"), bool),
              "playback.program_audio_as_sound_effect must be a boolean")
+    _require(isinstance(pb.get("program_audio_track_on_dynamic"), bool),
+             "playback.program_audio_track_on_dynamic must be a boolean")
+    _require(pb.get("dynamic_queue_sound_effects") in ("auto", "supported", "unsupported"),
+             "playback.dynamic_queue_sound_effects must be auto, supported or unsupported")
 
     st = doc.get("station")
     _require(isinstance(st, dict), "station must be an object")
@@ -915,6 +1063,8 @@ def validate(doc: dict[str, Any]) -> None:
              and len(auth) <= 8,
              "station.live.authorized_targets must be a list of distinct "
              "Music Assistant player_ids (at most 8)")
+    _require(isinstance(live.get("cast_groups"), bool),
+             "station.live.cast_groups must be a boolean")
     sa = st.get("same_artist")
     _require(isinstance(sa, dict), "station.same_artist must be an object")
     _require(isinstance(sa.get("enabled"), bool),
@@ -938,6 +1088,10 @@ def validate(doc: dict[str, Any]) -> None:
              f"most {MAX_VOICE_ID_LEN} characters (empty for the DJ voice)")
     _require(isinstance(ann.get("combine_with_dj"), bool),
              "station.announcements.combine_with_dj must be a boolean")
+    _require(isinstance(ann.get("now_enabled"), bool),
+             "station.announcements.now_enabled must be a boolean")
+    _require(isinstance(ann.get("now_fade"), bool),
+             "station.announcements.now_fade must be a boolean")
     cwait = ann.get("combine_wait_minutes")
     _require(isinstance(cwait, int) and not isinstance(cwait, bool)
              and COMBINE_WAIT_MIN <= cwait <= COMBINE_WAIT_MAX,
@@ -968,7 +1122,7 @@ def validate(doc: dict[str, Any]) -> None:
     _require(isinstance(wr, dict), "services.writer must be an object")
     _require(isinstance(wr.get("enabled"), bool),
              "services.writer.enabled must be a boolean")
-    _require(wr.get("provider") in WRITER_PROVIDERS,
+    _require(wr.get("provider") in WRITER_PROVIDERS + LEGACY_WRITER_PROVIDERS,
              "services.writer.provider must be one of "
              + ", ".join(WRITER_PROVIDERS))
     _require_service_url(wr.get("base_url"), "services.writer.base_url")
@@ -1121,6 +1275,22 @@ def _path(path: Path | None = None) -> Path:
     return Path(path) if path is not None else SETTINGS_PATH
 
 
+def _refuse_new_legacy_writer(stored: dict[str, Any],
+                              merged: dict[str, Any]) -> None:
+    """A legacy writer provider (LEGACY_WRITER_PROVIDERS) may stay where an
+    upgraded install already stored it -- sent back unchanged by a screen
+    that re-sends the section is still unchanged -- but is never a new
+    choice. Raises SettingsError."""
+    def provider(doc: Any) -> Any:
+        try:
+            return doc["services"]["writer"]["provider"]
+        except (KeyError, TypeError):
+            return None
+    new = provider(merged)
+    if new in LEGACY_WRITER_PROVIDERS and new != provider(stored):
+        raise SettingsError(WRITER_PROVIDER_REFUSED)
+
+
 def _migrate(doc: dict[str, Any]) -> dict[str, Any]:
     """Bring a stored document up to SCHEMA_VERSION. Unknown/older versions
     are merged onto the current defaults, so a field added later simply
@@ -1202,6 +1372,35 @@ def _default_malformed_speech(doc: dict[str, Any]) -> dict[str, Any]:
     for key in ("stories_enabled", "stories_rollout", "atmosphere"):
         if isinstance(dj, dict) and not isinstance(dj.get(key), bool):
             dj[key] = DEFAULTS["dj"][key]
+    if isinstance(dj, dict) and not _daily_limit_ok(dj.get("stories_daily_limit")):
+        dj["stories_daily_limit"] = DEFAULTS["dj"]["stories_daily_limit"]
+    # the story frequency controls: a damaged value reads as its default
+    if isinstance(dj, dict):
+        for key, ok in (("stories_selection", lambda v: v in STORY_SELECTIONS),
+                        ("stories_window", _story_window_ok),
+                        ("stories_budget", lambda v: v in STORY_BUDGETS),
+                        ("stories_min_gap_minutes", _story_gap_ok)):
+            if not ok(dj.get(key)):
+                dj[key] = DEFAULTS["dj"][key]
+    # the nugget switch and pin: a damaged value reads as OFF / no pack;
+    # a damaged rest reads as the owner's minimum
+    if isinstance(dj, dict):
+        if dj.get("nuggets") not in NUGGET_MODES:
+            dj["nuggets"] = DEFAULTS["dj"]["nuggets"]
+        if not _nugget_pin_ok(dj.get("nuggets_pack_sha256")):
+            dj["nuggets_pack_sha256"] = DEFAULTS["dj"]["nuggets_pack_sha256"]
+        for key in NUGGET_RESTS:
+            if not _nugget_rest_ok(key, dj.get(key)):
+                dj[key] = DEFAULTS["dj"][key]
+    if isinstance(dj, dict):
+        for key, ok in (("talk_level", lambda v: v in TALK_LEVELS),
+                        ("talk_album_evidence", lambda v: v in TALK_ALBUM_EVIDENCE),
+                        ("talk_fact_rest_h", lambda v: isinstance(v, int) and not isinstance(v, bool)
+                         and TALK_FACT_REST_H[0] <= v <= TALK_FACT_REST_H[1]),
+                        ("talk_max_s", lambda v: isinstance(v, int) and not isinstance(v, bool)
+                         and TALK_MAX_S[0] <= v <= TALK_MAX_S[1])):
+            if key in dj and not ok(dj.get(key)):
+                dj[key] = DEFAULTS["dj"][key]
     return doc
 
 
@@ -1234,6 +1433,32 @@ def _normalize_station_identity(patch: dict[str, Any]) -> None:
             ident["name"] = DEFAULT_STATION_NAME if not raw else raw
 
 
+#: ONE WRITER AT A TIME (F-01-05). A write is read -> merge -> validate ->
+#: replace. Two writers that overlap both merge onto the SAME old document,
+#: and the second replace silently erases the first one's change. They do
+#: overlap: request handlers run on worker threads, the DJ's shift
+#: reconciler and the voice routes on theirs. The temp file was already
+#: unique (mkstemp), so this was never a torn file: it was a lost update.
+#:
+#: Re-entrant, because save_section and save_dial_presets read the document
+#: for their own decisions (secrets sent back unchanged, the next preset id)
+#: and then call save() under the same hold. Readers take no lock: the
+#: replace is atomic, so a reader sees the old document or the new one.
+#: A LEAF lock: nothing done while it is held takes any other lock, so a
+#: caller holding its own (the voice store's, a station's) cannot deadlock.
+#: It serializes threads of this process only.
+_WRITE_LOCK = threading.RLock()
+
+
+def _one_writer(fn):
+    @functools.wraps(fn)
+    def write(*args, **kwargs):
+        with _WRITE_LOCK:
+            return fn(*args, **kwargs)
+    return write
+
+
+@_one_writer
 def save(patch: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
     """Merge `patch` onto current settings, validate the RESULT, persist
     atomically, return the stored document.
@@ -1271,6 +1496,7 @@ def save(patch: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
             raise SettingsError("station.dial must be an object")
     if closed_before:
         _hold_announcements_closed(patch_copy, merged)
+    _refuse_new_legacy_writer(load(path), merged)
     validate(merged)
     if touches_dial:
         try:
@@ -1307,6 +1533,7 @@ def get_section(section: str, path: Path | None = None) -> dict[str, Any]:
     return redacted(load(path))[section]
 
 
+@_one_writer
 def save_section(section: str, patch: dict[str, Any],
                  path: Path | None = None, *,
                  generic: bool = False) -> dict[str, Any]:
@@ -1377,6 +1604,115 @@ def dj_stories_rollout(path: Path | None = None) -> bool:
         return False
 
 
+#: the upper bound of dj.stories_daily_limit (one an hour)
+STORIES_DAILY_LIMIT_MAX = 24
+
+
+def _daily_limit_ok(value: Any) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and 0 <= value <= STORIES_DAILY_LIMIT_MAX)
+
+
+#: dj.nuggets: "off", "floor" (the approved sentence joined to the
+#: deterministic floor) or "talk" -- NUGGET_MODES is defined ONCE, near the
+#: top. The Lab's "compose" comparison mode is reachable only through the
+#: DJ_NUGGETS development variable, never from settings.
+#: each rest's bounds; the lower bound is the owner's minimum
+NUGGET_RESTS = {"nugget_gap_min": (30, 1440),
+                "nugget_act_rest_h": (3, 168),
+                "nugget_fact_rest_d": (30, 365)}
+
+
+def _nugget_pin_ok(value: Any) -> bool:
+    return isinstance(value, str) and (
+        value == "" or re.fullmatch(r"[0-9a-f]{64}", value) is not None)
+
+
+def _nugget_rest_ok(key: str, value: Any) -> bool:
+    lo, hi = NUGGET_RESTS[key]
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and lo <= value <= hi)
+
+
+def dj_nuggets(path: Path | None = None) -> dict[str, Any]:
+    """{"mode", "pack_sha256", "gap_min", "act_rest_h", "fact_rest_d"}.
+    Only an explicit "floor" turns nuggets on; a missing key, a damaged
+    value or a failed read is off with no pack and the minimum rests."""
+    d = DEFAULTS["dj"]
+    out = {"mode": d["nuggets"], "pack_sha256": d["nuggets_pack_sha256"],
+           "gap_min": d["nugget_gap_min"], "act_rest_h": d["nugget_act_rest_h"],
+           "fact_rest_d": d["nugget_fact_rest_d"]}
+    try:
+        dj = load(path)["dj"]
+    except Exception:
+        return out
+    if dj.get("nuggets") in NUGGET_MODES:
+        out["mode"] = dj["nuggets"]
+    if _nugget_pin_ok(dj.get("nuggets_pack_sha256")):
+        out["pack_sha256"] = dj["nuggets_pack_sha256"]
+    for key, name in (("nugget_gap_min", "gap_min"),
+                      ("nugget_act_rest_h", "act_rest_h"),
+                      ("nugget_fact_rest_d", "fact_rest_d")):
+        if _nugget_rest_ok(key, dj.get(key)):
+            out[name] = dj[key]
+    return out
+
+
+def dj_stories_daily_limit(path: Path | None = None) -> int:
+    """The station day's story limit; the default when unreadable."""
+    try:
+        value = load(path)["dj"].get("stories_daily_limit")
+        return value if _daily_limit_ok(value) else \
+            DEFAULTS["dj"]["stories_daily_limit"]
+    except Exception:
+        return DEFAULTS["dj"]["stories_daily_limit"]
+
+
+#: dj.stories_selection values (story_complement.POLICIES)
+STORY_SELECTIONS = ("story_first", "complement", "first_eligible")
+#: what dj.stories_daily_limit counts against
+STORY_BUDGETS = ("station_day", "rolling_24h")
+STORIES_MIN_GAP_MAX = 720
+
+
+def _story_window_ok(value: Any) -> bool:
+    if value == "":
+        return True
+    m = re.fullmatch(r"([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)",
+                     value) if isinstance(value, str) else None
+    return m is not None and value[:5] != value[6:]
+
+
+def _story_gap_ok(value: Any) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and 0 <= value <= STORIES_MIN_GAP_MAX)
+
+
+def dj_story_policy(path: Path | None = None) -> dict[str, Any]:
+    """{"selection", "window", "budget", "min_gap_minutes", "daily_limit"};
+    each damaged or unreadable value reads as its default."""
+    d = DEFAULTS["dj"]
+    out = {"selection": d["stories_selection"], "window": d["stories_window"],
+           "budget": d["stories_budget"],
+           "min_gap_minutes": d["stories_min_gap_minutes"],
+           "daily_limit": d["stories_daily_limit"]}
+    try:
+        dj = load(path)["dj"]
+    except Exception:
+        return out
+    if dj.get("stories_selection") in STORY_SELECTIONS:
+        out["selection"] = dj["stories_selection"]
+    if _story_window_ok(dj.get("stories_window")):
+        out["window"] = dj["stories_window"]
+    if dj.get("stories_budget") in STORY_BUDGETS:
+        out["budget"] = dj["stories_budget"]
+    if _story_gap_ok(dj.get("stories_min_gap_minutes")):
+        out["min_gap_minutes"] = dj["stories_min_gap_minutes"]
+    if _daily_limit_ok(dj.get("stories_daily_limit")):
+        out["daily_limit"] = dj["stories_daily_limit"]
+    return out
+
+
 def dj_stories_active(path: Path | None = None) -> bool:
     """Is the music story path LIVE? The preference AND the rollout gate."""
     return dj_stories_rollout(path) and dj_stories_enabled(path)
@@ -1436,6 +1772,27 @@ def queue_hygiene_permitted(path: Path | None = None) -> bool:
         return bool(load(path)["playback"].get("queue_hygiene"))
     except Exception:  # noqa: BLE001 - never a reason to mutate
         return False
+
+
+def program_audio_track_on_dynamic(path: Path | None = None) -> bool:
+    """Does program audio go into a dynamic queue as a track (see the
+    default's comment)? Settings failures read as False: no track, so
+    nothing of ParlorWave's reaches MA's similarity index."""
+    try:
+        return load(path)["playback"].get("program_audio_track_on_dynamic") is True
+    except Exception:  # noqa: BLE001 - the safe answer is no track
+        return False
+
+
+def dynamic_queue_sound_effects(path: Path | None = None) -> str:
+    """auto | supported | unsupported (see the default's comment). Settings
+    failures read as 'auto': the decision is then made on evidence, which
+    keeps DJ and News off a dynamic queue until something proves otherwise."""
+    try:
+        value = load(path)["playback"].get("dynamic_queue_sound_effects")
+    except Exception:  # noqa: BLE001
+        return "auto"
+    return value if value in ("auto", "supported", "unsupported") else "auto"
 
 
 def program_audio_as_sound_effect(path: Path | None = None) -> bool:
@@ -1535,6 +1892,7 @@ def announcements_config(path: Path | None = None) -> dict[str, Any]:
         return {"enabled": False, "smart_rewriting": False,
                 "late_air_minutes": 40, "default_voice_id": "",
                 "combine_with_dj": False, "combine_wait_minutes": 8,
+                "now_enabled": False, "now_fade": True,
                 "problem": problem}
 
     status, doc = _document_state(_path(path))
@@ -1554,7 +1912,9 @@ def announcements_config(path: Path | None = None) -> dict[str, Any]:
     dvoice = ann.get("default_voice_id")
     combine = ann.get("combine_with_dj")
     cwait = ann.get("combine_wait_minutes")
+    now_on, now_fade = ann.get("now_enabled"), ann.get("now_fade")
     if (not isinstance(enabled, bool) or not isinstance(smart, bool)
+            or not isinstance(now_on, bool) or not isinstance(now_fade, bool)
             or not isinstance(late, int) or isinstance(late, bool)
             or not 5 <= late <= 120
             or not isinstance(dvoice, str) or len(dvoice) > MAX_VOICE_ID_LEN
@@ -1567,6 +1927,7 @@ def announcements_config(path: Path | None = None) -> dict[str, Any]:
             "combine_with_dj": combine,
             # never longer than the window the occurrence may air in
             "combine_wait_minutes": min(cwait, late),
+            "now_enabled": now_on, "now_fade": now_fade,
             "problem": None}
 
 
@@ -1621,6 +1982,7 @@ def _salvage_next_id(block: Any) -> int:
     return min(best + 1, 999999)
 
 
+@_one_writer
 def save_dial_presets(presets: Any, path: Path | None = None
                       ) -> dict[str, Any]:
     """Replace the Dial's preset list (new presets are minted ids). Only

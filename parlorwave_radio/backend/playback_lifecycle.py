@@ -330,12 +330,60 @@ def handle_event_by_player(player: str, kind: str,
                     "catalog" if matched else "unmatched")
     result = playback.handle_event(session["session_id"], kind, payload,
                                    now=now, db_path=db_path)
+    if (kind == "stop" and payload.get("queue_empty") is True
+            and result.get("ok")):
+        # THE QUEUE WAS STOPPED AND EMPTIED (Lab 5930afc F10, Owner L4):
+        # nothing is left to resume, so the listening episode is over now,
+        # not when the 20-minute idle window closes. Until then the session
+        # kept the speaker described as "Station playing on" it and the
+        # Request Line took "play some rock" as a mix on a silent queue.
+        # Only the observer sends this mark (ma_observer.EMPTY_DEBOUNCE_S:
+        # idle with zero items for 30 s); a plain stop or idle -- a pause,
+        # a gap, a restart, an announcement -- ends nothing, exactly as
+        # before. handle_event above already resolved the track.
+        if playback.end_session(session["session_id"], status="ended",
+                                now=now, db_path=db_path):
+            result["ended"] = "queue_empty"
+            logger.info("session %s ended: queue %s stopped and emptied",
+                        session["session_id"], queue_id or player)
+        # ...and a Station Programmer station on that queue ends with it
+        # (NMD-01): the session alone left the station row on air.
+        released = _release_cleared_station(
+            queue_id or str(session.get("queue_id") or ""), now, db_path)
+        if released is not None:
+            result["station_released"] = released
     result["session_id"] = session["session_id"]
     if queue_id:
         result["queue_id"] = queue_id
     if adopted:
         result["adopted"] = True
     return result
+
+
+def _release_cleared_station(queue_id: str, now: datetime | None,
+                             db_path=None) -> dict[str, Any] | None:
+    """NMD-01 (Carbon High review of the L4 correction). The listening
+    session of a queue Music Assistant was seen to stop and empty has just
+    ended; a Station Programmer station on that SAME queue stayed on air --
+    the Station tab and the Request Line still aimed their next start at
+    it, POST /announcements/now still chose it as the destination, and an
+    Autoplay restore its handover owed was never made.
+
+    Station state is the station path's (this module only asks it): the
+    station path ends it through its one Stop (station_live.
+    release_emptied_queue). None when no station was on that queue. Never
+    raises: the session has ended either way, and End station still stops
+    the station by hand."""
+    if not queue_id:
+        return None
+    try:
+        import station_live
+        return station_live.release_emptied_queue(queue_id, now=now,
+                                                  db_path=db_path)
+    except Exception:  # noqa: BLE001 - never costs event ingestion
+        logger.warning("station on queue %s could not be released after its "
+                       "queue was emptied", queue_id, exc_info=True)
+        return None
 
 
 def reaper_pass(now: datetime | None = None, db_path=None) -> dict[str, int]:
@@ -376,7 +424,12 @@ async def run_reaper(interval_min: float | None = None) -> None:
         return
     while True:
         try:
-            stats = reaper_pass()
+            # Off the event loop like the two passes below (F-01-01): the
+            # sweep is SQLite reads and writes plus the DJ's file
+            # retirement, and on a slow or busy disk it stalled every
+            # request. Still sequential with the passes below; on shutdown
+            # a sweep already running finishes in its thread.
+            stats = await asyncio.to_thread(reaper_pass)
             if any(stats.values()):
                 logger.info("lifecycle reaper: %s", stats)
         except Exception:

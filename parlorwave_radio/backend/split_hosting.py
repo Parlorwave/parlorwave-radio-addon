@@ -25,26 +25,36 @@ Flow: every service sentence has a verb ("It's 8:40 PM on
 the station", never the bare "8:40 PM on the station."); before a story about
 the NEXT act the service comes first, so the story runs straight into its
 song; a time-only check may ride the handoff ("At 8:40 PM, here's ...").
-Casual connectors ("Anyway,", "Alright,", "So,") stay part of the voice, but
-one is used only when none was heard in the recent breaks -- variety, not a
-ban.
+Casual connectors ("Alright,", "So,") stay part of the voice, but one is used
+only when none was heard in the recent breaks -- variety, not a ban.
+("Anyway," was benched for the Story Host A canary: after a story it sounds
+like the host dismissing what was just said.)
+
+Only the TELLING of a prepared story airs (Story Host A canary): the prepared
+setup ("Let's talk about...") and payoff ("How cool is that?") are the model's
+framing, and most setups and payoffs in the reviewed inventory are canned. The
+telling carries every checked fact, so dropping the framing removes words and
+never changes what is claimed; when the telling does not name the act, the
+code's own lead-in does.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable
+from typing import Any, Iterable, Callable
 
 import required_hosting as rh
+import story_editorial
 
 LEAD_IN = {   # only when the telling does not name the act itself
     "ending": [("lead.end.that_was", "That was {artist}."),
                ("lead.end.there", "{artist} there.")],
-    # no pronoun and no verb agreement: "Ada Venn are up next" and
-    # "before we hear them" are wrong for every solo act
-    "next": [("lead.next.coming", "A quick one about {artist}, coming up "
-                                  "next."),
-             ("lead.next.first", "Next up, {artist}. First, a quick story.")],
+    # no pronoun and no verb agreement: "Billie Eilish are up next" and
+    # "before we hear them" were wrong for every solo act (replay V2); no
+    # "a quick one" / "a quick story" announcing the story before telling it
+    # (canary 2026-10-24), and no "coming up" the title handoff may repeat
+    "next": [("lead.next.next_up", "Next up, {artist}."),
+             ("lead.next.up_next", "Up next, {artist}.")],
     "earlier": [("lead.earlier.heard", "Earlier we heard {artist}."),
                 ("lead.earlier.back", "A little earlier we played {artist}.")],
 }
@@ -64,11 +74,10 @@ SERVICE_BOTH = [("svc.tw.its", "It's {time}, {temp} degrees and {cond}."),
 #: casual connectors before a service sentence that follows the story; any
 #: connector heard in the recent breaks benches them all (see _connector), so
 #: they come every few breaks at most -- "" is weighted twice so an eligible
-#: break still often has none (three of six weights on "", so the same
-#: connector rarely repeats across a run of service breaks)
+#: break still often has none (half the weight on "", so the same connector
+#: rarely repeats across a run of service breaks). "Anyway, " is benched.
 CONNECT = [("con.none", ""), ("con.none", ""),
-           ("con.anyway", "Anyway, "), ("con.alright", "Alright, "),
-           ("con.so", "So, ")]
+           ("con.alright", "Alright, "), ("con.so", "So, ")]
 HANDOFF = [("hand.heres", "Here's {artist} with {title}"),
            ("hand.next_up", "Next up, {artist}, with {title}"),
            ("hand.here_comes", "Here comes {title} from {artist}"),
@@ -80,9 +89,22 @@ HANDOFF_TITLE = [("hand.t.heres", "Here's {title}"),
 ENDING = [("end.that_was", "That was {title} from {artist}."),
           ("end.artist_with", "{artist} there, with {title}."),
           ("end.title_artist", "{title}, from {artist}.")]
+#: Story-First: the ending song's title when the story about its act names
+#: the act itself (the act is not said twice in a row)
+ENDING_TITLE = [("end.t.that_was", "That was {title}."),
+                ("end.t.there", "{title} there.")]
 
-#: words per minute by voice engine (typical rates for rendered breaks:
-#: Chatterbox ~160, Kokoro ~130)
+#: a prepared payoff ("How cool is that?", "That's pretty innovative") is
+#: not aired: most in the reviewed inventory are stock reactions and the
+#: rest share their register (Lab, 2026-10-24); the telling ends the story
+PREPARED_PAYOFF_AIRS = False
+#: likewise the prepared setup: about half the reviewed stories carry one, the
+#: Lab (2026-11-03) counts every one as a canned opening, and framing_verdict
+#: let some of them through. The telling airs alone, after the code's lead-in.
+PREPARED_SETUP_AIRS = False
+
+#: words per minute by voice engine (Lab 2026-10-23: Chatterbox ~160,
+#: Kokoro ~130 measured on the replayed breaks)
 ENGINE_WPM = {"chatterbox": 160.0, "kokoro": 130.0}
 DEFAULT_WPM = 150.0
 #: the spoken-time ceiling for a whole story break, and for a short fact
@@ -153,6 +175,24 @@ def _end(line: str) -> str:
     return line if line[-1:] in ".!?" else line + "."
 
 
+def _opening_dangles(text: str) -> bool:
+    import story_complement
+    return story_complement.opening_dangles(text)
+
+
+def _first_sentence(text: str) -> str:
+    return re.split(r"(?<=[.!?])\s+(?=[A-Z\"“‘'])", str(text or "").strip(), maxsplit=1)[0]
+
+
+def _says(text: str, title: str) -> bool:
+    """Does the telling say this song title (case and punctuation aside)?"""
+    def n(s: str) -> str:
+        return " " + re.sub(r"[^a-z0-9]+", " ", str(s or "").lower()
+                            .replace("’", "'")).strip() + " "
+    t = n(title).strip()
+    return bool(t) and f" {t} " in n(text)
+
+
 def _names_act(text: str, artist: str) -> bool:
     low = str(text or "").lower().replace("’", "'")
     a = artist.lower()
@@ -165,13 +205,25 @@ def _opening(text: str, n: int = 2) -> str:
 
 
 def assemble(context: dict[str, Any], material: dict[str, Any] | None, *,
-             station_name: str, with_payoff: bool = True,
+             station_name: str, with_payoff: bool = PREPARED_PAYOFF_AIRS,
+             with_setup: bool = PREPARED_SETUP_AIRS,
              recent_template_ids: Iterable[str] = (), salt: int = 0,
              recent_framing: Iterable[str] = (),
              wpm: float = DEFAULT_WPM,
-             aside: dict[str, Any] | None = None) -> dict[str, Any] | None:
+             aside: dict[str, Any] | None = None,
+             story_first: bool = False) -> dict[str, Any] | None:
     """The break, or None when this path must not host it (no next track to
     hand to, or an obligation it cannot carry is owed).
+
+    `story_first` (dj.stories_selection "story_first"): the transition is
+    hosted in full around the story -- the act is named BEFORE a telling that
+    opens on "They"/"The band"/"Her ..." (story_complement.opening_dangles),
+    and an owed ending song is back-announced with its title unless the
+    telling says it (the Owner's back-announce rule, Lab R1): after a story
+    about its own act as "That was {title}." / "That was {title} from
+    {artist}.", before a story about the next act as its own line.
+    `out["ending_s"]` is that line's spoken time: an owed service, so the
+    caller's ceiling grows by it.
 
     `aside`: one atmosphere candidate (atmosphere.choose), placed by its
     kind -- a tail on the service sentence, a weekday opener on the time
@@ -190,19 +242,50 @@ def assemble(context: dict[str, Any], material: dict[str, Any] | None, *,
     used: list[str] = []
     met: list[str] = []
 
+    ending_line = ""
     if material:
         about = material.get("about") or "ending"
         artist = material.get("artist") or ""
-        told = " ".join(p for p in (material.get("setup"), material.get(
-            "telling")) if p)
+        # what will be SAID: a setup that does not air cannot name the act
+        told = " ".join(p for p in ((material.get("setup") if with_setup
+                                      else None), material.get("telling")) if p)
+        # Story-First: the listener must know whose story it is from its
+        # first sentence ("After his first album..." / "Jerry Cantrell
+        # started..." name the act only later, replay 11-10)
+        dangles = story_first and (_opening_dangles(told) or
+                                   not _names_act(_first_sentence(told), artist))
+        end_artist, end_title = split_name(context.get("pre_name"))
+        back = (story_first and rh.ENDING in owed and bool(end_title)
+                and not _says(told, end_title))
+        if back and about == "ending":
+            # the ending song's own back-announce leads the story about it
+            named = _names_act(told, artist) and not dangles
+            eid, etpl = _pick(ENDING_TITLE if named else ENDING, recent, salt)
+            ending_line = _end(etpl.format(artist=artist, title=end_title))
+            parts.append({"role": "lead_in", "text": ending_line,
+                          "source": "code", "template_id": eid})
+            used.append(eid)
+        elif back and end_artist:
+            eid, etpl = _pick(ENDING, recent, salt)
+            ending_line = _end(etpl.format(artist=end_artist, title=end_title))
+            parts.append({"role": "ending", "text": ending_line,
+                          "source": "code", "template_id": eid})
+            used.append(eid)
+            met.append(rh.ENDING)
         # an act from earlier in the hour ALWAYS gets its lead-in
-        if about == "earlier" or not _names_act(told, artist):
+        if not (back and about == "ending") and (
+                about == "earlier" or not _names_act(told, artist) or dangles):
             tid, tpl = _pick(LEAD_IN.get(about, LEAD_IN["ending"]), recent,
                              salt)
             parts.append({"role": "lead_in", "text": tpl.format(artist=artist),
                           "source": "code", "template_id": tid})
             used.append(tid)
-        if material.get("setup") and _opening(material["setup"]) not in framed:
+        # a stock opener or a setup that restates the telling stays unsaid;
+        # the stored inventory predates the check at preparation
+        if with_setup and material.get("setup") and \
+                _opening(material["setup"]) not in framed \
+                and not story_editorial.framing_verdict(
+                    "setup", material["setup"], material["telling"]):
             parts.append({"role": "setup", "text": material["setup"],
                           "source": "prepared_framing",
                           "story_id": material.get("story_id")})
@@ -210,7 +293,9 @@ def assemble(context: dict[str, Any], material: dict[str, Any] | None, *,
                       "source": "prepared_story",
                       "story_id": material.get("story_id")})
         if with_payoff and material.get("payoff") and \
-                _opening(material["payoff"]) not in framed:
+                _opening(material["payoff"]) not in framed and \
+                not story_editorial.framing_verdict(
+                    "payoff", material["payoff"], material["telling"]):
             parts.append({"role": "payoff", "text": material["payoff"],
                           "source": "prepared_framing",
                           "story_id": material.get("story_id")})
@@ -272,7 +357,9 @@ def assemble(context: dict[str, Any], material: dict[str, Any] | None, *,
         service = {"role": "service", "text": line, "source": "code",
                    "template_id": tid}
         if service_first:
-            parts.insert(0, service)
+            # after the ending song's back-announce, before the next act
+            parts.insert(1 if ending_line and parts and
+                         parts[0].get("role") == "ending" else 0, service)
         else:
             parts.append(service)
         used.append(tid)
@@ -324,46 +411,79 @@ def assemble(context: dict[str, Any], material: dict[str, Any] | None, *,
             "obligations_unmet": sorted(owed - set(met)),
             "story_id": (material or {}).get("story_id"),
             "words": len(text.split()),
-            "spoken_s": spoken_seconds(text, wpm)}
+            "spoken_s": spoken_seconds(text, wpm),
+            "ending_s": spoken_seconds(ending_line, wpm) if ending_line else 0.0}
+
+
+#: how many pre-selection refusals one break records (telemetry stays bounded)
+PRESELECT_SKIPS_KEPT = 5
 
 
 def host_with_story(context: dict[str, Any], memory: Any, *,
                     station_name: str, break_token: str,
                     recent_artists: Iterable[tuple[str, float]] = (),
                     breaks_since_story: int = 99, last_break_act: str = "",
-                    now: float | None = None, with_payoff: bool = True,
+                    now: float | None = None,
+                    with_payoff: bool = PREPARED_PAYOFF_AIRS,
+                    with_setup: bool = PREPARED_SETUP_AIRS,
                     recent_template_ids: Iterable[str] = (), salt: int = 0,
                     recent_framing: Iterable[str] = (), wpm: float = DEFAULT_WPM,
                     max_words: int | None = None,
+                    daily_limit: int | None = None, day_start: float | None = None,
+                    explain: list[dict[str, Any]] | None = None,
                     asides: Iterable[dict[str, Any]] = (),
-                    atmosphere_facts: dict[str, Any] | None = None
-                    ) -> dict[str, Any] | None:
+                    atmosphere_facts: dict[str, Any] | None = None,
+                    validate_fn: Callable[[dict[str, Any], dict[str, Any]], str | None]
+                    | None = None, story_first: bool = False) -> dict[str, Any] | None:
     """The one call the DJ engine makes: choose material from the memory
     within the spoken-time budget, assemble the break, and RESERVE the story
     for this break token (a selection, not an airing). None when there is no
     eligible material that fits, or when this path must not host the break --
-    the existing path then hosts it exactly as today."""
+    the existing path then hosts it exactly as today.
+
+    `validate_fn(material, assembled)` -> refusal reason or None: the SAME
+    checks the broadcast guard will apply at render, run on the whole
+    assembled break BEFORE the story is reserved. A refusal only skips the
+    candidate for this break (another track's context may allow it); the
+    skips travel in the result (`preselect_skipped`, bounded) and the next
+    eligible story is tried. The guard at render stays authoritative.
+
+    `explain`: a list that receives the memory's rejections (dj_memory.REASONS)
+    and this path's own: `path_declined` (an owed obligation this path cannot
+    carry, or no next track), `too_long` (over the spoken-time ceiling or
+    `max_words`), `preselect:<guard or integrity code>`, `reserve_failed`."""
+    skipped: list[dict[str, Any]] = []
+
+    def why(reason: str, material: dict[str, Any]) -> None:
+        if explain is not None:
+            explain.append({"reason": reason, "artist": material.get("artist"),
+                            "about": material.get("about"),
+                            "story_id": material.get("story_id")})
     end_artist, _ = split_name(context.get("pre_name"))
     nxt_artist, _ = split_name(context.get("post_name"))
     for material in memory.candidates(
             ending_artist=end_artist, next_artist=nxt_artist,
             recent_artists=recent_artists,
             breaks_since_story=breaks_since_story,
-            last_break_act=last_break_act, now=now):
+            last_break_act=last_break_act, now=now,
+            daily_limit=daily_limit, day_start=day_start, explain=explain):
         ceiling = (STORY_BREAK_MAX_S if material["kind"] == "story"
                    else NUGGET_BREAK_MAX_S)
         chosen = None
         # an aside never costs the story: each candidate is tried, then none
         for aside in list(asides or ()) + [None]:
             out = assemble(context, material, station_name=station_name,
-                           with_payoff=with_payoff,
+                           with_payoff=with_payoff, with_setup=with_setup,
                            recent_template_ids=recent_template_ids, salt=salt,
-                           recent_framing=recent_framing, wpm=wpm, aside=aside)
+                           recent_framing=recent_framing, wpm=wpm, aside=aside,
+                           story_first=story_first)
             if out is None:
+                why("path_declined", material)
                 return None                   # the path must not host it
             if aside is not None and not out.get("atmosphere"):
                 continue                      # no place for it in this break
-            if out["spoken_s"] > ceiling:
+            # an owed back-announce is service, like the time: not story
+            if out["spoken_s"] > ceiling + out.get("ending_s", 0.0):
                 continue
             if max_words and out["words"] > max_words:
                 continue
@@ -373,11 +493,22 @@ def host_with_story(context: dict[str, Any], memory: Any, *,
             chosen = out
             break
         if chosen is None:
+            why("too_long", material)
             continue
+        if validate_fn is not None:
+            refused = validate_fn(material, chosen)
+            if refused:
+                why(f"preselect:{refused}", material)
+                if len(skipped) < PRESELECT_SKIPS_KEPT:
+                    skipped.append({"story_id": material.get("story_id"),
+                                    "artist": material.get("artist"), "reason": refused})
+                continue
         if not memory.reserve(material, break_token, now=now):
+            why("reserve_failed", material)
             continue
         chosen["material"] = material
         chosen["selection"] = material.get("why")
+        chosen["preselect_skipped"] = skipped
         return chosen
     return None
 

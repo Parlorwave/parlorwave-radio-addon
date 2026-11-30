@@ -89,7 +89,8 @@ class RepositoryLayout(unittest.TestCase):
 
     def test_the_addon_directory_is_complete(self):
         for name in ("config.yaml", "Dockerfile", "run.sh", "README.md",
-                     "CHANGELOG.md", "translations/en.yaml"):
+                     "CHANGELOG.md", "translations/en.yaml",
+                     "icon.png", "logo.png"):
             self.assertTrue((ADDON / name).is_file(), f"missing {name}")
 
     def test_there_is_exactly_one_addon(self):
@@ -176,13 +177,19 @@ class Dockerfile(unittest.TestCase):
         self.assertIn("FROM ${BUILD_FROM}", self.text)
 
     def test_the_runtime_is_python_and_ffmpeg_and_nothing_else(self):
-        install = re.search(r"apt-get install[^\n]*(?:\\\n[^\n]*)*", self.text)
+        # continuation lines joined first: a greedy [^\n]* used to swallow
+        # the trailing backslash and the optional continuation group then
+        # matched nothing, so the packages on the next line were never read
+        install = re.search(r"apt-get install[^\n&]*", self.text.replace("\\\n", " "))
         self.assertTrue(install)
-        packages = set(re.findall(r"\b(python3|python3-pip|ffmpeg|[a-z0-9.+-]{3,})\b",
-                                  install.group(0))) - {
-            "apt-get", "install", "get", "recommends", "no-install-recommends"}
-        self.assertLessEqual(packages, {"python3", "python3-pip", "ffmpeg", "y"},
+        # apt's own options (--no-install-recommends, --no-download, -y)
+        # are not packages, whatever they are called
+        words = re.sub(r"(?<!\S)--?[A-Za-z][\w-]*", " ", install.group(0))
+        packages = set(re.findall(r"\b(python3-pip|python3|ffmpeg|[a-z0-9.+-]{3,})\b",
+                                  words)) - {"apt-get", "install", "get"}
+        self.assertLessEqual(packages, {"python3", "python3-pip", "ffmpeg"},
                              f"unexpected apt packages: {packages}")
+        self.assertEqual(packages, {"python3", "python3-pip", "ffmpeg"})
 
     def test_nothing_optional_is_installed(self):
         """The INSTRUCTIONS, not the comments. This Dockerfile says in prose

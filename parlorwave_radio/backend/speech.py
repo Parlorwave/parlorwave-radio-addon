@@ -20,7 +20,10 @@ but ONLY inside the configured station name (or as that same frequency
 standing alone); no other number in a line is touched. The music-metadata pronunciation work (Live -> /laiv/,
 context-sensitive read/lead/bass, learned user overrides) will add rules
 here rather than replace this module -- but none of that machinery is built
-yet, and this file must not grow a framework in anticipation of it.
+yet, and this file must not grow a framework in anticipation of it. Common
+abbreviations ("40 oz.", "Pt. 1", "Mr.", "St.") are said as words where
+their context leaves one reading (normalize_abbreviations): a flat list of
+rules, not a lexicon.
 """
 
 import re
@@ -316,17 +319,391 @@ def _literal_pattern(literal: str) -> str:
     return lead + r"\s+".join(re.escape(w) for w in words) + tail
 
 
+def normalize_calendar_title(text: str, title: str | None,
+                             protected: tuple[str, ...] = ()) -> str:
+    """The listener's calendar title, wherever this line says it, voiced
+    the way it is meant (calendar_hosting.spoken_title: "Dr visit" ->
+    "Doctor visit", "Team mtg" -> "Team meeting", "1830-2000" -> "eighteen
+    thirty to twenty hundred"). Only the title's own span is touched --
+    "Dr." in a song or band name elsewhere in the line is not -- and never
+    a span inside a `protected` string (an operator's announcement riding
+    the same break is carried as written). Whitespace inside the title is
+    matched loosely: the cleaner has already collapsed it in the line."""
+    if not title or not str(title).strip():
+        return text
+    import calendar_hosting
+    words = str(title).split()
+    pattern = re.compile(r"(?<![\w])" + r"\s+".join(re.escape(w) for w in words)
+                         + r"(?![\w])", re.IGNORECASE)
+    guarded: list[tuple[int, int]] = []
+    for literal in protected or ():
+        if literal and str(literal).strip():
+            guarded += [(m.start(), m.end()) for m in re.finditer(
+                _literal_pattern(str(literal)), text)]
+
+    def say(m: re.Match) -> str:
+        if any(a <= m.start() < b for a, b in guarded):
+            return m.group(0)
+        return calendar_hosting.spoken_title(m.group(0))
+    return pattern.sub(say, text)
+
+
+# --- abbreviations ------------------------------------------------------------
+# A5-04: an album title like "12 oz. to Midnight" was
+# heard as "twelve Oz [full stop] to Midnight", and a suite's "Side 1, Pt. 1" stopped
+# dead at its period. Every engine (Chatterbox, Kokoro, Piper) takes ". " for
+# the end of a sentence -- Chatterbox even cuts a long break into chunks
+# there -- and reads the letters as it likes. So the speech copy says the
+# WORD, and loses the abbreviation's period with it, but only where the
+# context leaves one reading: a unit after a number, a part or volume before
+# one, a courtesy title before a name, "St." told Saint from Street by its
+# neighbours. Anything that can be a name or a plain word ("Oz", "Hope No
+# More", "J. Pell", "A.B.C.", "Widget Inc.", "no small feat.") is left
+# exactly as written, a period that also ended the sentence stays, and the
+# stored line is never touched.
+
+_ROMAN = {"I": "1", "II": "2", "III": "3", "IV": "4", "V": "5",
+          "VI": "6", "VII": "7", "VIII": "8", "IX": "9", "X": "10"}
+_ROMAN_RE = r"(?:I{1,3}|IV|VI{0,3}|IX|X)\b"
+_NUMBER_WORD_RE = (r"(?i:one|two|three|four|five|six|seven|eight|nine|ten|"
+                   r"eleven|twelve)\b")
+_NUM_RANGE = r"\d+[ \t]*[-\u2013\u2014][ \t]*\d+"
+_RANGE_RE = re.compile(r"^(\d+)[ \t]*[-\u2013\u2014][ \t]*(\d+)$")
+
+#: Words that open a sentence of DJ copy: "Dr." right before one is a
+#: street or the end of a sentence, never a name ("Harbor Dr. Next up").
+_SENTENCE_OPENERS = {
+    "The", "A", "An", "It", "It's", "Its", "This", "That", "That's",
+    "Here", "Here's", "Next", "Up", "Coming", "On", "In", "At", "And",
+    "But", "So", "Then", "Now", "Right", "Outside", "Currently", "From",
+    "With", "Meanwhile", "Also", "Earlier", "You're", "You've",
+}
+#: The openers that cannot also go on with a title ("12 oz. To Midnight",
+#: "Robots vs. The Night Shift"): after one of these, the period of a
+#: unit or a "Vs." was the sentence's own full stop.
+_NEW_SENTENCE = _SENTENCE_OPENERS - {"The", "A", "An", "On", "In", "At",
+                                     "From", "With"}
+
+# A number with its unit: "12 oz. to Midnight", "12oz.", "12 oz", "1 oz.",
+# "12-oz.", "16 fl. oz.". No number, no unit: "Oz", "The Road to Oz",
+# "Ozzie Harbor", "Ozone Days" never match.
+_OZ_RE = re.compile(
+    r"(?<![A-Za-z\d.])(?P<num>\d+(?:\.\d+)?|one\b)(?P<sep>[ \t]*|-)"
+    r"(?:(?P<fl>fl\.?)[ \t]+)?(?P<unit>oz)(?P<dot>\.)?(?!\w)", re.IGNORECASE)
+# Other units, only dotted and only after a number: "10 lbs.", "6 ft.",
+# "24 hrs.", "3 mins.", "30 secs."
+_UNIT_RE = re.compile(
+    r"(?<![A-Za-z\d.])(?P<num>\d+(?:\.\d+)?)(?P<sep>[ \t]+|-)"
+    r"(?P<unit>lbs?|ft|hrs?|mins?|secs?)\.(?!\w)", re.IGNORECASE)
+_UNIT_WORDS = {
+    "oz": ("ounce", "ounces"),
+    "lb": ("pound", "pounds"), "lbs": ("pound", "pounds"),
+    "ft": ("foot", "feet"),
+    "hr": ("hour", "hours"), "hrs": ("hour", "hours"),
+    "min": ("minute", "minutes"), "mins": ("minute", "minutes"),
+    "sec": ("second", "seconds"), "secs": ("second", "seconds"),
+}
+# Part(s) and volume(s) before a number, a range, a Roman numeral or a
+# number word: "Pt. 1", "Pt 2", "Pts. 1-5", "Pt. II", "Vol. 4", "Vols. 1-3".
+# Title case with or without the period, any other case only dotted: "30
+# pts 2 nights ago" and a calendar's "PT 2 PM" are left alone.
+_PART_RE = re.compile(
+    r"\b(?P<head>Pts?|Vols?|(?:pts?|vols?|PTS?|VOLS?)(?=\.))(?P<dot>\.?)"
+    r"(?P<gap>[ \t]+)(?P<val>" + _NUM_RANGE + r"|\d+|" + _ROMAN_RE + r"|"
+    + _NUMBER_WORD_RE + r")")
+# Number(s): the period is required, and so is a digit after it -- "Hope
+# No More", "No Answer" and "No. That was..." never match.
+_NO_RE = re.compile(
+    r"\b(?P<head>Nos?)\.(?P<gap>[ \t]+)(?P<val>" + _NUM_RANGE + r"|\d+)\b",
+    re.IGNORECASE)
+_HASH_RE = re.compile(r"(?<![\w#])#(?P<val>\d+)\b")
+# Featuring: in brackets ("(feat. X)", "[ft. Y]", "(feat X)"), a dotted
+# "feat." before a name, and a lowercase dotted "ft." that is not a measure.
+_FEAT_PAREN_RE = re.compile(
+    r"(?P<open>[(\[][ \t]*)(?P<head>(?i:feat|ft)\.|feat|ft)"
+    r"(?=[ \t]+[A-Za-z0-9\"\u201c\u2018'*])")
+_FEAT_RE = re.compile(
+    r"\b(?P<head>feat|Feat|FEAT)\.(?=[ \t]+(?P<next>[A-Za-z0-9\"\u201c\u2018'*]"
+    r"[\w'\u2019]*))")
+_FT_RE = re.compile(r"\b(?P<head>ft)\.(?=[ \t]+[A-Z0-9\"\u201c\u2018'*])")
+#: Before a sentence-final "feat." stands the English noun's determiner or
+#: adjective: "no small feat.", "quite a feat.", "an impressive feat."
+_FEAT_NOUN_LEADS = {"a", "an", "the", "no", "small", "mean", "quite", "real",
+                    "rare", "great", "big", "huge", "some", "such", "that",
+                    "this", "what", "impressive", "remarkable", "incredible",
+                    "amazing"}
+_FT_MEASURE_LEADS = {"in", "at", "to", "from", "near"}
+_VS_RE = re.compile(
+    r"\b(?P<head>[Vv][Ss])\.(?=[ \t]|$|[)\],;:])"
+    r"|\b(?P<head2>[Vv]s)\b(?=[ \t]+[A-Za-z0-9\"\u201c\u2018'])")
+# Courtesy titles before a name: "Mr. Lantern", "Morning Mr Heron",
+# "Mrs. Field's Waltz", "Ms. Harbor". Case-sensitive: "MS walk" stays.
+_HONORIFIC_RE = re.compile(
+    r"\b(?P<head>Mr|Mrs|Ms)\.?(?=[ \t]+[A-Z0-9\"\u201c\u2018'])"
+    r"|\b(?P<lower>mr|mrs|ms)\.(?=[ \t]+[A-Z0-9\"\u201c\u2018'])")
+_HONORIFIC_WORDS = {"mr": "Mister", "mrs": "Missus", "ms": "Miz"}
+_PREFIX_RE = re.compile(r"\b(?P<head>Sgt|Mt|Ft)\.(?=[ \t]+[A-Z])")
+_PREFIX_WORDS = {"Sgt": "Sergeant", "Mt": "Mount", "Ft": "Fort"}
+# Doctor before a name: "Dr. Pell", "Dr. Pell, PhD", "Dr Pell". Never before
+# a lowercase word ("Dr visit" is the calendar pass's, inside its title only)
+# and never before a sentence opener.
+_DR_RE = re.compile(
+    r"\b(?P<head>Dr|dr(?=\.))\.?(?=[ \t]+(?P<next>[A-Z][A-Za-z0-9'\u2019\-]*))")
+# Saint or Street: "St. Corvin", "St. Fernwood" -> Saint; "East 9th St.",
+# "Main St." and a clause-final "St." after a name -> Street.
+_ST_RE = re.compile(r"\bSt\.(?=[ \t]|$|[/,);:\]\"\u201d\u2019'])")
+_STREET_HEADS = {
+    "main", "wall", "easy", "elm", "oak", "pine", "maple", "market", "broad",
+    "high", "state", "church", "canal", "bourbon", "beale", "baker", "downing",
+    "fleet", "abbey", "shakedown", "fascination", "sesame", "front", "water",
+    "center", "centre", "spring", "union", "lake", "beech", "chestnut",
+    "walnut", "cedar", "park", "fourth", "fifth", "sixth", "seventh", "eighth",
+    "ninth", "tenth",
+}
+_ORDINAL_RE = re.compile(
+    r"^(?:\d+(?:st|nd|rd|th)|first|second|third|fourth|fifth|sixth|seventh|"
+    r"eighth|ninth|tenth|eleventh|twelfth)$", re.IGNORECASE)
+# After a name: "Harbor Jr.", "Sam Field Sr.", "Lantern and the Ave.",
+# "Field Bros."; and an alternate take: "(alt. lyrics)".
+_POST_RE = re.compile(r"\b(?P<head>Jr|Sr|Ave|Bros)\.(?!\w)")
+_POST_WORDS = {"Jr": "Junior", "Sr": "Senior", "Ave": "Avenue",
+               "Bros": "Brothers"}
+_CORP_TAILS = {"Records", "Pictures", "Studios", "Music", "Entertainment",
+               "Publishing", "Label", "Band", "Orchestra"}
+_ALT_RE = re.compile(
+    r"\b(?P<head>alt)\.(?=[ \t]+(?:lyrics|version|mix|take|cut|edit|ending|"
+    r"recording)\b)", re.IGNORECASE)
+
+_CLOSERS = "\"\u201d\u2019')\\]"
+_ONLY_CLOSERS_RE = re.compile(r"[" + _CLOSERS + r"]*\s*$")
+_CLOSERS_THEN_STOP_RE = re.compile(r"[" + _CLOSERS + r"]*[.!?]")
+_NEXT_WORD_RE = re.compile(r"[" + _CLOSERS + r"]*[ \t]+([A-Z][A-Za-z'\u2019]*)")
+_PREV_WORD_RE = re.compile(r"([A-Za-z0-9'\u2019]+)[ \t]+$")
+
+
+def _match_case(template: str, word: str) -> str:
+    return word[:1].upper() + word[1:] if template[:1].isupper() else word
+
+
+def _prev_word(text: str, pos: int) -> str:
+    """The word right before `pos`, across spaces only: "" after any
+    punctuation (a full stop, a comma, a bracket)."""
+    m = _PREV_WORD_RE.search(text[:pos])
+    return m.group(1) if m else ""
+
+
+def _next_word(text: str, pos: int) -> str:
+    """The capitalised word after `pos` (past closing quotes), or ""."""
+    m = _NEXT_WORD_RE.match(text, pos)
+    return m.group(1).replace("\u2019", "'") if m else ""
+
+
+def _unit_stop(text: str, end: int) -> str:
+    """'.' when the period of a unit or a "Vs." ending at `end` was also
+    the sentence's full stop: nothing but closing quotes follows, or the
+    next sentence opens ("He poured 40 oz. Next up ..."). Before the rest of
+    a title ("12 oz. To Midnight") there is none to keep."""
+    if _ONLY_CLOSERS_RE.match(text, end) or _next_word(text, end) in _NEW_SENTENCE:
+        return "."
+    return ""
+
+
+def _post_stop(text: str, end: int, head: str) -> str:
+    """'.' when the period after a name (Jr., Sr., Ave., Bros., a Street
+    St.) closed the sentence: at the end, or before a capitalised word
+    ("That was Harbor Jr. Field Day is next."), but not inside a name
+    ("Field Bros. Records") or before punctuation of its own."""
+    if _ONLY_CLOSERS_RE.match(text, end):
+        return "."
+    if _CLOSERS_THEN_STOP_RE.match(text, end):
+        return ""
+    nxt = _next_word(text, end)
+    if not nxt or (head == "Bros" and nxt in _CORP_TAILS) or (
+            head == "Ave" and len(nxt) == 1):
+        return ""
+    return "."
+
+
+def _num_val(val: str) -> str:
+    m = _RANGE_RE.match(val)
+    if m:
+        return f"{m.group(1)} to {m.group(2)}"
+    return _ROMAN.get(val, val)
+
+
+def _say_oz(m: re.Match) -> str:
+    num, sep, fl, unit, dot = (m.group("num"), m.group("sep"), m.group("fl"),
+                               m.group("unit"), m.group("dot"))
+    if not dot and not fl and (num.lower() == "one"
+                               or (unit == "Oz" and sep and not sep.strip())):
+        return m.group(0)            # "one Oz", "back in 1939 Oz": the name
+    one = num.lower() in ("1", "one") or sep == "-"
+    said = (f"{num}{'-' if sep == '-' else ' '}{'fluid ' if fl else ''}"
+            f"{_UNIT_WORDS['oz'][0 if one else 1]}")
+    return said + (_unit_stop(m.string, m.end()) if dot else "")
+
+
+def _say_unit(m: re.Match) -> str:
+    num, sep = m.group("num"), m.group("sep")
+    one = num == "1" or sep == "-"
+    word = _UNIT_WORDS[m.group("unit").lower()][0 if one else 1]
+    return f"{num}{'-' if sep == '-' else ' '}{word}" + _unit_stop(m.string, m.end())
+
+
+def _say_part(m: re.Match) -> str:
+    head, dot, gap, val = (m.group("head"), m.group("dot"), m.group("gap"),
+                           m.group("val"))
+    if not dot and val == "I":
+        return m.group(0)            # "Pt I" can be the pronoun
+    low = head.lower()
+    word = ("part" if low.startswith("pt") else "volume") + (
+        "s" if low.endswith("s") else "")
+    return f"{_match_case(head, word)}{gap}{_num_val(val)}"
+
+
+def _say_no(m: re.Match) -> str:
+    head = m.group("head")
+    word = "numbers" if head.lower().endswith("s") else "number"
+    return f"{_match_case(head, word)}{m.group('gap')}{_num_val(m.group('val'))}"
+
+
+def _say_hash(m: re.Match) -> str:
+    lead = m.string[:m.start()]
+    cap = not lead.strip() or re.search(r"[.!?(\[\"\u201c][ \t]*$", lead)
+    return f"{'Number' if cap else 'number'} {m.group('val')}"
+
+
+def _say_feat(m: re.Match) -> str:
+    prev = _prev_word(m.string, m.start())
+    if prev[:1].islower() and (prev in _FEAT_NOUN_LEADS
+                               or m.group("next") in _SENTENCE_OPENERS):
+        return m.group(0)            # "no small feat. Next up": the noun
+    return _match_case(m.group("head"), "featuring")
+
+
+def _say_ft(m: re.Match) -> str:
+    prev = _prev_word(m.string, m.start())
+    if prev.lower() in _FT_MEASURE_LEADS or prev.isdigit():
+        return m.group(0)
+    return "featuring"
+
+
+def _say_vs(m: re.Match) -> str:
+    said = _match_case(m.group("head") or m.group("head2"), "versus")
+    return said + (_unit_stop(m.string, m.end()) if m.group("head") else "")
+
+
+def _say_honorific(m: re.Match) -> str:
+    return _HONORIFIC_WORDS[(m.group("head") or m.group("lower")).lower()]
+
+
+def _say_prefix(m: re.Match) -> str:
+    head = m.group("head")
+    if head == "Ft" and _prev_word(m.string, m.start())[:1].isupper():
+        return m.group(0)            # "Harbor Lights Ft. Mo": a fort or a credit
+    return _PREFIX_WORDS[head]
+
+
+def _say_dr(m: re.Match) -> str:
+    if m.group("next") in _SENTENCE_OPENERS:
+        return m.group(0)            # "Harbor Dr. Next up": a street
+    return _match_case(m.group("head"), "doctor")
+
+
+def _say_st(m: re.Match) -> str:
+    prev = _prev_word(m.string, m.start())
+    nxt_m = re.match(r"[ \t]+([A-Za-z0-9'\u2019]+)", m.string[m.end():])
+    nxt = nxt_m.group(1).replace("\u2019", "'") if nxt_m else ""
+    if prev and (_ORDINAL_RE.match(prev) or prev.lower() in _STREET_HEADS):
+        return "Street" + _post_stop(m.string, m.end(), "St")
+    if prev[:1].isupper() and (not nxt or not nxt[:1].isupper()
+                               or nxt in _SENTENCE_OPENERS):
+        return "Street" + _post_stop(m.string, m.end(), "St")
+    if nxt[:1].isupper():
+        return "Saint"
+    return m.group(0)
+
+
+def _say_post(m: re.Match) -> str:
+    head = m.group("head")
+    prev = _prev_word(m.string, m.start())
+    if not prev:
+        return m.group(0)
+    if head in ("Jr", "Sr", "Bros") and not prev[:1].isupper():
+        return m.group(0)
+    if head == "Ave" and not (prev[:1].isupper() or _ORDINAL_RE.match(prev)
+                              or prev.lower() == "the"):
+        return m.group(0)
+    return _POST_WORDS[head] + _post_stop(m.string, m.end(), head)
+
+
+#: In this order: units before "ft." (a measure, not a credit), brackets
+#: before "Ft." (a credit, not a fort), and "St." and the post-nominals,
+#: which read the words around them, last.
+_ABBREVIATIONS = (
+    (_OZ_RE, _say_oz),
+    (_UNIT_RE, _say_unit),
+    (_PART_RE, _say_part),
+    (_NO_RE, _say_no),
+    (_HASH_RE, _say_hash),
+    (_FEAT_PAREN_RE,
+     lambda m: m.group("open") + _match_case(m.group("head"), "featuring")),
+    (_FEAT_RE, _say_feat),
+    (_FT_RE, _say_ft),
+    (_VS_RE, _say_vs),
+    (_HONORIFIC_RE, _say_honorific),
+    (_PREFIX_RE, _say_prefix),
+    (_DR_RE, _say_dr),
+    (_ST_RE, _say_st),
+    (_POST_RE, _say_post),
+    (_ALT_RE, lambda m: _match_case(m.group("head"), "alternate")),
+)
+
+
+def normalize_abbreviations(text: str, protected: tuple[str, ...] = ()) -> str:
+    """Common English and music-title abbreviations said as words, in
+    context, in the speech copy only (the rules above). Never inside a
+    `protected` string: an operator's announcement riding the same break
+    is carried as written."""
+    if not text:
+        return text
+    said = text
+    for rx, say in _ABBREVIATIONS:
+        guarded = [(g.start(), g.end()) for literal in protected or ()
+                   if literal and str(literal).strip()
+                   for g in re.finditer(_literal_pattern(str(literal)), said)]
+
+        def one(m: re.Match, say=say, guarded=guarded) -> str:
+            if any(m.start() < b and a < m.end() for a, b in guarded):
+                return m.group(0)
+            return say(m)
+        said = rx.sub(one, said)
+    return said
+
+
 def normalize_for_tts(text: str, station_name: str | None = None,
-                      station_clock: str | None = None) -> str:
+                      station_clock: str | None = None,
+                      calendar_title: str | None = None,
+                      protected: tuple[str, ...] = ()) -> str:
     """The speech copy of a finished line. Pure, total, and never a reason
     a break fails: an unexpected error returns the original text, so the
     worst case is the pronunciation we already ship today. `station_name`
     is the configured on-air name (settings.resolved_station_name); without
-    it only clocks are spelled out. `station_clock` is the station's own
+    it no frequency is spelled out. `station_clock` is the station's own
     time as the context supplied it ("5:38 PM"): a bare clock that is that
-    time is said with its AM/PM (normalize_bare_clocks)."""
+    time is said with its AM/PM (normalize_bare_clocks). `calendar_title`
+    is the title of the calendar entry this break carries, voiced as meant
+    (normalize_calendar_title) outside any `protected` text. Without one
+    -- every announcement render, every News line -- nothing about it
+    changes. Abbreviations are said as words (normalize_abbreviations)
+    everywhere but inside `protected` text and inside the configured
+    station name, which is said exactly as before so its frequency still
+    finds it."""
     try:
-        said = normalize_glyphs(text)
+        said = normalize_calendar_title(text, calendar_title, protected)
+        said = normalize_abbreviations(said, tuple(protected or ()) + (
+            (station_name,) if station_name else ()))
+        said = normalize_glyphs(said)
         said = normalize_clock_expressions(normalize_station_name(said, station_name))
         said = normalize_bare_clocks(said, station_clock)
         return capitalize_spelled_starts(said)

@@ -31,6 +31,18 @@ from typing import Any
 
 MODE_EXACT = "exact"
 MODE_SMART = "smart"
+#: ANNOUNCE NOW (V1): the exact words, spoken right away -- Music Assistant
+#: interrupts the music for them -- instead of at a song boundary.
+MODE_NOW = "now"
+#: An interruption is short: a NOW payload is bounded tighter than the rest.
+MAX_NOW_CHARS = 240
+
+
+def is_exact_words(mode: str | None) -> bool:
+    """EXACT, and NOW: both are the operator's own words, never rewritten.
+    A NOW occurrence reaches the boundary path only while ANNOUNCE NOW is
+    switched off, and then it airs exactly as ANNOUNCE EXACT would."""
+    return mode in (MODE_EXACT, MODE_NOW)
 
 #: Longest payload an announcement may carry, in characters. Long enough
 #: for a paragraph of operator copy, short enough that one announcement
@@ -48,7 +60,7 @@ INVALID_TOO_LONG = "payload_too_long"
 DIRECTIVE_RE = re.compile(r"^\s*announce\b", re.IGNORECASE)
 
 _PARSE_RE = re.compile(
-    r"^\s*announce(?:\s+(?P<exact>exact\b))?(?P<rest>.*)$",
+    r"^\s*announce(?:\s+(?P<exact>exact\b)|\s+(?P<now>now\b))?(?P<rest>.*)$",
     re.IGNORECASE | re.DOTALL)
 
 
@@ -68,12 +80,12 @@ def parse_summary(summary: str) -> dict[str, Any]:
     if not m:                                   # not a directive at all
         return {"mode": MODE_SMART, "payload": "",
                 "invalid_reason": INVALID_EMPTY}
-    mode = MODE_EXACT if m.group("exact") else MODE_SMART
+    mode = MODE_EXACT if m.group("exact") else MODE_NOW if m.group("now") else MODE_SMART
     payload = re.sub(r"\s+", " ", m.group("rest") or "").strip()
     invalid = None
     if not payload:
         invalid = INVALID_EMPTY
-    elif len(payload) > MAX_PAYLOAD_CHARS:
+    elif len(payload) > (MAX_NOW_CHARS if mode == MODE_NOW else MAX_PAYLOAD_CHARS):
         invalid = INVALID_TOO_LONG
     return {"mode": mode, "payload": payload, "invalid_reason": invalid}
 

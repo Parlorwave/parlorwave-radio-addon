@@ -77,6 +77,9 @@ FACT_COOLDOWN_DAYS = 7.0
 #: and Marlow Kites", reused within one evening. A relationship is a
 #: story; told twice in a night it is a tic.
 CALLBACK_COOLDOWN_HOURS = 12.0
+#: Everyday music nuggets (music_nugget): the ledger keeps every aired
+#: nugget for its longest rest -- the sentence's -- and no longer.
+NUGGET_LEDGER_DAYS = 30.0
 # A calendar snapshot older than this is not trusted for announcements: an
 # event cancelled after the publisher stopped must never be read out.
 CAL_MAX_AGE_MIN = 120.0
@@ -487,6 +490,28 @@ def _fmt_clock(dt: datetime) -> str:
     return f"{hour} {ampm}"
 
 
+def _event_clock(start: datetime, local_now: datetime | None) -> str:
+    """An event's start as the LISTENER'S wall clock: converted into the
+    station's own zone before it is formatted.
+
+    A calendar hands back each start in the offset it was written in, not
+    the station's: an entry created in another zone (or a Google event
+    carrying its own zone) arrives as "20:00+01:00" for a 7 PM start on a
+    station whose clock runs on UTC (an invented example). Formatting that
+    string as it came said "8 PM" -- while `minutes_until`, computed on
+    absolute instants, correctly placed the entry at 7, so a reminder could
+    name an hour that was not the entry's. The instant was never wrong;
+    only its wall-clock reading was.
+
+    A naive start, or no station clock to convert into, keeps the old
+    reading: there is no other zone that may be assumed (the container's
+    is not the station's), and a naive start is already wall-clock."""
+    if (start.tzinfo is not None and local_now is not None
+            and local_now.tzinfo is not None):
+        start = start.astimezone(local_now.tzinfo)
+    return _fmt_clock(start)
+
+
 def _clock_forms(dt: datetime) -> list[str]:
     """The deterministic equivalents of the exact clock a writer may use
     instead of it, each bounded by the projected air minute: 'just after
@@ -686,7 +711,8 @@ def select_topics(dj_settings: dict[str, Any],
             if best is not None:
                 phase, ev, mins_to_start = best
                 start = _parse_dt(ev["start"])
-                fact = (f"'{ev['summary']}' starts at {_fmt_clock(start)} "
+                fact = (f"'{ev['summary']}' starts at "
+                        f"{_event_clock(start, local_now)} "
                         f"({_fmt_lead(mins_to_start)})")
                 candidates.append((f"calendar_{phase}", "upcoming_event", fact,
                                    {"calendar": {_event_key(ev): phase}}))
@@ -840,7 +866,8 @@ def calendar_packet(dj_settings: dict[str, Any] | None,
 
     Returns (event, marks). `event` is the bounded deterministic record
 
-        {id, title, start_time, minutes_until, timing_band, all_day, lead}
+        {id, title, start_time, minutes_until, timing_band, all_day, lead,
+         first_mention}
 
     and nothing else: no location, no attendees, no description, no
     travel time, no preparation. The published snapshot carries only
@@ -893,6 +920,7 @@ def calendar_packet(dj_settings: dict[str, Any] | None,
                         "start_time": None, "minutes_until": None,
                         "timing_band": CAL_BAND_ALLDAY, "all_day": True,
                         "lead": "today" if days_out == 0 else "tomorrow",
+                        "first_mention": True,       # one mention, ever
                         "_key": _event_key(ev)}
                 rank = (CAL_BAND_PRIORITY.index(CAL_BAND_ALLDAY),
                         float(days_out))
@@ -908,10 +936,13 @@ def calendar_packet(dj_settings: dict[str, Any] | None,
                     continue        # this band has already been on air
                 cand = {"id": event_id(ev),
                         "title": _clip_title(ev["summary"]),
-                        "start_time": _fmt_clock(start),
+                        "start_time": _event_clock(start, local_now),
                         "minutes_until": int(round(minutes_until)),
                         "timing_band": band, "all_day": False,
                         "lead": _fmt_lead(minutes_until),
+                        # no band of this entry has aired yet: the floor's
+                        # one-time aside (calendar_hosting) reads it
+                        "first_mention": not rec,
                         "_key": _event_key(ev)}
                 rank = (CAL_BAND_PRIORITY.index(band), minutes_until)
             if best is None or rank < best[:2]:
@@ -928,10 +959,15 @@ def calendar_packet(dj_settings: dict[str, Any] | None,
 
 
 def _clip_title(summary: Any) -> str:
+    """The title, or its first whole words within CAL_TITLE_MAX and an
+    ellipsis. Never cut mid-word: "...facilities te\u2026" is voiced "te"."""
     s = str(summary or "").strip()
     if len(s) <= CAL_TITLE_MAX:
         return s
-    return s[:CAL_TITLE_MAX - 1].rstrip() + "\u2026"
+    head = s[:CAL_TITLE_MAX - 1]
+    if not s[CAL_TITLE_MAX - 1].isspace() and " " in head.strip():
+        head = head[:head.rstrip().rfind(" ")]
+    return head.rstrip(" ,;:-") + "\u2026"
 
 
 def station_now(now: datetime | None = None,
@@ -1639,6 +1675,36 @@ def recent_callback_keys(now: datetime | None = None) -> set[str]:
         return set()
 
 
+def _nugget_horizon_min(days: Any = None) -> float:
+    """The ledger's reach in minutes: NUGGET_LEDGER_DAYS, or a longer
+    configured sentence rest (dj.nugget_fact_rest_d) so no row is pruned
+    while it still rests its sentence."""
+    ok = isinstance(days, (int, float)) and not isinstance(days, bool)
+    return max(NUGGET_LEDGER_DAYS, float(days) if ok else 0.0) * 24.0 * 60.0
+
+
+def recent_nuggets(now: datetime | None = None,
+                   horizon_days: Any = None) -> list[dict[str, Any]]:
+    """Aired nuggets inside the ledger horizon (_nugget_horizon_min),
+    oldest first, as {"id", "artist", "category", "at"} -- the ledger
+    music_nugget.select rests sentences, acts and categories against.
+    Same contract as recent_callback_keys: unreadable state rests
+    nothing."""
+    try:
+        now_dt = now or service_clock.legacy_now()
+        rows = _load_state().get("nuggets") or []
+        if not isinstance(rows, list):
+            return []
+        horizon = _nugget_horizon_min(horizon_days)
+        return [r for r in rows if isinstance(r, dict)
+                and (lambda a: a is not None and a <= horizon)(
+                    _age_minutes(r.get("at"), now_dt))]
+    except Exception:  # noqa: BLE001
+        logger.warning("nugget ledger read failed (nothing rests)",
+                       exc_info=True)
+        return []
+
+
 def commit_marks(marks: dict[str, Any] | None,
                  now: datetime | None = None) -> None:
     """Persist suppression bookkeeping AFTER a break actually rendered with
@@ -1687,6 +1753,26 @@ def commit_marks(marks: dict[str, Any] | None,
                 k: t for k, t in cbs.items()
                 if (lambda a: a is not None and a <= horizon)(
                     _age_minutes(t, now_dt))}
+        if marks.get("nuggets"):
+            # nuggets on a break that reached READY, stamped now; the
+            # ledger is pruned to its horizon in the same pass
+            rows = st.get("nuggets") or []
+            if not isinstance(rows, list):
+                rows = []
+            for n in marks["nuggets"]:
+                rows.append({"id": str(n.get("id")),
+                             "artist": str(n.get("artist") or ""),
+                             "category": str(n.get("category") or ""),
+                             "at": _iso(now_dt)})
+            horizon = _nugget_horizon_min(marks.get("nugget_horizon_days"))
+            # music_talk rows ("mt:") rest hours, not days, and a talkative
+            # station writes several per break: keep them only that long
+            talk_h = float(marks.get("talk_horizon_h") or 24.0) * 60.0
+            st["nuggets"] = [
+                r for r in rows if isinstance(r, dict)
+                and (lambda a: a is not None and a <= (
+                    talk_h if str(r.get("id", "")).startswith("mt:") else horizon))(
+                    _age_minutes(r.get("at"), now_dt))]
         if "calendar" in marks:
             cal = st.get("calendar") or {}
             for key, phase in marks["calendar"].items():

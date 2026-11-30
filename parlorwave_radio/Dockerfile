@@ -29,14 +29,53 @@ ENV PYTHONUNBUFFERED=1 \
 # than the base's, so the base's own packages are upgraded to it first (the
 # security updates for libexpat1, OpenSSL, libbrotli1 and tzdata); `upgrade`
 # installs and removes nothing, and both archives resolve to the same instant.
+#
+# The snapshot archive is one service, and a build that waits on it alone
+# fails or hangs with it: during the Lab's clean-install acceptance
+# (2026-11-04, I-2) its pool paths answered 503/504 for hours, one
+# on-device build failed in 66 s and the next hung for 20 min, and all the
+# user saw was "An unknown error occurred". So the DOWNLOADS are bounded
+# and have a fallback. The snapshot is tried first, each fetch limited to
+# APT_FETCH_TIMEOUT_S and the whole download to APT_SNAPSHOT_BUDGET_S. If
+# that does not complete, the same suites come from Debian's current
+# mirror (APT_FALLBACK_BASE), checked against the same keyring: the image
+# then differs from the pinned one only by the bookworm updates published
+# after the snapshot, and `dpkg-query -W` in the image names every version
+# actually present. Only downloading runs under the timer; the install
+# itself runs from the downloaded packages afterwards (--no-download: a
+# package missing from the download fails the build loudly instead of
+# being fetched again outside the timer), so a timeout can never leave a
+# half-configured package behind. The base image's docker-clean hook is
+# removed first: it deletes every downloaded package after each dpkg run,
+# which made `install` fetch all 213 packages a second time, unbounded and
+# with no fallback (Lab Alpha 5 candidate acceptance 2026-11-04, I-2b).
+# The lists, the packages and apt's own caches are removed at the end of
+# the step instead. The build log says which archive the packages came
+# from.
 ARG DEBIAN_SNAPSHOT=20261028T143257Z
-RUN printf 'Types: deb\nURIs: http://snapshot.debian.org/archive/debian/%s\nSuites: bookworm bookworm-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n\nTypes: deb\nURIs: http://snapshot.debian.org/archive/debian-security/%s\nSuites: bookworm-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' \
-        "$DEBIAN_SNAPSHOT" "$DEBIAN_SNAPSHOT" > /etc/apt/sources.list.d/debian.sources \
-    && apt-get -o Acquire::Check-Valid-Until=false update \
-    && apt-get upgrade -y --no-install-recommends \
-    && apt-get install -y --no-install-recommends \
+ARG APT_SNAPSHOT_BASE=http://snapshot.debian.org/archive
+ARG APT_FALLBACK_BASE=http://deb.debian.org
+ARG APT_FETCH_TIMEOUT_S=20
+ARG APT_SNAPSHOT_BUDGET_S=480
+RUN set -eu; \
+    rm -f /etc/apt/apt.conf.d/docker-clean; \
+    sources() { printf 'Types: deb\nURIs: %s\nSuites: bookworm bookworm-updates\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n\nTypes: deb\nURIs: %s\nSuites: bookworm-security\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.gpg\n' \
+        "$1" "$2" > /etc/apt/sources.list.d/debian.sources; }; \
+    O="-o Acquire::Check-Valid-Until=false -o Acquire::http::Timeout=$APT_FETCH_TIMEOUT_S -o Acquire::Retries=1"; \
+    FETCH="apt-get $O update && apt-get $O -y --download-only upgrade && apt-get $O -y --download-only --no-install-recommends install python3 python3-pip ffmpeg"; \
+    sources "$APT_SNAPSHOT_BASE/debian/$DEBIAN_SNAPSHOT" "$APT_SNAPSHOT_BASE/debian-security/$DEBIAN_SNAPSHOT"; \
+    if timeout "$APT_SNAPSHOT_BUDGET_S" sh -c "$FETCH"; then \
+        echo "apt: packages from the Debian snapshot $DEBIAN_SNAPSHOT"; \
+    else \
+        echo "apt: the Debian snapshot $DEBIAN_SNAPSHOT did not answer in time; packages from $APT_FALLBACK_BASE (current bookworm)"; \
+        sources "$APT_FALLBACK_BASE/debian" "$APT_FALLBACK_BASE/debian-security"; \
+        rm -rf /var/lib/apt/lists/*; \
+        sh -c "$FETCH"; \
+    fi; \
+    apt-get upgrade -y --no-download --no-install-recommends \
+    && apt-get install -y --no-download --no-install-recommends \
         python3 python3-pip ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb /var/cache/apt/*.bin
 
 # The backend (staged next to this Dockerfile by the release exporter:
 # the add-on build context must contain everything it copies).

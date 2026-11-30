@@ -53,6 +53,12 @@ logger = logging.getLogger("musicbrain")
 PREP_INTERVAL_S = 600.0        # at most one pass every 10 minutes
 PRESSURE_HORIZON_S = 120.0     # no model call while a render is due within this
 REFRESH_DAYS = 30              # re-check a prepared artist's biography
+#: below this many airable, unrested, unquarantined items the station is
+#: running low: biographies are re-checked after REFRESH_DAYS_LOW instead
+LOW_INVENTORY = 30
+REFRESH_DAYS_LOW = 7
+#: a repeated pass outcome is logged at most this often (each CHANGE at once)
+PASS_LOG_EVERY_S = 1800.0
 MAX_CHUNKS_PER_PASS = 2        # biography windows per pass
 MAX_CALLS_PER_PASS = 10        # proposal + judge calls per pass
 MAX_PASS_S = 180.0             # wall time per pass
@@ -72,8 +78,20 @@ def memory_path() -> Path:
 
 
 def open_memory(path: str | Path | None = None):
+    """The DJ memory, its stored selection flags derived under the current
+    editorial rules (once per rules revision; never fails the open)."""
     import dj_memory
-    return dj_memory.DJMemory(path or memory_path())
+    memory = dj_memory.DJMemory(path or memory_path())
+    try:
+        import story_prep
+        changed = memory.refresh_flags(story_prep.FLAGS_REV,
+                                       story_prep.selection_flags)
+        if changed:
+            logger.info("dj memory: %d stories re-ranked under %s", changed,
+                        story_prep.FLAGS_REV)
+    except Exception:  # noqa: BLE001 - the stored flags stay as they were
+        logger.warning("dj memory flag refresh failed", exc_info=True)
+    return memory
 
 
 def active() -> bool:
@@ -215,8 +233,8 @@ def pack_facts(artist: str) -> dict[str, Any]:
     return out
 
 
-def _next_artist(items: list[dict[str, Any]], memory, now: float
-                 ) -> dict[str, Any] | None:
+def _next_artist(items: list[dict[str, Any]], memory, now: float,
+                 refresh_days: float = REFRESH_DAYS) -> dict[str, Any] | None:
     """A partially prepared artist first (resume it), then never-prepared
     artists (in name order), then the one whose preparation is oldest, once
     it is due a refresh."""
@@ -230,7 +248,7 @@ def _next_artist(items: list[dict[str, Any]], memory, now: float
         if st["outcome"] not in dj_memory.COMPLETE_OUTCOMES:
             return item                       # partial: finish it first
         at = float(st["prepared_at"] or 0)
-        if now - at >= REFRESH_DAYS * 86400 and (oldest is None
+        if now - at >= refresh_days * 86400 and (oldest is None
                                                  or at < oldest[0]):
             oldest = (at, item)
     return fresh or (oldest[1] if oldest else None)
@@ -276,9 +294,13 @@ def prepare_one(*, api_fn: Callable[[str, dict[str, Any]], Any],
     now = float(now if now is not None else time.time())
     memory = memory or open_memory()
     items = story_prep.library_artists(api_fn)
-    item = _next_artist(items, memory, now)
+    eligible = memory.eligible_count(now)
+    low = eligible < LOW_INVENTORY
+    item = _next_artist(items, memory, now,
+                        REFRESH_DAYS_LOW if low else REFRESH_DAYS)
     if item is None:
-        return {"outcome": "nothing_to_prepare", "artists": len(items)}
+        return {"outcome": "depleted_no_new_material" if low else "no_work_needed",
+                "artists": len(items), "eligible": eligible}
     material = story_prep.artist_material(api_fn, item)
     artist = material["artist"]
     bio = material.get("bio") or ""
@@ -343,23 +365,91 @@ def prepare_one(*, api_fn: Callable[[str, dict[str, Any]], Any],
             "next_chunk": progress.get("next_chunk"), "stopped": budget.why}
 
 
+#: Every pass outcome, in one bounded vocabulary. "blocked:*" means work may
+#: be waiting but live hosting has the writer; the rest say there was nothing
+#: to do, or what was done. Reported by pass_status() (GET /dj/stories).
+PASS_OUTCOMES = ("disabled", "allowlist_hold", "no_writer", "worker_busy", "cooldown",
+                 "blocked:live_writer", "blocked:render_pressure", "blocked:news_pass",
+                 "blocked:announcements_pass", "blocked:semantics_pass",
+                 "blocked:state_unreadable", "no_work_needed", "depleted_no_new_material",
+                 "prepared", "partial", "unchanged", "no_biography", "error")
+_RAW_TO_PASS = {"inactive": "disabled", "busy": "worker_busy", "too_soon": "cooldown",
+                "nothing_to_prepare": "no_work_needed"}
+_BLOCKERS = ("live_writer", "render_pressure", "news_pass", "announcements_pass",
+             "semantics_pass", "state_unreadable")
+_pass_lock = threading.Lock()
+_pass_state: dict[str, Any] = {"last": None, "counts": {}, "logged": {}}
+
+
+def _note_pass(raw: str, detail: dict[str, Any] | None = None,
+               now: float | None = None) -> str:
+    """Record one pass outcome: counted always, logged at INFO only when it
+    differs from the previous one, or PASS_LOG_EVERY_S after the same one was
+    last logged -- a pass is attempted at every music boundary, so logging
+    each one would be noise."""
+    code = _RAW_TO_PASS.get(raw, raw)
+    if code in _BLOCKERS:
+        code = "blocked:" + code
+    if code not in PASS_OUTCOMES:
+        code = "error"
+    now = float(now if now is not None else time.time())
+    with _pass_lock:
+        prev = _pass_state["last"]
+        _pass_state["counts"][code] = _pass_state["counts"].get(code, 0) + 1
+        _pass_state["last"] = {"outcome": code, "at": now, **(detail or {})}
+        last_logged = _pass_state["logged"].get(code)
+        say = (prev is None or prev["outcome"] != code
+               or last_logged is None or now - last_logged >= PASS_LOG_EVERY_S)
+        if say:
+            _pass_state["logged"][code] = now
+    if say:
+        logger.info("story prep pass: %s%s", code,
+                    "".join(f" {k}={v}" for k, v in (detail or {}).items()))
+    return code
+
+
+def pass_status() -> dict[str, Any]:
+    """The last pass and how often each outcome happened since start."""
+    with _pass_lock:
+        return {"last": dict(_pass_state["last"]) if _pass_state["last"] else None,
+                "counts": dict(_pass_state["counts"])}
+
+
 def maybe_prepare(queue_id: str | None, now_dt=None,
                   deps: dict[str, Any] | None = None, db_path=None) -> str:
     """The background pass (dj_engine calls it at music boundaries). Never
-    raises; returns a short outcome for tests."""
+    raises; returns a short outcome for tests. Every outcome is recorded
+    (_note_pass, pass_status)."""
     deps = deps or {}
-    if not deps.get("stories_active_fn", active)():
+    if not deps.get("stories_active_fn", active)():   # the gate, checked HERE first
+        _note_pass("inactive")
         return "inactive"
+    import dj_memory
+    if deps.get("allowlist_required", dj_memory.ALLOWLIST_REQUIRED):
+        # Under the canary allowlist only ledger-approved tellings air, so a
+        # freshly prepared story could never be heard: preparing one would
+        # only spend the shared writer (the station's shared writer) during the canary.
+        _note_pass("allowlist_hold")
+        return "allowlist_hold"
+    raw, detail = _maybe_prepare(queue_id, now_dt, deps, db_path)
+    _note_pass(raw, detail)
+    return raw
+
+
+def _maybe_prepare(queue_id: str | None, now_dt=None,
+                   deps: dict[str, Any] | None = None, db_path=None
+                   ) -> tuple[str, dict[str, Any]]:
+    deps = deps or {}
     if not deps.get("writer_usable_fn", writer_usable)():
-        return "no_writer"
+        return "no_writer", {}
     if not _worker.acquire(blocking=False):
-        return "busy"
+        return "busy", {}
     memory = None
     try:
         memory = deps.get("memory") or open_memory()
         now = time.time()
         if now - memory.last_prep_at() < PREP_INTERVAL_S:
-            return "too_soon"
+            return "too_soon", {}
 
         def busy():
             if deps.get("pressure_fn") is not None:
@@ -368,7 +458,7 @@ def maybe_prepare(queue_id: str | None, now_dt=None,
             return station_busy(now_dt, db_path)
         why = busy()
         if why:
-            return why if deps.get("pressure_fn") is None else "render_pressure"
+            return (why if deps.get("pressure_fn") is None else "render_pressure"), {}
         api_fn = deps.get("ma_api_fn")
         if api_fn is None:
             import ma_queue
@@ -376,11 +466,12 @@ def maybe_prepare(queue_id: str | None, now_dt=None,
         res = prepare_one(api_fn=api_fn, llm_fn=deps.get("story_llm_fn"),
                           judge_fn=deps.get("story_judge_fn"), memory=memory,
                           should_stop=busy)
-        return res["outcome"]
+        return res["outcome"], {k: v for k, v in res.items()
+                                if k in ("artist", "eligible", "artists")}
     except Exception:  # noqa: BLE001 - preparation never costs anything else
         logger.warning("story prep pass failed (nothing affected)",
                        exc_info=True)
-        return "error"
+        return "error", {}
     finally:
         if memory is not None and memory is not deps.get("memory"):
             memory.close()

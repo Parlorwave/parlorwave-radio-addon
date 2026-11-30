@@ -60,6 +60,9 @@ logger = logging.getLogger("musicbrain")
 READ_COMMANDS = frozenset({
     "music/tracks/library_items",
     "music/artists/library_items",
+    # music_talk_adapter: album descriptions, read with summary=false (a
+    # library listing, no refresh side effect -- never music/albums/get)
+    "music/albums/library_items",
     "music/genres/library_items",
     "music/genres/media_counts",
     "music/genres/genres_for_media_item",

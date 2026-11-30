@@ -190,3 +190,39 @@ def check(data: bytes) -> dict[str, Any]:
             "speech clones better than a clip with pauses in it.")
     stats["warnings"] = warnings
     return stats
+
+
+def speech_audio_ok(audio: bytes, *, min_seconds: float = 0.3,
+                    min_peak: int = 64) -> bool:
+    """Is an engine's ANSWER real audio (Custom Voice Reliability V1, row 3d,
+    the Lab's 9d42589)?
+
+    The other half of this module's job: not "can a clone be built from
+    this recording" but "did the engine just speak with it". Measured from
+    the bytes alone, no ffmpeg: a WAV must hold at least `min_seconds` of
+    samples and must not be flat silence (16-bit peak >= `min_peak`); an
+    engine that answers compressed audio must at least answer a
+    non-trivial body. A header with nothing behind it proves nothing."""
+    import array
+    import io
+    import sys
+    import wave
+    if not audio or len(audio) < 128:
+        return False
+    if audio[:4] == b"RIFF" and audio[8:12] == b"WAVE":
+        try:
+            with wave.open(io.BytesIO(audio)) as w:
+                n, rate, width = w.getnframes(), w.getframerate(), w.getsampwidth()
+                frames = w.readframes(n)
+        except Exception:  # noqa: BLE001 - an unreadable WAV proves nothing
+            return False
+        if not rate or n / rate < min_seconds:
+            return False
+        if width != 2:
+            return len(frames) > 0
+        pcm = array.array("h")
+        pcm.frombytes(frames[: len(frames) - len(frames) % 2])
+        if sys.byteorder == "big":                # pragma: no cover
+            pcm.byteswap()
+        return bool(pcm) and max(abs(min(pcm)), abs(max(pcm))) >= min_peak
+    return len(audio) >= 2048

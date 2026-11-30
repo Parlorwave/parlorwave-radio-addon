@@ -9,8 +9,8 @@ configuration:
     name: Music Assistant access token
     description: >-
       A long-lived access token created IN MUSIC ASSISTANT, not in Home
-      Assistant. Open Music Assistant, go to Profile > Access tokens >
-      Create new token, and paste the token it shows you here. A Home
+      Assistant. Open Music Assistant, go to Profile > Long-lived access
+      tokens > Create new token, and paste the token it shows you here. A Home
       Assistant long-lived access token will not work: Music Assistant will
       refuse it, and ParlorWave Radio will report that it was refused.
       (Music Assistant suggests naming the token after the app that will use

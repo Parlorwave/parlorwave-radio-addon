@@ -182,6 +182,19 @@ FAIL_METADATA = "internal_metadata_leak"
 #: A time check is a station fact like any
 #: other: one the station did not give is refused.
 FAIL_UNSUPPLIED_CLOCK = "unsupplied_clock"
+#: True, allowed copy that does not HOST the slot -- required_hosting
+#: .draft_shortfall, the renderer's test, now asked at the PLANNER (writer/
+#: renderer contract review, 2026-10-29): no music anchor, no payload, a
+#: skipped calendar event, bookkeeping prose. A shortfall the station can
+#: COMPLETE (a due clock, a due weather reading, a missing handoff:
+#: required_hosting.COMPLETABLE) is NOT refused here: it travels on the
+#: accepted decision as `shortfall`, and the renderer completes it.
+FAIL_HOSTING_SHORTFALL = "hosting_shortfall"
+#: A relative-past or trend claim about the weather ("last week's drizzle",
+#: "a real turnaround from last week", "easing off at last") -- the
+#: packet carries today's reading and never a history, so none of it is
+#: supplied. The prompt already forbids it; this enforces it.
+FAIL_WEATHER_TREND = "weather_trend_claim"
 
 #: Spoken markup: WARN ONLY.
 #: Markdown emphasis in the raw answer is a PRESENTATION fault, not a
@@ -208,7 +221,7 @@ FAILURES = (FAIL_METADATA, FAIL_FACT_SUBJECT, FAIL_FACT_VALUE,
             FAIL_NOT_CANDIDATE, FAIL_EMPTY, FAIL_FACT_REF, FAIL_UNGROUNDED,
             FAIL_GUARD, FAIL_SELF_REF, FAIL_CLAIM, FAIL_NO_ANCHOR,
             FAIL_NO_PAYLOAD, FAIL_DANGLING, FAIL_THIN_FACT,
-            FAIL_UNSUPPLIED_CLOCK)
+            FAIL_UNSUPPLIED_CLOCK, FAIL_HOSTING_SHORTFALL, FAIL_WEATHER_TREND)
 
 # Daylight phases worth a remark on their own (near a sun event). Ordinary
 # full daylight or settled dark is only offered when it just CHANGED.
@@ -216,17 +229,16 @@ SALIENT_DAYLIGHT = ("late_day", "sunset_imminent", "twilight",
                     "sunrise_imminent", "early_daylight")
 
 #: The ONLY high/low relationship the writer may state, per resolved
-#: high_state (weather_context.resolve_high). Each says what is true and
-#: closes the inference the token used to leave open.
+#: high_state (weather_context.resolve_high), as a fact a host can SAY. The
+#: prompt quotes it as what "you may put on air", so it holds nothing but
+#: that fact; the rule against trends and comparisons is the prompt's own
+#: next sentence. Until 2026-10-26 the notes carried that rule too ("no
+#: comparison with the current temperature is supplied"), and the writer
+#: read it out on air.
 _HIGH_NOTE = {
-    "near_now": ("the current temperature IS today's high -- it is "
-                 "neither cooler nor warmer than the high, and no trend "
-                 "is supplied"),
-    "passed": ("today's high is over; the reading now is simply the "
-               "current temperature, and no comparison between the two "
-               "is supplied"),
-    "upcoming": ("today's high is still ahead and has not happened yet; "
-                 "no comparison with the current temperature is supplied"),
+    "near_now": "it's at today's high right now",
+    "passed": "today's high has already passed",
+    "upcoming": "today's high is still to come",
 }
 
 # The structured answer the model must give. Ollama >= 0.5 constrains the
@@ -305,6 +317,9 @@ def spoken_markup(text: str) -> str | None:
 #:   album:1a2b3c4d    the catalog fact id
 #:   "fact ID"/"fact_id"   the label itself, read out
 #:   a bare 12+ hex run    an id echoed without its prefix
+#:   "fact number six"     a packet position read out as if it were news
+#:                         ("Fact number two tells us Cold Orchard formed
+#:                         in 1990")
 #:   snake_case            album_producer, topic_key, context_offered --
 #:                         the underscore IS the tell. "album producer"
 #:                         and "the record label" are ordinary English
@@ -317,6 +332,8 @@ _METADATA_RE = re.compile(
     r"\bkb:\S+"
     r"|\balbum:[0-9a-f]{4,}\b"
     r"|\bfact[ _\-]?ids?\b"
+    r"|\bfacts? (?:number|no\.?|#) ?(?:\d+|one|two|three|four|five|six|seven"
+    r"|eight|nine|ten)\b"
     r"|\b[0-9a-f]{12,}\b"
     r"|\b[a-z]+_[a-z][a-z_]*\b",
     re.IGNORECASE)
@@ -393,11 +410,144 @@ def _spelled_clock_tokens(text: str) -> list[tuple[int, int, str | None]]:
     return out
 
 
+_MINUTE_WORD = (r"(?:(?:twenty)(?:[\s-]+(?:one|two|three|four|five|six|seven|"
+                r"eight|nine))?|one|two|three|four|five|six|seven|eight|nine|"
+                r"ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|"
+                r"seventeen|eighteen|nineteen)")
+#: A clock said RELATIVE to an hour: "three minutes after three", "a
+#: quarter past nine", "half past ten", "ten to four PM", "5 minutes past 9".
+#: Before 2026-11-03 none of these was read as a clock at all, so a wrong
+#: one ("three minutes after three" for 3:09) passed the unsupplied-clock
+#: check and the completion then appended the real time beside it.
+_RELATIVE_CLOCK_RE = re.compile(
+    r"\b(?:(?:a\s+)?(quarter|half)|(\d{1,2}|" + _MINUTE_WORD + r")"
+    r"(\s+minutes?)?)\s+(past|after|to|till|til|before|until)\s+"
+    r"(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|"
+    r"twelve)\b(\s*o'?\s?clock)?(?:\s*([ap])\.?\s?m\b\.?)?", re.IGNORECASE)
+_TO_WORDS = ("to", "till", "til", "before", "until")
+#: A HEDGED clock relative to an hour: "a bit after six", "just a little
+#: past nine", "shortly before seven", "nearly eight". It names no minute,
+#: so it is never the supplied time -- and beside the exact one it is a
+#: second, contradicting time check (an exact minute followed by a hedged
+#: hour, Lab F7). Read as a clock so that check sees it. The
+#: hour must end the clause or carry o'clock / a meridiem: "a bit after
+#: six songs" is not a time.
+_VAGUE_CLOCK_RE = re.compile(
+    r"\b(?:(?:just\s+)?(?:a\s+(?:little|bit|touch|tad|few\s+minutes)"
+    r"(?:\s+bit)?|shortly|just|right|nearly|almost|coming\s+up\s+on)"
+    r"\s+)(past|after|before|to|till|until|on)?\s*"
+    r"(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|"
+    r"twelve)\b(\s*o'?\s?clock)?(?:\s*([ap])\.?\s?m\b\.?)?", re.IGNORECASE)
+
+
+def _minute_value(word: str) -> int:
+    if word.isdigit():
+        return int(word)
+    parts = re.split(r"[\s-]+", word.lower())
+    return sum(_NUM_WORDS[p] for p in parts)
+
+
+#: What may follow a bare "N to H" for it to be a time: the end of the
+#: sentence or clause, or a word that carries on a time check ("ten to four
+#: on 99.9", "ten to four here", "ten to four and raining"). A NOUN after it
+#: makes it a ratio or a range: "ten to one odds", "two to three songs",
+#: "five to ten minutes", "a nine to five job".
+_BARE_TO_END_RE = re.compile(
+    r"\s*(?:$|[.,;:!?…)—–]|-\s|(?:on|here|in|now|and|so|right|"
+    r"today|tonight|this|at|with|as|out|outside|where|which|but|folks|"
+    r"everybody|everyone)\b)", re.IGNORECASE)
+#: ...and what may not come before it: a range or a ratio ("from two to
+#: three", "between five to ten", "odds of ten to one", "won by two to one").
+_BARE_TO_RANGE_RE = re.compile(
+    r"\b(?:from|between|of|by|odds|score|scored|won|lost|beat)\s+$",
+    re.IGNORECASE)
+
+
+def _bare_to_is_clock(text: str, m: "re.Match[str]") -> bool:
+    """A bare "N to H" (no 'minutes', meridiem or o'clock) is a time when
+    it ends a clause or runs on into a time check, and is not a range or
+    ratio. Before 2026-11-03 it was never read, so "It's ten to four" for
+    2:17 PM passed the unsupplied-clock check. Read where it is ambiguous,
+    a ratio at the end of a sentence ("they won two to one.") becomes a
+    refused draft -- the safe direction."""
+    return bool(_BARE_TO_END_RE.match(text, m.end())) and \
+        not _BARE_TO_RANGE_RE.search(text[:m.start()])
+
+
+def _relative_clock_tokens(text: str
+                           ) -> tuple[list[tuple[int, int, str | None]], str]:
+    """(readings, text with each reading blanked). A minute count must say
+    'minutes', be a quarter or half, run PAST/AFTER the hour, carry a
+    meridiem or o'clock, or -- a bare "ten to four" -- end the clause and
+    not be a range (_bare_to_is_clock): "ten to one odds" and "two to
+    three songs" are not clocks, and "the one after two" is not 2:01. The
+    spans are blanked so the hour inside ("nine PM" in "a quarter past
+    nine PM") is not read again as a clock of its own."""
+    out: list[tuple[int, int, str | None]] = []
+    spans: list[tuple[int, int]] = []
+    for m in _RELATIVE_CLOCK_RE.finditer(text or ""):
+        frac, count, said_minutes, rel, hour_s, oclock, mer = m.groups()
+        rel = rel.lower()
+        anchored = bool(said_minutes or oclock or mer)
+        if frac:
+            minute = 15 if frac.lower() == "quarter" else 30
+            if frac.lower() == "half" and rel in _TO_WORDS:
+                continue
+        else:
+            if not anchored and (count.lower() == "one" or (
+                    rel in _TO_WORDS and not _bare_to_is_clock(text, m))):
+                continue
+            minute = _minute_value(count)
+        if not 1 <= minute <= 30:
+            continue
+        hour = int(hour_s) if hour_s.isdigit() else _NUM_WORDS[hour_s.lower()]
+        if not 1 <= hour <= 12:
+            continue
+        mer = mer.lower() if mer else None
+        if rel in _TO_WORDS:
+            total = hour * 60 - minute
+            if mer and hour == 12:
+                mer = "a" if mer == "p" else "p"
+            hour, minute = total // 60, total % 60
+        out.append((hour % 12, minute, mer))
+        spans.append(m.span())
+    for m in _VAGUE_CLOCK_RE.finditer(text or ""):
+        rel, hour_s, oclock, mer = m.groups()
+        if any(a <= m.start() < b for a, b in spans):
+            continue
+        if oclock or mer:
+            # "just after 2 PM", "coming up on ten o'clock": the hour itself
+            # is stated as a clock, and the absolute readers below take it
+            continue
+        if not _BARE_TO_END_RE.match(text, m.end()):
+            continue                 # "nearly ten songs" -- not a time
+        if rel is None or rel.lower() == "on":
+            # "nearly eight" alone is a count as often as a time; only a
+            # relation word (past/after/before) makes a bare hour a clock
+            continue
+        hour = int(hour_s) if hour_s.isdigit() else _NUM_WORDS[hour_s.lower()]
+        if not 1 <= hour <= 12:
+            continue
+        before = (rel or "").lower() in _TO_WORDS
+        # no minute was said: one minute either side of the hour, a value
+        # no supplied clock carries, so it is never mistaken for the time
+        total = hour * 60 + (-1 if before else 1)
+        out.append(((total // 60) % 12, total % 60,
+                    mer.lower() if mer else None))
+        spans.append(m.span())
+    masked = text or ""
+    for a, b in reversed(spans):
+        masked = masked[:a] + " " * (b - a) + masked[b:]
+    return out, masked
+
+
 def clock_tokens(text: str) -> list[tuple[int, int, str | None]]:
     """Every clock-shaped reading in `text` as (hour 0-11, minute,
-    meridiem 'a'/'p' or None) -- in digits or in words. Out-of-range
-    readings are not clocks."""
-    out: list[tuple[int, int, str | None]] = _spelled_clock_tokens(text)
+    meridiem 'a'/'p' or None) -- in digits or in words, absolute or
+    relative to an hour. Out-of-range readings are not clocks."""
+    relative, text = _relative_clock_tokens(text)
+    out: list[tuple[int, int, str | None]] = relative
+    out += _spelled_clock_tokens(text)
     for m in _CLOCK_TOKEN_RE.finditer(text or ""):
         if m.group(1) is not None:
             hour, minute, mer = int(m.group(1)), int(m.group(2) or 0), \
@@ -532,6 +682,14 @@ _CLAIM_SHAPES = (
     ("meaning", r"\b(?:inspired by|(?:is|was|it's) about (?!to\b)|written "
                 r"about|song about|tribute to|dedicated to)\b"),
     ("era", r"\b(?:years? ago|years old|anniversary|decades? ago|era)\b"),
+    # an invented WHY hung on a true fact: "produced by Ines Marlo, which
+    # might explain the restless tempo". The fact is grounded; the
+    # inference is not. All four observed hits in one week
+    # were this, and no draft without a fact carried the shape.
+    ("inference", r"\b(?:might|may|must|probably|would|could)\s+explain\b"
+                  r"|\bwhich\s+(?:I suppose\s+)?explains\b"
+                  r"|\bexplains\s+(?:a certain|why)\b"
+                  r"|\bI (?:have to|can't help but) wonder (?:if|whether)\b"),
 )
 _CLAIM_RE = [(label, re.compile(pat, re.IGNORECASE)) for label, pat in _CLAIM_SHAPES]
 
@@ -578,6 +736,13 @@ def _supplied_strings(packet: dict[str, Any],
     for k in ("title", "start_time", "lead"):
         if cal.get(k):
             out.add(str(cal[k]))
+    # A title over CAL_TITLE_MAX arrives clipped with "…", and a writer
+    # says it without the mark. Unmasked, a meeting number in it read as
+    # internal metadata and the whole break was declined with no floor:
+    # a long reminder lost to its own length (11-17 audit, path M).
+    title = str(cal.get("title") or "")
+    if title.endswith("…") and title.rstrip("…").strip():
+        out.add(title.rstrip("…").rstrip())
     ann = packet.get("announcement") or {}
     if ann.get("message"):
         out.add(str(ann["message"]))
@@ -662,6 +827,48 @@ def _spoken_int(token: str) -> int | None:
         else:
             return None
     return total or None
+
+
+#: Weather words: a trend phrase counts only inside a sentence about the
+#: weather ("it seems like only yesterday that '<title>' was new"
+#: is music talk, not a forecast).
+_WX_WORDS_RE = re.compile(
+    r"\b(?:weather|temperature|degrees?|rain(?:y|ing)?|drizzle|showers?|"
+    r"sun(?:ny|shine)?|clouds?|cloudy|overcast|clear|fog(?:gy)?|mist|storm(?:y|s)?|"
+    r"wind(?:y)?|breeze|snow(?:y|ing)?|sleet|ice|icy|chill(?:y)?|warm(?:er|th)?|"
+    r"cool(?:er)?|cold(?:er)?|hot(?:ter)?|heat|humid(?:ity)?|sky|skies|forecast|"
+    r"high|low|outside|out there)\b", re.IGNORECASE)
+#: Relative-past and trend shapes the packet can never license. Measured on
+#: 583 accepted production drafts: 9 hits, every one an invented history
+#: ("last week's <weather>", "quite a shift from the <weather> we've
+#: had", "the temperature's <moved>"); the supplied tense forms --
+#: "already topped out around <high> earlier today" (the `passed`
+#: high), "dropping to a low of <low>" -- are deliberately NOT matched.
+_WX_TREND_RE = re.compile(
+    r"\b(?:last\s+(?:week|night|few\s+days|couple\s+of\s+days)|yesterday|"
+    r"earlier\s+this\s+week|the\s+(?:past|last)\s+(?:few|couple\s+of)\s+(?:days|weeks)|"
+    r"a\s+(?:bit\s+of\s+a\s+)?(?:change|shift)\s+from|we(?:'ve|\u2019ve|\s+have)\s+been\s+having|"
+    r"(?:has\s+|have\s+|'s\s+|\u2019s\s+)(?:dropped|fallen|risen|climbed|warmed\s+up|"
+    r"cooled\s+(?:off|down))\b(?!\s+to\s+(?:a\s+|the\s+)?(?:low|high)\b)|"
+    r"(?:cooler|warmer|colder|hotter|wetter|drier|milder|nicer)\s+than\s+"
+    r"(?!(?:the|today(?:'|\u2019)?s)\s+(?:high|low)\b)|"
+    r"turned\s+(?:right\s+)?around|taken\s+a\s+turn|"
+    r"(?:finally|at\s+last)\s+(?:\w+\s+){0,3}?(?:letting\s+up|arrived|cleared|broke|"
+    r"warmed|cooled|stopped|lifted|here|over)|heat\s*wave|cold\s+snap|streak\s+of)\b",
+    re.IGNORECASE)
+
+
+def weather_trend_claim(text: str, packet: dict[str, Any]) -> str | None:
+    """The trend or comparison phrase a weather sentence makes that nothing
+    supplied -- the packet carries one reading, today's high and low with
+    their tense, and no earlier day -- or None. Judged sentence by sentence
+    and only where the sentence is about the weather; the supplied tense
+    forms ("already topped out", "still to come") are not trends."""
+    for sentence in _SENTENCE_SPLIT_RE.split((text or "").strip()):
+        m = _WX_TREND_RE.search(sentence)
+        if m and _WX_WORDS_RE.search(sentence):
+            return m.group(0).strip()
+    return None
 
 
 def elapsed_span_problem(text: str, packet: dict[str, Any],
@@ -1758,6 +1965,11 @@ def build_packet(context: dict[str, Any] | None,
         if cal_in.get("minutes_until") is not None:
             cal["minutes_until"] = int(cal_in["minutes_until"])
         packet["calendar"] = cal
+        # OWED, SO STATED AS OWED. required_hosting.obligations owes a
+        # supplied entry and draft_shortfall judges it, but the writer was
+        # only ever told it MAY mention it -- so a good draft that skipped
+        # it was refused and floored (Lab 10-30 C3; Lab 2026-11-08, F3).
+        packet["required"] = list(packet.get("required") or []) + ["calendar"]
 
     # Calendar announcement: an operator's message riding this break.
     # REQUIRED and SUPPLIED: the writer must work all of it in, and its
@@ -2312,7 +2524,22 @@ def render_prompt(packet: dict[str, Any]) -> str:
             required_line += ("This break, say the time in your LAST "
                               "sentence, not your first.\n")
     calendar_line = ""
-    if packet.get("calendar"):
+    if packet.get("calendar") and "calendar" in _required:
+        # OWED (F3), and stated as owed. The same rules as below in fewer
+        # words: the worst-case prompt has no byte of headroom to spare
+        # (test_smart_dj's 500-byte bound), and the packet itself now carries
+        # "calendar" in `required`.
+        calendar_line = (
+            "CALENDAR, REQUIRED THIS BREAK: `calendar` is one entry from the "
+            "listener's diary. Say its title once and, for when it is, ONLY "
+            "the supplied `start_time` or `lead` wording -- never your own "
+            "arithmetic, countdown or unit. You know nothing else about it: "
+            "not where it is, not who is going, not why, not how long the "
+            "trip takes, not what they should do first. Do not invent any of "
+            "that, and do not tell the listener what to do about it. An "
+            "all_day entry has no time at all and is not an appointment -- "
+            "mention it lightly, with no time.\n")
+    elif packet.get("calendar"):
         calendar_line = (
             "CALENDAR: `calendar` is one entry from the listener's own "
             "diary. You may say its title and, for when it is, ONLY the "
@@ -2400,21 +2627,25 @@ def request_options(max_words: int) -> dict[str, int]:
             + PLANNER_NUM_PREDICT_PER_WORD * words}
 
 
-def call_model(prompt: str, max_words: int = 60) -> str:
+def call_model(prompt: str, max_words: int = 60, timeout_s: float | None = None) -> str:
     """The production planner call: the configured DJ writer model and
     endpoint (the same resolution the free-text writer uses), one
     non-streaming generate constrained to RESULT_SCHEMA, with the context
     window and completion budget stated explicitly (request_options).
     Raises on transport failure; the caller classifies (timeout /
-    provider_error) and lands on SAY_NOTHING."""
+    provider_error) and lands on SAY_NOTHING. `timeout_s` may only SHORTEN
+    the configured writer timeout (the time left before the boundary)."""
     import providers
     from inference import llm_adapter
     adapter = llm_adapter.default_adapter()
     role = llm_adapter.ROLE_DJ_WRITER
     model = adapter.model_override() or adapter.model_for(role)
     url, key = adapter.endpoint()
+    timeout = adapter.timeout_for(role)
+    if timeout_s is not None:
+        timeout = max(1.0, min(float(timeout), float(timeout_s)))
     body = providers.ollama_generate(prompt, model,
-                                     timeout=adapter.timeout_for(role),
+                                     timeout=timeout,
                                      format=RESULT_SCHEMA,
                                      url=url or None, api_key=key or None,
                                      options=request_options(max_words))
@@ -3228,6 +3459,13 @@ def moment_refs(result: dict[str, Any], packet: dict[str, Any]) -> list[str]:
         ref = str(raw).strip()
         if not ref or ref in supplied:
             continue
+        if ref == str((packet.get("calendar") or {}).get("id") or "\0"):
+            # the packet SHOWS the writer the calendar entry's id, so citing
+            # it is the writer filing the entry it said, not a fact it made
+            # up (Lab 2026-11-08, F5: an observed break floored for it);
+            # the entry is judged by its own rule, calendar_spoken
+            out.append(ref)
+            continue
         key = ref.lower()
         if key.startswith("moment."):
             key = key[len("moment."):]
@@ -3276,7 +3514,8 @@ def validate(result: dict[str, Any], packet: dict[str, Any], *,
              clean_fn: Callable[[str], str],
              guard_fn: Callable[[str], str | None] | None = None,
              spoken_fn: Callable[[str], set[str]] | None = None,
-             warn_fn: Callable[[str], list[str]] | None = None
+             warn_fn: Callable[[str], list[str]] | None = None,
+             shortfall_fn: Callable[[str], list[str]] | None = None
              ) -> dict[str, Any]:
     """The verdict, plus the warn-only observations on WHATEVER was said.
 
@@ -3294,7 +3533,8 @@ def validate(result: dict[str, Any], packet: dict[str, Any], *,
     swallowed.
     """
     out = _validate(result, packet, clean_fn=clean_fn, guard_fn=guard_fn,
-                    spoken_fn=spoken_fn, warn_fn=warn_fn)
+                    spoken_fn=spoken_fn, warn_fn=warn_fn,
+                    shortfall_fn=shortfall_fn)
     if out.get("action") != SAY_NOTHING and packet.get("announcement"):
         failed = announcement_failure(out.get("text") or "", packet)
         if failed:
@@ -3333,7 +3573,8 @@ def _validate(result: dict[str, Any], packet: dict[str, Any], *,
               clean_fn: Callable[[str], str],
               guard_fn: Callable[[str], str | None] | None = None,
               spoken_fn: Callable[[str], set[str]] | None = None,
-              warn_fn: Callable[[str], list[str]] | None = None
+              warn_fn: Callable[[str], list[str]] | None = None,
+              shortfall_fn: Callable[[str], list[str]] | None = None
               ) -> dict[str, Any]:
     """Turn a parsed answer into a Decision, or into SAY_NOTHING with a
     failure category. `clean_fn` is the engine's spoken-text cleaner (word
@@ -3413,6 +3654,10 @@ def _validate(result: dict[str, Any], packet: dict[str, Any], *,
     span = elapsed_span_problem(text, packet, ids)
     if span:
         return _silence(FAIL_CLAIM, attempted=action, claim=span, draft=text)
+    trend = weather_trend_claim(text, packet)
+    if trend:
+        return _silence(FAIL_WEATHER_TREND, attempted=action, claim=trend,
+                        draft=text)
     clock = unsupplied_clock(text, packet)
     if clock:
         return _silence(FAIL_UNSUPPLIED_CLOCK, attempted=action, draft=text,
@@ -3487,6 +3732,36 @@ def _validate(result: dict[str, Any], packet: dict[str, Any], *,
         if category:
             return _silence(FAIL_GUARD, attempted=action, draft=text,
                             guard_category=category)
+    # THE RENDERER'S HOSTING TEST, ASKED HERE. `shortfall_fn` is
+    # required_hosting.draft_shortfall bound to this break's context: a
+    # draft that cannot be completed (no payload, a skipped calendar event,
+    # bookkeeping) is refused at the planner, where the record says so and
+    # a P2 retry is possible, instead of at render; a completable one
+    # (clock, weather, handoff) is accepted and carries `shortfall` for
+    # the renderer's complete_service.
+    shortfall: list[str] = []
+    if shortfall_fn is not None:
+        try:
+            shortfall = list(shortfall_fn(text) or [])
+        except Exception:  # noqa: BLE001 - a ledger fault lets the draft stand
+            shortfall = []
+        # A CALENDAR ENTRY THE LENGTH BACKSTOP CUT (11-17 audit, path B):
+        # clean_fn keeps at most 2x the budget; when that cut took a timed
+        # entry's time and left its title, the title-only test above passed
+        # it. That copy is short of the calendar, and the floor says both.
+        if "calendar" in (packet.get("required") or ()) \
+                and "calendar" not in shortfall:
+            import required_hosting
+            if required_hosting.calendar_cut(
+                    result.get("text"), text,
+                    (packet.get("persona") or {}).get("max_words"),
+                    {"calendar_event": packet.get("calendar")}):
+                shortfall.append("calendar")
+        if shortfall:
+            import required_hosting
+            if not set(shortfall) <= required_hosting.COMPLETABLE:
+                return _silence(FAIL_HOSTING_SHORTFALL, attempted=action,
+                                draft=text, shortfall=shortfall)
     # FORWARD-IMPLICATION AND CHARACTER TELEMETRY: OBSERVED, NEVER
     # ENFORCED. These run only once the break has already been ACCEPTED,
     # and nothing below can change that outcome -- they exist so an
@@ -3511,7 +3786,7 @@ def _validate(result: dict[str, Any], packet: dict[str, Any], *,
             "inferred_fact_ids": inferred,
             "warnings": warnings, "markup": markup,
             "topic_key": topic_key(action, packet, ids), "reason": None,
-            "anchor": anchor, "payload": payload}
+            "anchor": anchor, "payload": payload, "shortfall": shortfall}
 
 
 def decide(packet: dict[str, Any], model_fn: Callable[[str], str], *,
@@ -3522,7 +3797,9 @@ def decide(packet: dict[str, Any], model_fn: Callable[[str], str], *,
            p2_prompt: str | None = None,
            p2_context: dict[str, Any] | None = None,
            p2_retry_budget_s: float | None = None,
-           p2_clock: Callable[[], float] | None = None
+           p2_clock: Callable[[], float] | None = None,
+           shortfall_fn: Callable[[str], list[str]] | None = None,
+           timeout_s: float | None = None
            ) -> dict[str, Any]:
     """The whole planner step for one boundary: nothing to talk about ->
     silence without a call; otherwise ONE model call, parsed and validated.
@@ -3533,7 +3810,13 @@ def decide(packet: dict[str, Any], model_fn: Callable[[str], str], *,
     free text, and it is judged by the same `validate` filed as TRANSITION.
     `p2_retry_budget_s` is the time this decision may still spend before the
     boundary (see _decide_p2's retry); None means no retry. Any other
-    planner is the production path, unchanged."""
+    planner is the production path, unchanged.
+
+    `timeout_s` is the time the ONE call may take -- what is left before
+    the boundary after the floor's needs (dj_engine._planner_budget) --
+    handed to call_model, to a planner that declares `accepts_timeout`,
+    and to the P2 first attempt; a planner without it is called as
+    before. It only ever shortens the configured timeout."""
     roles = {m.get("role") for m in (packet.get("music") or [])}
     if not (roles & {"ending", "next"}):
         return _silence(REASON_NO_MATERIAL)
@@ -3541,12 +3824,15 @@ def decide(packet: dict[str, Any], model_fn: Callable[[str], str], *,
         return _decide_p2(packet, model_fn, p2_prompt, p2_context,
                           clean_fn=clean_fn, guard_fn=guard_fn,
                           spoken_fn=spoken_fn, warn_fn=warn_fn,
-                          retry_budget_s=p2_retry_budget_s, clock=p2_clock)
+                          retry_budget_s=p2_retry_budget_s, clock=p2_clock,
+                          shortfall_fn=shortfall_fn, first_timeout_s=timeout_s)
     prompt = render_prompt(packet)
     try:
         if model_fn is call_model:
             raw = model_fn(prompt, (packet.get("persona") or {}).get(
-                "max_words") or 60)
+                "max_words") or 60, timeout_s=timeout_s)
+        elif timeout_s is not None and getattr(model_fn, "accepts_timeout", False):
+            raw = model_fn(prompt, timeout_s=timeout_s)
         else:
             raw = model_fn(prompt)
     except Exception as exc:  # noqa: BLE001 - the provider boundary
@@ -3559,7 +3845,8 @@ def decide(packet: dict[str, Any], model_fn: Callable[[str], str], *,
     # `validate` records the warn-only observations on a refused draft as
     # well as an accepted one (its wrapper), so nothing is patched here.
     return validate(result, packet, clean_fn=clean_fn, guard_fn=guard_fn,
-                    warn_fn=warn_fn, spoken_fn=spoken_fn)
+                    warn_fn=warn_fn, spoken_fn=spoken_fn,
+                    shortfall_fn=shortfall_fn)
 
 
 #: ONE RETRY, CONTENT REFUSALS ONLY. A P2 draft
@@ -3577,7 +3864,7 @@ P2_RETRY_REASONS = frozenset({
     FAIL_FACT_VALUE, FAIL_FACT_RELATION, FAIL_FACT_REF, FAIL_METADATA,
     FAIL_UNSUPPLIED_CLOCK, FAIL_EMPTY, FAIL_TRUNCATED, FAIL_STAGE,
     FAIL_CALENDAR, FAIL_MUSIC_CLAIM, FAIL_SPECIFICS, FAIL_ANNOUNCEMENT,
-    FAIL_ANNOUNCEMENT_PLACEMENT})
+    FAIL_ANNOUNCEMENT_PLACEMENT, FAIL_HOSTING_SHORTFALL, FAIL_WEATHER_TREND})
 #: Calendar on the P2 path. When a break owes the listener's calendar entry, P2
 #: does not write it at all: no generation, no retry. Free text hands the
 #: listener's entry to the audience or the host in ever-new phrasings
@@ -3608,8 +3895,8 @@ P2_RETRY_EST_MIN_S = 6.0
 
 def _p2_attempt(packet: dict[str, Any], model_fn, prompt: str,
                 context: dict[str, Any] | None, *, clean_fn, guard_fn,
-                spoken_fn, warn_fn, timeout_s: float | None = None
-                ) -> dict[str, Any]:
+                spoken_fn, warn_fn, timeout_s: float | None = None,
+                shortfall_fn=None) -> dict[str, Any]:
     """ONE P2 attempt: one free-text call, then the production contract and
     the P2 content screen. Every outcome carries `writer_style` and, when the
     model was reached, `generation` (done_reason, token counts, timing)."""
@@ -3646,7 +3933,8 @@ def _p2_attempt(packet: dict[str, Any], model_fn, prompt: str,
                         generation=gen, **style)
     out = validate({"action": TRANSITION, "text": raw, "fact_ids": []},
                    packet, clean_fn=clean_fn, guard_fn=guard_fn,
-                   spoken_fn=spoken_fn, warn_fn=warn_fn)
+                   spoken_fn=spoken_fn, warn_fn=warn_fn,
+                   shortfall_fn=shortfall_fn)
     if out.get("action") != SAY_NOTHING:
         # The production contract passed; P2's own content screen last
         # (refusal attribution stays with the production check that fires).
@@ -3680,7 +3968,9 @@ def _decide_p2(packet: dict[str, Any], model_fn, prompt: str | None,
                spoken_fn: Callable[[str], set[str]] | None = None,
                warn_fn: Callable[[str], list[str]] | None = None,
                retry_budget_s: float | None = None,
-               clock: Callable[[], float] | None = None
+               clock: Callable[[], float] | None = None,
+               shortfall_fn: Callable[[str], list[str]] | None = None,
+               first_timeout_s: float | None = None
                ) -> dict[str, Any]:
     """The P2 branch of `decide`: one attempt, and -- only when it was refused
     for a CONTENT reason (P2_RETRY_REASONS) and the remaining budget covers
@@ -3706,8 +3996,9 @@ def _decide_p2(packet: dict[str, Any], model_fn, prompt: str | None,
         return _silence(FAIL_INVALID, **style)
     t0 = now()
     kw = dict(clean_fn=clean_fn, guard_fn=guard_fn, spoken_fn=spoken_fn,
-              warn_fn=warn_fn)
-    first = _p2_attempt(packet, model_fn, prompt, context, **kw)
+              warn_fn=warn_fn, shortfall_fn=shortfall_fn)
+    first = _p2_attempt(packet, model_fn, prompt, context,
+                        timeout_s=first_timeout_s, **kw)
     attempts = [_attempt_record(1, first)]
     retry: dict[str, Any] = {"eligible": False, "attempted": False,
                              "skipped": None, "budget_s": retry_budget_s}
