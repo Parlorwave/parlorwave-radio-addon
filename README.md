@@ -4,7 +4,7 @@ This is the add-on repository for **[ParlorWave
 Radio](https://github.com/parlorwave/parlorwave-radio)**, a radio station
 built on the music you already play in Music Assistant.
 
-> **Alpha — `0.1.0-alpha.6`.** Alpha 5 of ParlorWave Radio, maintenance release. It works
+> **Public Alpha — `0.7.0`.** It works
 > end to end; some of it will still change. Bug reports are wanted:
 > [open an issue](https://github.com/parlorwave/parlorwave-radio-addon/issues).
 
@@ -108,13 +108,13 @@ Apps → ParlorWave Radio** (**Settings → Add-ons** before Home Assistant
 2026.10), exactly like any other add-on. Your data
 directory is not touched by an update.
 
-**Keep the integration on the same version.** The add-on and the
-[integration](https://github.com/parlorwave/parlorwave-radio) are released
-together and share a version number. If they differ, **Settings → Repairs**
-says so. Home Assistant compares them when it starts ParlorWave Radio, so
-after updating only the add-on the notice appears or clears at the next
-restart, or when you reload ParlorWave Radio under **Settings → Devices &
-services**.
+**Keep the integration up to date too.** The add-on and the
+[integration](https://github.com/parlorwave/parlorwave-radio) are updated
+separately and do not have to be on the same version, but they must be able
+to work together. If they cannot, **Settings → Repairs** says which one to
+update. Home Assistant checks when it starts ParlorWave Radio, so after
+updating only the add-on the notice appears or clears at the next restart,
+or when you reload ParlorWave Radio under **Settings → Devices & services**.
 
 ## Full install instructions
 

@@ -33,13 +33,15 @@ What it understands (each is one Ask):
                    other music (same amount)
 
 ORDINARY PLAYBACK IS NOT PROGRAMMING EITHER (Owner, 11-18): "Play the
-Beatles", "Play Even Flow", "put on Jeremy by Pearl Jam" are the panel's
-own song and station flow, exactly as before V2. A single song is this
-door's only when it is SCHEDULED ("... next", "after this", "queue up") or
-MARKED as a song ("play the song Something by the Beatles"); a bare "play
-X" is read as ONE_SHOT/EITHER with explicit_next False, and the library
-decides (mix_conversation): a song or an artist is handed back, only a
-category (a genre, an era, Christmas) gets the DJ's question.
+Beatles" is the panel's own station flow, exactly as before V2. A bare
+"play X" is read as ONE_SHOT/EITHER with explicit_next False, and the
+library decides (mix_conversation): an artist is handed back, a category
+(a genre, an era, Christmas) gets the DJ's question. A SONG -- "Play Even
+Flow", "put on Jeremy by Pearl Jam" (ONE_SHOT/SONG, explicit_next False),
+or a title only a connected music service has -- is one song next through
+this door, so it is kept through a break or the news;
+"<song> on <service>" (SERVICES) carries `provider`, the one service
+searched.
 
 "SOMETHING" AND "ANYTHING" (Owner, 11-18 final, decision 2; corrected on
 the 11-18 delta2 review): capital letters prove nothing. Only EXPLICIT title
@@ -72,7 +74,7 @@ are the panel's own question, and `not_mine` hands them back.
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import timedelta
 from typing import Any
 
@@ -121,6 +123,12 @@ class Ask:
     everything: bool = False        # CANCEL_ALL: requests too
     remove: bool = False            # ADJUST: "cancel that"
     problem: str | None = None      # UNREADABLE
+    #: ONE_SHOT song: the recording asked for ("the live version of X",
+    #: "X by Y acoustic"), taken OUT of title and artist (Lab 12-07 D2b)
+    version: str | None = None
+    #: ONE_SHOT song: the music service the listener named ("Night Drive on
+    #: Pandora"): only that service is searched
+    provider: str | None = None
     text: str = ""
     #: filled in by the caller when a question is answered: the subject (or
     #: song) already resolved, so the answer is never re-read
@@ -137,6 +145,39 @@ class Ask:
     def from_dict(d: dict[str, Any]) -> "Ask":
         known = set(Ask.__dataclass_fields__)
         return Ask(**{k: v for k, v in (d or {}).items() if k in known})
+
+
+#: The recordings a listener can ask for by name (provider_music.ASKABLE).
+VERSIONS = ("live", "acoustic", "unplugged", "demo", "remix", "instrumental", "radio edit")
+_V = "|".join(re.escape(v) for v in VERSIONS)
+_VERSION_OF = re.compile(
+    rf"^(?:the|a|an)\s+(?P<v>{_V})\s+(?:version|recording|take|cut|edit|mix)\s+of\s+(?P<rest>.+)$")
+_VERSION_TAIL = re.compile(
+    rf"^(?P<rest>.+?)[\s,]+\(?(?:the\s+|an?\s+)?(?P<v>{_V})(?:\s+(?:version|recording|take))?\)?$")
+
+
+def version_wish(title: str | None, artist: str | None
+                 ) -> tuple[str | None, str | None, str | None]:
+    """(title, artist, version): the asked-for recording taken out of the
+    words that name the song (Lab 12-07 D2b). "the live version of Zombie",
+    "Zombie live", and a trailing "live" on the artist ("by The Cranberries
+    live") each left the word in the search, which then found nothing. Only
+    one version is taken, and never the whole of a title or artist (a band
+    called Live, a song called "Acoustic")."""
+    version = None
+    if title:
+        m = _VERSION_OF.match(title) or _VERSION_TAIL.match(title)
+        if m and m.group("rest").strip():
+            title, version = m.group("rest").strip(), m.group("v")
+    if artist and not version:
+        m = _VERSION_TAIL.match(artist)
+        if m and m.group("rest").strip():
+            artist, version = m.group("rest").strip(), m.group("v")
+            # "by The Lantern Keepers next, the live version": the "next" went
+            # with the version phrase, not into the name
+            artist = re.sub(r"\s+(?:up next|next|right after this(?: one| song)?|"
+                            r"after this(?: one| song)?)$", "", artist) or artist
+    return title, artist, version
 
 
 # --- vocabulary ---------------------------------------------------------------------
@@ -280,6 +321,9 @@ _SONG_BY_RE = re.compile(rf"^{_ASK_VERBS}\s+(?P<t>.+?)\s+by\s+(?P<a>.+?){_NEXT_T
 _NEXT_RE = re.compile(rf"^{_ASK_VERBS}\s+(?P<s>.+?)\s+(?:next|up next|right after this(?: one| song)?|"
                       rf"after this(?: one| song)?){_NEXT_TAIL}$")
 _PLAY_RE = re.compile(rf"^{_ASK_VERBS}\s+(?P<s>.+?)(?:\s+(?:please|now|for me))*$")
+#: what follows "some" when it ends in a "next" ("some Alice in Chains next")
+_SOME_NEXT_RE = re.compile(r"^(?P<s>.+?)\s+(?:next|up next|next up|right after this(?: one| song)?|"
+                           rf"after this(?: one| song)?){_NEXT_TAIL}$")
 #: "play something", "play something next", "pick something for me": a bare
 #: common word that may be a song title (TITLE_OR_ANY).
 _BARE_TITLE_OR_ANY = re.compile(
@@ -448,6 +492,11 @@ _SONG_MARK = re.compile(r"^(?:the )?(?:song|track|tune|single)\s+(?=\S)")
 #: Words in a title slot that ask for ANY song ("something by the Beatles").
 _CATEGORY_TITLE = re.compile(r"^(?:a|an|one|any|another)\s+(?:song|track|tune)$|^something$|"
                              r"^anything$|^another one$")
+#: The music services a listener may name for one song (provider_music's
+#: ON_DEMAND_DOMAINS; this module stays free of its imports).
+SERVICES = ("pandora",)
+_ON_SERVICE = re.compile(r"\s+(?:on|from|off|off of|through|via|using)\s+(?P<svc>"
+                         + "|".join(SERVICES) + r")\b")
 
 
 def read(text: str) -> list[Ask]:
@@ -523,6 +572,19 @@ def _clause(t: str, titled: frozenset[str] = frozenset()) -> Ask:
     if _is_transport(t):
         return Ask(TRANSPORT, text=t)
     if _STATION.search(t):
+        return Ask(NOT_MINE, text=t)
+    svc = _ON_SERVICE.search(t)
+    if svc:
+        # "Play Night Drive on Pandora": one song, from that service only (it
+        # was once read as a Pandora playlist and refused). A saved
+        # station of that name is listener_actions', asked first; anything
+        # else naming a service is not this door's.
+        a = _clause((t[:svc.start()] + t[svc.end():]).strip(), titled)
+        song = a.title or a.subject
+        if a.op == ONE_SHOT and a.kind in (SONG, EITHER, TITLE_OR_ANY) and song \
+                and not _CATEGORY_TITLE.match(song):
+            return replace(a, kind=SONG, title=song, subject=None,
+                           provider=svc.group("svc"), text=t)
         return Ask(NOT_MINE, text=t)
     if _YES.match(t):
         return Ask(YES, text=t)
@@ -615,11 +677,14 @@ def _clause(t: str, titled: frozenset[str] = frozenset()) -> Ask:
             # (Owner, 11-18 delta2 review: capitalization never decides)
             return Ask(ONE_SHOT, kind=SUBJECT, subject=_subject_words(m.group("a")),
                        explicit_next=True, text=t)
-        if not (named or _SCHEDULED.search(body)):
-            return Ask(NOT_MINE, text=t)     # "put on Jeremy by Pearl Jam": ordinary playback
-        return Ask(ONE_SHOT, kind=SONG, title=word,
-                   artist=_strip_quotes(_subject_words(m.group("a")) or m.group("a")),
-                   explicit_next=True, text=t)
+        # "put on Jeremy by Pearl Jam" with no "next" is ordinary playback:
+        # still one song next, through this door, so it is looked for on the
+        # music services too and kept through a break or the news (it was
+        # once the panel's library-only request, and refused).
+        song, by, version = version_wish(
+            word, _strip_quotes(_subject_words(m.group("a")) or m.group("a")))
+        return Ask(ONE_SHOT, kind=SONG, title=song, artist=by, version=version,
+                   explicit_next=bool(named or _SCHEDULED.search(body)), text=t)
     m = _SURPRISE_RE.match(body)
     if m and _subject_words(m.group("s")) and not _MOOD_NOT.match(_subject_words(m.group("s"))):
         return Ask(ONE_SHOT, kind=SUBJECT, subject=_subject_words(m.group("s")),
@@ -678,6 +743,14 @@ def _clause(t: str, titled: frozenset[str] = frozenset()) -> Ask:
             return Ask(SET, subject=subj, level=_level(body, default), ttl_s=ttl, text=t)
     m = _SOME_RE.match(body)
     if m:
+        # "play some Alice in Chains next": a "next" is a when, not part of
+        # the subject (it was read as a standing mix of "alice in chains
+        # next"). It asks for them next, the same as "play Alice in Chains
+        # next".
+        nx = _SOME_NEXT_RE.match(m.group("s"))
+        if nx and _subject_words(nx.group("s")):
+            return Ask(ONE_SHOT, kind=EITHER, subject=_subject_words(nx.group("s")),
+                       explicit_next=True, text=t)
         subj = _subject_words(m.group("s"))
         if subj:
             return Ask(SET, subject=subj, level=_level(body, NORMAL), ttl_s=ttl, text=t)
@@ -698,7 +771,8 @@ def _clause(t: str, titled: frozenset[str] = frozenset()) -> Ask:
     # a scheduled or marked song is this door's (ordinary playback is not)
     m = _BARE_TITLE_OR_ANY.match(body)
     if m and m.group("w") not in titled:
-        return Ask(ONE_SHOT, kind=TITLE_OR_ANY, subject=m.group("w"), title=m.group("w"),
+        song, _by, version = version_wish(m.group("w"), None)
+        return Ask(ONE_SHOT, kind=TITLE_OR_ANY, subject=song, title=song, version=version,
                    explicit_next=bool(_SCHEDULED.search(body)), text=t)
     m = _NEXT_RE.match(body)
     if m:

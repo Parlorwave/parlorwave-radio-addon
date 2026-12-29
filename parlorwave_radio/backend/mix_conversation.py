@@ -45,14 +45,18 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
 import mix_directive as MD
 import mix_program as MP
 import mix_reader as R
 import mix_subjects as MS
+import request_hosting
 import station_resolver as SR
+
+import logging
+logger = logging.getLogger("musicbrain")
 
 
 @dataclass
@@ -64,6 +68,17 @@ class Ctx:
     catalog: Callable[[], MS.Catalog]
     history: Callable[[], list[dict[str, Any]]]
     text: str = ""
+    #: the household's actual plays, {uri: when it last started}
+    #: (mix_api._heard): a one-shot pick prefers the least recently heard
+    heard: Callable[[], dict[str, str]] = lambda: {}
+    #: the station's named zone (dj_context.station_zone), when known: "the
+    #: rest of the day" ends at its midnight even on a daylight-saving night
+    zone: Any = None
+    #: a voice is asking (Assist): its questions are short, as they are heard
+    voice: bool = False
+    #: the queue items after the one playing, in order (mix_api reads a few,
+    #: once, only when asked): "already coming up"
+    upcoming: Callable[[], list[dict[str, Any]]] = lambda: []
 
 
 @dataclass
@@ -73,6 +88,9 @@ class Said:
     reason: str | None = None
     attempt: str | None = None          # a request id mix_api tries right away
     handled: bool = True
+    #: a request id whose song is in the queue: mix_api takes it back out
+    #: when Music Assistant still can, and says which
+    remove: str | None = None
 
 
 class _NoLibrary(Exception):
@@ -96,7 +114,16 @@ def _song(t: dict[str, Any] | MP.Request) -> str:
     return f"{_q(title)} by {artist}" if artist else _q(title)
 
 
-def _ttl(ask: R.Ask) -> timedelta:
+def _ttl(ask: R.Ask, ctx: Ctx) -> timedelta:
+    """How long the asked change lasts: until the clock time "for the rest
+    of the day" names (the next local midnight, Owner 12-07), else the hours
+    asked (at most MAX_TTL), else DEFAULT_TTL."""
+    rest = MD.rest_of(ask.text)
+    if rest:
+        end = MP.rest_of_end(rest, ctx.now, ctx.zone)
+        left = end.astimezone(timezone.utc) - ctx.now.astimezone(timezone.utc)   # instants
+        if left > timedelta(0):
+            return left
     return min(MP.MAX_TTL, ask.ttl or MP.DEFAULT_TTL)
 
 
@@ -295,6 +322,15 @@ def _answer(asks: list[R.Ask], ctx: Ctx) -> tuple[MP.Program, list[Said]] | None
             hits = [o for o in opts if _names_option(t, o)]
             if len(hits) == 1:
                 chosen = hits[0].get("ask")
+        song = c.get("song") or {}
+        if chosen is None and song.get("title") and first.op == R.NOT_MINE:
+            # "Harbor Lights" to "Night Drive by Lumen Row or by Pine Harbor?": that
+            # song, by the artist named, looked for afresh
+            who = _ANSWER_ARTIST_LEAD.sub("", t).strip()
+            if who and len(who.split()) <= 5:
+                chosen = R.Ask(R.ONE_SHOT, kind=R.SONG, title=song["title"], artist=who,
+                               provider=song.get("provider"), version=song.get("version"),
+                               explicit_next=True, text=ctx.text).to_dict()
     if chosen is None:
         if first.op == R.YES:
             return ctx.prog, [Said(c.get("question") or "Sorry, which one?", True)]
@@ -316,6 +352,12 @@ def answers_clarify(prog: MP.Program | None, text: str) -> bool:
     t = SR.norm(text)
     return sum(1 for o in c.get("options") or [] if _names_option(t, o)) == 1
 
+
+#: What may come before an artist named in answer to "who sings the one you
+#: want?" ("the one by Harbor Lights", "it's Harbor Lights", "I mean Harbor Lights").
+_ANSWER_ARTIST_LEAD = re.compile(
+    r"^(?:(?:no|nope|i mean|i meant|it s|its|it is|the one|one|the|a|version|"
+    r"original|sung|by|from|please|i want|i d like|the version)\b\s*)+")
 
 #: Words an answer may carry besides the option itself ("the Beatles,
 #: please", "I mean Johnny Marr", "just one song").
@@ -343,10 +385,13 @@ def _names_option(t: str, opt: dict[str, Any]) -> bool:
     return False
 
 
-def _clarify_options(ctx: Ctx, question: str, options: list[dict[str, Any]]
-                     ) -> tuple[MP.Program, Said]:
+def _clarify_options(ctx: Ctx, question: str, options: list[dict[str, Any]], *,
+                     song: dict[str, Any] | None = None) -> tuple[MP.Program, Said]:
     c = {"kind": "options", "question": question, "options": options,
          "at": MP._iso(ctx.now)}
+    if song:
+        # "which artist's?": an answer naming another artist is that song by them
+        c["song"] = {k: v for k, v in song.items() if v}
     return ctx.prog.with_clarify(c), Said(question, True, "clarify")
 
 
@@ -428,7 +473,35 @@ def _pool(subject: dict[str, Any], ctx: Ctx, prog: MP.Program | None = None
 
 
 def _dynamic(ctx: Ctx) -> bool:
-    return ctx.queue.get("is_dynamic") is True
+    """A dynamic queue (a Pandora station, an Endless Mix) that would rebuild
+    itself around a song sent next: MA before 2.11. From 2.11.0rc3 MA keeps
+    every finite item sent next (the V1 rule, Lab 12-06), so nothing is
+    refused for it."""
+    if ctx.queue.get("is_dynamic") is not True:
+        return False
+    try:
+        import provider_music as PM
+        return not PM.finite_next_kept_on_dynamic()
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _dynamic_name(item: Any) -> str:
+    """What the listener is on: "a Pandora station", or "an Endless Mix"
+    (P1: a Pandora station is not an Endless Mix)."""
+    try:
+        import provider_music as PM
+        dom = PM.domain_of(item) if item else None
+        if dom:
+            return f"a {PM.display(dom)} station"
+    except Exception:  # noqa: BLE001
+        pass
+    return "an Endless Mix"
+
+
+def _dynamic_line(item: Any, what: str) -> str:
+    return (f"You're on {_dynamic_name(item)}, which rebuilds itself around anything I "
+            f"add on this Music Assistant version, so I can't {what} there.")
 
 
 # --- preferences ----------------------------------------------------------------------------
@@ -439,8 +512,8 @@ def _set(ask: R.Ask, ctx: Ctx) -> tuple[MP.Program, Said]:
         return kept or ctx.prog, said
     name = subj["label"]
     if _dynamic(ctx):
-        return ctx.prog, Said(f"You're on an Endless Mix, which rebuilds itself around anything "
-                              f"I add, so I can't mix {name} in there.", False, "dynamic_queue")
+        return ctx.prog, Said(_dynamic_line(ctx.queue.get("current_item"), f"mix {name} in"),
+                              False, "dynamic_queue")
     entries = _pool(subj, ctx)
     theme = subj.get("kind") == MS.THEME
     n = len(entries)
@@ -453,7 +526,7 @@ def _set(ask: R.Ask, ctx: Ctx) -> tuple[MP.Program, Said]:
                 # Owner, 11-18: "all Christmas music" is Christmas in every
                 # eligible slot, no question; the limit said plainly
                 prog, said = _put_add(ctx, subj, mode=MP.EVERY, every=1, level=None,
-                                      ttl=_ttl(ask), text=ask.text, pool_n=n)
+                                      ttl=_ttl(ask, ctx), text=ask.text, pool_n=n)
                 if said.ok:
                     said = replace(said, reply=said.reply + (
                         f" I've only got {n} {MS.mass(subj)} song{'s' if n != 1 else ''}, so once "
@@ -474,7 +547,7 @@ def _set(ask: R.Ask, ctx: Ctx) -> tuple[MP.Program, Said]:
             return ctx.prog, _small(subj, n, every=None)
     mode = MP.EVERY if ask.every else MP.SHARE
     return _put_add(ctx, subj, mode=mode, every=ask.every, level=None if ask.every
-                    else (ask.level or MP.NORMAL), ttl=_ttl(ask), text=ask.text, pool_n=n)
+                    else (ask.level or MP.NORMAL), ttl=_ttl(ask, ctx), text=ask.text, pool_n=n)
 
 
 def _put_add(ctx: Ctx, subj: dict[str, Any], *, mode: str, every: int | None,
@@ -488,11 +561,15 @@ def _put_add(ctx: Ctx, subj: dict[str, Any], *, mode: str, every: int | None,
         created = MP._iso(ctx.now)
         inserted: tuple = ()
         count = 0
+        # a NEW request: the DJ may say so when its first song comes on
+        ack = request_hosting.ack_due()
     else:
+        # the same request, adjusted: its acknowledgment is unchanged
         pid, created, inserted, count = old.id, old.created_at, old.inserted, old.count
+        ack = old.ack
     new = MP.Pref(id=pid, subject=subj, mode=mode, every=every, level=level,
                   created_at=created, expires_at=MP._iso(ctx.now + ttl),
-                  origin_text=text[:200], inserted=inserted, count=count)
+                  origin_text=text[:200], inserted=inserted, count=count, ack=ack)
     others = [p for p in prog.adds if p.key != new.key]
     set_aside: list[MP.Pref] = []
     if new.only:
@@ -654,7 +731,7 @@ def _step(p: MP.Pref, direction: int, ask: R.Ask, ctx: Ctx) -> tuple[MP.Program,
             return _drop(p, ctx, _v(ctx.text, f"Okay, I'll stop working {name} in.",
                                     f"Got it, I'll leave {name} alone from here."))
         return _put_add(ctx, p.subject, mode=MP.SHARE, every=None, level=MP.LEVELS[i],
-                        ttl=_ttl(ask), text=ask.text, pool_n=None)
+                        ttl=_ttl(ask, ctx), text=ask.text, pool_n=None)
     every = p.every - direction * steps
     if p.only and direction < 0:
         every = 2
@@ -666,7 +743,7 @@ def _step(p: MP.Pref, direction: int, ask: R.Ask, ctx: Ctx) -> tuple[MP.Program,
                               False, "at_most")
     if every > MD.EVERY_MAX:
         return _drop(p, ctx, f"Okay, no more {MS.mass(p.subject)} from me.")
-    return _put_add(ctx, p.subject, mode=MP.EVERY, every=every, level=None, ttl=_ttl(ask),
+    return _put_add(ctx, p.subject, mode=MP.EVERY, every=every, level=None, ttl=_ttl(ask, ctx),
                     text=ask.text, pool_n=None)
 
 
@@ -739,7 +816,7 @@ def _avoid(subj: dict[str, Any], ask: R.Ask, ctx: Ctx, *, less: bool
                           f"normal” to start fresh.", False, "too_many_avoids")
     prog, pid = prog.next_id("p")
     a = MP.Pref(id=pid, subject=subj, mode=MP.AVOID, created_at=MP._iso(ctx.now),
-                expires_at=MP._iso(ctx.now + _ttl(ask)), origin_text=ask.text[:200])
+                expires_at=MP._iso(ctx.now + _ttl(ask, ctx)), origin_text=ask.text[:200])
     if prog.session_id is None:
         prog = replace(prog, session_id=ctx.session_id)
     prog = prog.put_pref(a).with_focus(pid, ctx.now).with_clarify(None)
@@ -748,7 +825,7 @@ def _avoid(subj: dict[str, Any], ask: R.Ask, ctx: Ctx, *, less: bool
         # an explicit "no more Pearl Jam" covers the Pearl Jam songs the
         # listener asked for that are not in the queue yet
         is_member = MS.member_fn(subj, ctx.catalog())
-        for r in list(prog.requests):
+        for r in _theirs(prog):
             if is_member({"uri": r.uri, "artist": r.artist}):
                 if r.state == MP.WAITING:
                     prog = prog.drop_request(r.id)
@@ -767,6 +844,12 @@ def _avoid(subj: dict[str, Any], ask: R.Ask, ctx: Ctx, *, less: bool
     if queued:
         line += (f" {MP._join([_q(r.title) for r in queued])} is already in the queue, so it'll "
                  f"still play.")
+    if subj.get("kind") == MS.ARTIST:
+        # the calendar's one-shot by this artist is not the keep-out's to drop
+        member = MS.member_fn(subj, ctx.catalog())
+        sched = [r for r in _scheduled(prog) if member({"uri": r.uri, "artist": r.artist})]
+        if sched:
+            line += " " + _scheduled_note(sched)
     cat = ctx.catalog()
     for p in prog.adds:
         if p.subject.get("kind") == MS.ARTIST:
@@ -794,8 +877,8 @@ def _adjust(ask: R.Ask, ctx: Ctx) -> tuple[MP.Program, Said]:
         target = prog.pref(focus)
         if target is None:
             cands = list(prog.prefs)
-            if not cands and len(prog.requests) == 1:
-                return _cancel_request(None, ctx, target=prog.requests[0])
+            if not cands and len(_theirs(prog)) == 1:
+                return _cancel_request(None, ctx, target=_theirs(prog)[0])
             target = cands[0] if len(cands) == 1 else None
             if not cands:
                 return prog, Said(_REFUSALS["nothing_to_cancel"], False, "nothing_to_cancel")
@@ -841,7 +924,7 @@ def _extend(ask: R.Ask, ctx: Ctx) -> tuple[MP.Program, Said]:
         targets = list(prog.prefs)
     if not targets:
         return prog, Said(_REFUSALS["nothing_to_change"], False, "nothing_to_change")
-    until = MP._iso(ctx.now + _ttl(ask))
+    until = MP._iso(ctx.now + _ttl(ask, ctx))
     for p in targets:
         prog = prog.put_pref(replace(p, expires_at=until))
     names = MP._join([MP.describe(p) for p in targets])
@@ -850,7 +933,7 @@ def _extend(ask: R.Ask, ctx: Ctx) -> tuple[MP.Program, Said]:
 
 def _cancel_all(ask: R.Ask, ctx: Ctx) -> tuple[MP.Program, Said]:
     prog = ctx.prog
-    reqs = list(prog.requests)
+    reqs = _theirs(prog)
     if not prog.prefs and not (ask.everything and reqs):
         if reqs:
             return prog, Said("There's no mix running. " + _requests_note(reqs), True)
@@ -863,7 +946,10 @@ def _cancel_all(ask: R.Ask, ctx: Ctx) -> tuple[MP.Program, Said]:
         line += " One song I already lined up may still play."
     if ask.everything:
         still = [r for r in reqs if r.state != MP.WAITING]
-        prog = replace(prog, requests=tuple(still))
+        # a scheduled one-shot is the Programming Calendar's, not the
+        # listener's: it stays exactly as it is (PC-ACC-59, N6 section 2)
+        prog = replace(prog, requests=tuple(r for r in prog.requests
+                                            if r in still or r not in reqs))
         dropped = [r for r in reqs if r.state == MP.WAITING]
         if dropped:
             line += f" I've dropped {MP._join([_q(r.title) for r in dropped])} too."
@@ -873,6 +959,30 @@ def _cancel_all(ask: R.Ask, ctx: Ctx) -> tuple[MP.Program, Said]:
     elif reqs:
         line += " " + _requests_note(reqs)
     return prog, Said(line, True)
+
+
+def _theirs(prog: MP.Program) -> list[MP.Request]:
+    """The listener's OWN requests. A Programming Calendar one-shot projected
+    for its window (origin_kind scheduled_request) is the calendar's: the
+    conversation never cancels, counts or offers it back as "your request"
+    (N6 section 2, PC-ACC-62) -- it is cancelled through the calendar's own
+    intent ("cancel the scheduled song", "cancel the 3 o'clock song"), so the
+    calendar's ledger and the program always agree."""
+    return [r for r in prog.requests
+            if getattr(r, "origin_kind", MP.LISTENER_REQUEST) == MP.LISTENER_REQUEST]
+
+
+def _scheduled(prog: MP.Program) -> list[MP.Request]:
+    return [r for r in prog.requests
+            if getattr(r, "origin_kind", None) == MP.SCHEDULED_REQUEST]
+
+
+def _scheduled_note(reqs: list[MP.Request]) -> str:
+    names = MP._join([_q(r.title) for r in reqs])
+    one = len(reqs) == 1
+    return (f"{names} {'is' if one else 'are'} on the schedule, so {'it' if one else 'they'}'ll "
+            f"still play; say “cancel the scheduled song” if you don't want "
+            f"{'it' if one else 'them'}.")
 
 
 def _requests_note(reqs: list[MP.Request]) -> str:
@@ -943,9 +1053,9 @@ def _request_named(words: str | None, prog: MP.Program, *, strict: bool = False
     unless `strict`, also a title the words are part of ("never mind the
     Jeremy one")."""
     w = SR.norm(words or "")
-    if not w or not prog.requests:
+    if not w or not _theirs(prog):
         return None
-    hits = [r for r in prog.requests
+    hits = [r for r in _theirs(prog)
             if w == SR.norm(r.title) or w == SR.norm(f"{r.title} by {r.artist}")
             or (not strict and len(w) >= 4 and re.search(rf"\b{re.escape(w)}\b",
                                                         SR.norm(r.title)))]
@@ -955,23 +1065,32 @@ def _request_named(words: str | None, prog: MP.Program, *, strict: bool = False
 def _cancel_request(words: str | None, ctx: Ctx, target: MP.Request | None = None
                     ) -> tuple[MP.Program, Said]:
     prog = ctx.prog
+    mine = _theirs(prog)
     r = target or _request_named(words, prog)
     if r is None and not words:
         focus = prog.request((prog.focus or {}).get("ref"))
-        r = focus or (prog.requests[0] if len(prog.requests) == 1 else None)
-        if r is None and len(prog.requests) > 1:
+        if focus is not None and focus not in mine:
+            focus = None
+        r = focus or (mine[0] if len(mine) == 1 else None)
+        if r is None and len(mine) > 1:
             opts = [{"label": x.title, "aliases": [x.artist],
                      "ask": R.Ask(R.CANCEL_REQUEST, subject=x.title).to_dict()}
-                    for x in prog.requests]
+                    for x in mine]
             return _clarify_options(ctx, "Which one: " + " or ".join(_q(x.title) for x in
-                                                                     prog.requests) + "?", opts)
+                                                                     mine) + "?", opts)
     if r is None:
-        if not prog.requests:
-            return prog, Said("You don't have any requests lined up.", False, "no_request")
+        sched = _scheduled(prog)
+        if not mine:
+            line = "You don't have any requests lined up."
+            if sched:
+                line += " " + _scheduled_note(sched)
+            return prog, Said(line, False, "no_request")
         return prog, Said("I don't have that one lined up.", False, "no_request")
     if r.state != MP.WAITING:
-        return prog, Said(f"{_q(r.title)} is already in the queue, and I don't pull songs back "
-                          f"out, so it'll still play.", False, "already_queued")
+        if r.queue_item_id:
+            return prog, Said("", True, "remove", remove=r.id)
+        return prog, Said(f"{_q(r.title)} is already in the queue, so it'll still play.",
+                          False, "already_queued")
     prog = prog.drop_request(r.id).with_focus(None, ctx.now)
     return prog, Said(_v(ctx.text, f"Okay, I've dropped {_q(r.title)}.",
                          f"No problem, {_q(r.title)} is off the list."), True)
@@ -987,20 +1106,49 @@ def _one_shot(ask: R.Ask, ctx: Ctx) -> tuple[MP.Program, Said]:
         track = ask.resolved
     elif ask.kind == R.TITLE_OR_ANY:
         return _title_or_any(ask, ctx)
+    elif ask.kind == R.SONG and ask.provider:
+        # "Play Night Drive on Pandora": that service's catalogue only
+        found = _on_demand(ask, ctx, ask.title or "")
+        if found is None:
+            return ctx.prog, Said(_not_connected(ask.provider), False, "service_not_connected")
+        track, said, kept = found
+        if track is None:
+            return kept or ctx.prog, said
     elif ask.kind == R.SONG:
-        res = RR.resolve_local(ask.artist, ask.title, tracks=cat.tracks)
+        res = None
+        if ask.version:
+            # "Zombie (Live)" in the library: the recording asked for, by
+            # its own title or version (Lab 12-07 D2b)
+            res = RR.resolve_local(ask.artist, f"{ask.title} {ask.version}", tracks=cat.tracks)
+            if res["status"] not in (RR.LOCAL_HIT, RR.AMBIGUOUS):
+                res = None
+        if res is None:
+            res = RR.resolve_local(ask.artist, ask.title, tracks=cat.tracks)
         track, said, kept = _song_choice(res, ask, ctx)
         if track is None:
             return kept or ctx.prog, said
     elif ask.kind == R.EITHER and not ask.resolved:
         res = RR.resolve_local(None, ask.subject, tracks=cat.tracks)
         if res["status"] in (RR.LOCAL_HIT, RR.AMBIGUOUS):
-            if not ask.explicit_next:
-                # "Play Even Flow": ordinary playback, the panel's own song flow
+            if not ask.explicit_next and RR.named_artist(ask.subject, cat.tracks):
+                # a band with a song of its own name ("Play Salt Road", by Salt Road):
+                # the artist, the panel's own station flow
                 return ctx.prog, Said("", False, "not_a_mix_request", handled=False)
+            # "Play Paper Moons": one song next, through this door, so a break
+            # or the news never turns it away
             track, said, kept = _song_choice(res, ask, ctx)
             if track is None:
                 return kept or ctx.prog, said
+        elif _unknown_here(ask.subject or "", cat):
+            # "Play Night Drive": nothing in the library is called that -- no
+            # song, artist, genre or era -- so the music services are asked
+            # for the song before the words are handed back
+            found = _on_demand(replace(ask, kind=R.SONG, title=ask.subject), ctx,
+                               ask.subject or "", quiet_none=not ask.explicit_next)
+            if found is not None:
+                track, said, kept = found
+                if track is None:
+                    return kept or ctx.prog, said
     if track is None:
         if _bare(ask) and not _category(ask.subject or "", cat):
             # "Play the Beatles", or a name the library does not know: the
@@ -1028,7 +1176,9 @@ def _one_shot(ask: R.Ask, ctx: Ctx) -> tuple[MP.Program, Said]:
             entries = _pool(subj, ctx)
         recent = [t.get("uri") for t in ctx.history()[-60:]] + [
             r.uri for r in ctx.prog.requests]
-        track = MP.pick_any(entries, recent_uris=recent, salt=f"{ctx.text}|{ctx.now}")
+        import mix_executor as MX
+        track = MP.pick_any(entries, recent_uris=recent, salt=f"{ctx.text}|{ctx.now}",
+                            last_heard=ctx.heard(), exclude=MX._disliked(entries))
         if track is None:
             name = MS.mass(subj)
             return ctx.prog, Said((f"I've played all the {name} I have lately, so I'll give it "
@@ -1082,10 +1232,21 @@ def _song_choice(res: dict[str, Any], ask: R.Ask, ctx: Ctx):
         if cands:
             # the same song on two albums, or a live and a studio take: the
             # ordinary recording, as a station would pick it
-            cands.sort(key=lambda c: (SR.is_alternate_version(c.get("version")),
+            # -- unless the listener asked for a version by name
+            want = (ask.version or "").lower()
+
+            def _is_wanted(c: dict[str, Any]) -> bool:
+                return bool(want) and want in " ".join(
+                    str(c.get(k) or "") for k in ("title", "version", "album")).lower()
+            cands.sort(key=lambda c: (not _is_wanted(c),
+                                      SR.is_alternate_version(c.get("version")),
                                       str(c.get("uri"))))
             return cands[0], None, None
     title = ask.title or ask.subject or "that"
+    if ask.title:
+        found = _on_demand(ask, ctx, ask.title)
+        if found is not None:
+            return found
     if ask.artist:
         res2 = _MS.resolve(ask.artist, ctx.catalog())
         if res2.status == _MS.OK and res2.subject.get("kind") == _MS.ARTIST:
@@ -1106,11 +1267,25 @@ def _new_request(ctx: Ctx, track: dict[str, Any], *, kind: str,
     prog = ctx.prog
     t = {"title": track.get("title") or "that song", "artist": track.get("artist") or ""}
     if _dynamic(ctx):
-        return prog, Said("You're on an Endless Mix, which reshuffles anything I add, so I "
-                          "can't line a song up there.", False, "dynamic_queue")
+        return prog, Said(_dynamic_line(ctx.queue.get("current_item"), "line a song up"),
+                          False, "dynamic_queue")
     if any(r.uri == track["uri"] for r in prog.requests):
         return prog, Said(f"{_q(t['title'])} is already lined up.", True, "duplicate")
-    if len(prog.requests) >= MP.MAX_REQUESTS:
+    if kind == MP.REQ_SONG:
+        cur = (ctx.queue.get("current_item") or {}) if isinstance(ctx.queue, dict) else {}
+        if same_song(cur, track):
+            return prog, Said(f"{_q(t['title'])} is playing right now.", True, "playing_now")
+        try:
+            # the very next song is the executor's own case (request_already_next:
+            # the request is bound to it and the DJ still says it was asked for)
+            ahead = next((n for n, i in enumerate(ctx.upcoming() or [], start=1)
+                          if n > 1 and same_song(i, track)), None)
+        except Exception:  # noqa: BLE001 - unread: the request goes ahead
+            ahead = None
+        if ahead:
+            return prog, Said(f"{_q(t['title'])} is already coming up, {ahead} songs from "
+                              f"now.", True, "coming_up")
+    if len(_theirs(prog)) >= MP.MAX_REQUESTS:
         return prog, Said(f"I've already got {MP.MAX_REQUESTS} requests lined up. Let those "
                           f"play first.", False, "too_many_requests")
     prior = tuple(str(h.get("queue_item_id")) for h in ctx.history()
@@ -1123,11 +1298,212 @@ def _new_request(ctx: Ctx, track: dict[str, Any], *, kind: str,
                    created_at=MP._iso(ctx.now),
                    expires_at=MP._iso(ctx.now + MP.REQUEST_TTL),
                    session_id=ctx.session_id, subject=subject, prior_qids=prior,
-                   origin_text=text[:200])
+                   origin_text=text[:200], ack=request_hosting.ack_due())
     if prog.session_id is None:
         prog = replace(prog, session_id=ctx.session_id)
     prog = prog.put_request(r).with_focus(rid, ctx.now).with_clarify(None)
     return prog, Said("", True, None, attempt=rid)
+
+
+def same_song(item: Any, track: dict[str, Any]) -> bool:
+    """Is this queue item (MA's, or ma_queue's brief of one) the requested
+    recording? The same uri, or the same title by the same artist (the
+    library's copy and a service's are one song to a listener). A brief
+    names it "Artist - Title" only."""
+    if not isinstance(item, dict) or not track:
+        return False
+    import mix_executor as MX
+    import provider_music as PM
+    t = MX.as_track(item) or {}
+    if t.get("uri") and t["uri"] == track.get("uri"):
+        return True
+    want_t, want_a = PM._norm(track.get("title")), PM._norm(track.get("artist"))
+    if not (want_t and want_a):
+        return False
+    if t.get("artist") and t.get("title") and t["title"] != item.get("name"):
+        return PM._norm(t["title"]) == want_t and PM._norm(t["artist"]) == want_a
+    name = str(item.get("name") or t.get("title") or "")
+    if " - " not in name:
+        return False
+    a, _sep, title = name.partition(" - ")
+    return PM._norm(title) == want_t and PM._norm(a) == want_a
+
+
+def _evidence(ctx: Ctx) -> Callable[[dict[str, Any]], int]:
+    """The household's own word on a service recording, for ordering "which
+    one?" (provider_music._by_artist): played here before (+2), rated up
+    (+2), rated down (-3). Read once, lazily; unreadable is no evidence."""
+    cache: list[tuple[dict[str, str], set[tuple[str, str]], dict[str, dict[str, int]]]] = []
+
+    def load():
+        if not cache:
+            import provider_music as PM
+            try:
+                heard = ctx.heard() or {}
+            except Exception:  # noqa: BLE001
+                heard = {}
+            played: set[tuple[str, str]] = set()
+            try:
+                for h in ctx.history() or []:
+                    if isinstance(h, dict):
+                        played.add((PM._norm(h.get("artist")), PM._norm(h.get("title"))))
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                import track_ratings
+                idx = track_ratings.index()
+            except Exception:  # noqa: BLE001
+                idx = {"by_uri": {}, "by_key": {}}
+            cache.append((heard, played, idx))
+        return cache[0]
+
+    def favor(t: dict[str, Any]) -> int:
+        import provider_music as PM
+        heard, played, idx = load()
+        arts = [a.get("name") for a in t.get("artists") or [] if isinstance(a, dict)]
+        artist, title = (arts[0] if arts else ""), t.get("name")
+        score = 2 if (t.get("uri") in heard or (PM._norm(artist), PM._norm(title)) in played) else 0
+        try:
+            import track_ratings
+            r = track_ratings.rating_for({"uri": t.get("uri"), "artist": artist, "title": title},
+                                         idx)
+        except Exception:  # noqa: BLE001
+            r = 0
+        return score + (2 if r > 0 else -3 if r < 0 else 0)
+    return favor
+
+
+def _service_of(uri: str) -> str | None:
+    """"Pandora" for a song a connected service plays on demand, else None."""
+    try:
+        import provider_music as PM
+        dom = PM.domain_of(uri)
+        return PM.display(dom) if dom else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _not_connected(domain: str) -> str:
+    try:
+        import provider_music as PM
+        name = PM.display(domain)
+    except Exception:  # noqa: BLE001
+        name = str(domain or "That service").title()
+    return f"{name} isn't connected in Music Assistant, so I can't play from it."
+
+
+def _unknown_here(words: str, cat: MS.Catalog) -> bool:
+    """Do these words name nothing in the library -- no artist (exact, by
+    its letters, or part of one name), no genre, era or theme, nothing it
+    would ask about? Only then is a music service asked for a song by that
+    name: "Play the Beatles" stays the artist, "play 90s rock" the category."""
+    if not words.strip():
+        return False
+    try:
+        return MS.resolve(words, cat).status == MS.UNKNOWN
+    except Exception:  # noqa: BLE001 - unreadable: today's answer stands
+        return False
+
+
+def _known_artists(ctx: Ctx) -> frozenset[str]:
+    try:
+        return frozenset(ctx.catalog().artists())
+    except Exception:  # noqa: BLE001
+        return frozenset()
+
+
+def _on_demand(ask: R.Ask, ctx: Ctx, title: str, *, quiet_none: bool = False):
+    """A song the library lacks, from a connected service whose plan allows
+    on-demand play (PR1/PR2, MA 2.11 or later). (track, None, None) |
+    (None, Said, program) | None when no service is connected (today's
+    answer stands), or -- with `quiet_none` -- when the service has no such
+    song either (the words are handed back). `ask.provider`: only that
+    service, and the answers name no library."""
+    try:
+        import provider_music as PM
+        if not [i for i in PM.instances() if not ask.provider or i["domain"] == ask.provider]:
+            return None
+        said_text = (ask.text or "").lower()
+        prefer = ask.version or next((w for w in PM.ASKABLE
+                                      if re.search(rf"\b{re.escape(w)}\b", said_text)
+                                      and not re.search(rf"\b{re.escape(w)}\b", title.lower())),
+                                     None)
+        r = PM.find_track(ask.artist, title, prefer=prefer, domain=ask.provider,
+                          known=_known_artists(ctx) if not ask.artist else frozenset(),
+                          favor=_evidence(ctx) if not ask.artist else None)
+    except Exception:  # noqa: BLE001 - a service problem never breaks a request
+        logger.warning("on-demand lookup failed", exc_info=True)
+        return None
+    st = r.get("status")
+    by = f" by {ask.artist}" if ask.artist else ""
+    bare_title = title
+    if ask.version:
+        title = f"the {ask.version} version of {_q(title)}"
+    else:
+        title = _q(title)
+    if st == "found":
+        return r["track"], None, None
+    if st == "choose" and r.get("by") == "artist":
+        # "Night Drive": Marlow Bay's or Copper Tide's? Each option is that
+        # artist's recording; any other artist named in the answer is
+        # looked for afresh (_answer: "song" below)
+        opts = [{"label": t.get("artist") or t["title"],
+                 "aliases": [t.get("album") or ""],
+                 "ask": R.Ask(R.ONE_SHOT, kind=R.SONG, resolved=t,
+                              explicit_next=True, text=ask.text).to_dict()}
+                for t in r["options"][:2]]
+        names = [o["label"] for o in opts]
+        song = _q(re.sub(r"\s*[\(\[].*?[\)\]]", "", r["options"][0]["title"]).strip()
+                  or bare_title)
+        # a voice hears a short question, answered by just the name (the
+        # integration listens for these options on that conversation);
+        # it ends on "?", which keeps that answer window open
+        q = (f"{song} by {names[0]}, or by {names[1]}?" if ctx.voice else
+             f"{r.get('service')} has {song} by {names[0]} and by {names[1]}. "
+             f"Which one, or who sings the one you want?")
+        prog, said = _clarify_options(
+            ctx, q, opts,
+            song={"title": bare_title, "provider": ask.provider, "version": ask.version})
+        return None, said, prog
+    if st == "choose":
+        a, b = r["options"][:2]
+
+        def _alt(t: dict[str, Any]) -> bool:
+            return bool(SR.is_alternate_version(t.get("version"))
+                        or "live" in (t.get("album") or "").lower())
+        opts = []
+        for t in (a, b):
+            aliases = [t.get("album") or "", "live" if _alt(t) else "studio"] + \
+                ([t["label"]] if t.get("label") else [])
+            opts.append({"label": t.get("album") or t["title"], "aliases": aliases,
+                         "ask": R.Ask(R.ONE_SHOT, kind=R.SONG, resolved=t,
+                                      explicit_next=True, text=ask.text).to_dict()})
+        def _where(t: dict[str, Any]) -> str:
+            lab = t.get("label") or ""
+            return f"“{t.get('album')}”" + (f" ({lab})" if lab else "")
+        song = _q(re.sub(r"\s*[\(\[].*?[\)\]]", "", a["title"]).strip() or a["title"])
+        prog, said = _clarify_options(
+            ctx, f"{r.get('service')} has {song}{by} on {_where(a)} "
+                 f"and on {_where(b)}. Which one?", opts)
+        return None, said, prog
+    if st == "unavailable":
+        why = ("this Music Assistant version can't line it up"
+               if r.get("why") == "ma_version" else
+               f"your {r.get('service')} account doesn't let me play songs on request")
+        if ask.provider:
+            return None, Said(f"I can't line up {title}{by}: {why}.", False,
+                              "exact_provider_play_unavailable"), None
+        return None, Said(f"I don't see {title}{by} in your library, and {why}.", False,
+                          "exact_provider_play_unavailable"), None
+    if st == "none":
+        if ask.provider:
+            return None, Said(f"I don't see {title}{by} on {r.get('service')}.", False,
+                              "song_not_found"), None
+        if quiet_none:
+            return None
+        return None, Said(f"I don't see {title}{by} in your library or on "
+                          f"{r.get('service')}.", False, "song_not_found"), None
+    return None
 
 
 def say_request(r: MP.Request, outcome: dict[str, Any], prog: MP.Program, text: str = ""
@@ -1136,6 +1512,17 @@ def say_request(r: MP.Request, outcome: dict[str, Any], prog: MP.Program, text: 
     song = _song(r)
     picked = r.kind != MP.REQ_SONG
     action, reason = outcome.get("action"), outcome.get("reason")
+    svc = _service_of(r.uri)
+    if action == "inserted" and svc and not picked:
+        return Said(f"Up next from {svc}: {song}.", True)
+    if reason == "insert_failed" and svc:
+        try:
+            import provider_music as PM
+            PM.refused_on_demand(r.uri)       # PR6: ask the account again next time
+        except Exception:  # noqa: BLE001
+            pass
+        return Said(f"{svc} didn't play {song} for me; it may not be available on this "
+                    f"account right now.", False, "provider_refused")
     if action == "inserted":
         if picked:
             return Said(_v(text, f"How about {song}? It's up next.",
@@ -1148,8 +1535,9 @@ def say_request(r: MP.Request, outcome: dict[str, Any], prog: MP.Program, text: 
     if reason in ("player_paused", "nothing_playing", "dynamic_queue"):
         return Said({"player_paused": "You're paused right now. Press play and ask me again.",
                      "nothing_playing": "Nothing is playing for me to line that up on right now.",
-                     "dynamic_queue": "You're on an Endless Mix, which reshuffles anything I "
-                                      "add, so I can't line a song up there."}[reason],
+                     "dynamic_queue": _dynamic_line(
+                         {"uri": "pandora://"} if outcome.get("detail") == "pandora" else None,
+                         "line a song up")}[reason],
                     False, reason)
     if reason == "request_already_next":
         return Said(f"{song} is already up next.", True, reason)
@@ -1205,6 +1593,8 @@ def status_line(prog: MP.Program, now: datetime) -> str:
         where = ("in the queue" if r.state != MP.WAITING else
                  {"news": "lined up for after the news", "break": "lined up for after the break",
                   }.get(r.why_waiting or "", "lined up for the next song change"))
+        if getattr(r, "origin_kind", None) == MP.SCHEDULED_REQUEST:
+            where = "on the schedule, " + where
         parts.append(f"{_song(r)} is {where}.")
     return " ".join(parts)
 

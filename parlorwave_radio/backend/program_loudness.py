@@ -1,9 +1,11 @@
 """Loudness levelling for program audio that Music Assistant plays as a
-SOUND EFFECT (the prototype, playback.program_audio_as_sound_effect).
+SOUND EFFECT (playback.program_audio_as_sound_effect, on by default since
+Owner D1, 2026-12-06), and for an ANNOUNCE NOW clip (announce_now._level),
+which Music Assistant plays without levelling it at all.
 
 WHY. Music Assistant normalises a TRACK toward its loudness target (observed
 in testing: -14 LUFS) but turns normalisation off for a sound effect (MA 2.10.6
-helpers/audio.py:861). With the prototype on and no levelling, DJ breaks
+helpers/audio.py:861). With the setting on and no levelling, DJ breaks
 come out a few LU quieter than the music, sometimes much more, and news
 bulletins quieter still. So, for its own sound effects, the station does what MA
 does for a track: it measures each clip and applies one gain toward the same

@@ -1,6 +1,6 @@
 # Getting help with ParlorWave Radio
 
-ParlorWave Radio is an Alpha (`0.1.0-alpha.6`). Bug reports are wanted, and these
+ParlorWave Radio is an Alpha (`0.7.0`). Bug reports are wanted, and these
 three steps answer most questions before anyone has to ask.
 
 ## 1. Look at Settings first

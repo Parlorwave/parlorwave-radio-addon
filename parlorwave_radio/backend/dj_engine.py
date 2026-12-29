@@ -698,6 +698,8 @@ def _transition(token: str, from_states: tuple[str, ...], to_state: str,
         _note_completed(token, now, db_path)
     if won and to_state in TERMINAL_STATES:
         _story_lifecycle(token, to_state, now, db_path)
+    if won and to_state == STATE_COMPLETED:
+        _request_ack_lifecycle(token, now, db_path)
     return won
 
 
@@ -1164,8 +1166,8 @@ def plan_break(queue_id: str, session: dict[str, Any],
         anchor_dt = datetime.fromisoformat(anchor) if anchor else now_dt
     except (TypeError, ValueError):
         anchor_dt = now_dt
-    target_dt = service_clock.legacy_shift(
-        anchor_dt, timedelta(minutes=cadence_minutes()))
+    target_dt = _sign_on_target(service_clock.legacy_shift(
+        anchor_dt, timedelta(minutes=cadence_minutes())), now_dt, db_path)
     token = _secrets.token_hex(16)
     tel: dict[str, Any] = {"intent_created": _iso(now_dt)}
     c = _connect(db_path)
@@ -1237,21 +1239,70 @@ def next_ordinary_opportunity(queue_id: str, session: dict[str, Any],
                                last_air_anchor(queue_id, db_path)]),
                  default=None)
     anchor_dt = datetime.fromisoformat(anchor) if anchor else now_dt
-    target = service_clock.legacy_shift(
-        anchor_dt, timedelta(minutes=cadence_minutes()))
+    target = _sign_on_target(service_clock.legacy_shift(
+        anchor_dt, timedelta(minutes=cadence_minutes())), now_dt, db_path)
     return max(target, now_dt)
+
+
+def _sign_on_holds(context: dict[str, Any]) -> bool:
+    """Does this break carry welcome-back material (station_sign_on.holds)?"""
+    try:
+        import station_sign_on
+        return station_sign_on.holds(context)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+#: Why the built-in host wrote a manual Talk Now on an install that has a
+#: writing model: a welcome back was open and no planner could take the
+#: break (the planner kill switch, an injected writer). The free-text
+#: writer's prompt has no welcome in it.
+MANUAL_WELCOME_REASON = "manual_welcome_no_planner"
+#: ... and why it wrote one the planner was asked for and declined: a
+#: manual break is never silent (the listener asked for it).
+MANUAL_WELCOME_DECLINED = "manual_welcome_planner_declined"
+
+
+def _open_sign_on(now_dt: datetime, db_path=None) -> dict[str, Any] | None:
+    """The open welcome-back session (station_sign_on.current), or None.
+    Never raises."""
+    try:
+        import station_sign_on
+        return station_sign_on.current(now_dt, db_path)
+    except Exception:  # noqa: BLE001
+        logger.warning("station sign-on read failed (ordinary break)",
+                       exc_info=True)
+        return None
+
+
+def _sign_on_target(target: datetime, now_dt: datetime, db_path=None) -> datetime:
+    """Station Sign-On: the FIRST welcome-back break is due at the first
+    boundary after playback resumed (when the sign-on opened), not a cadence
+    later. Every other target is the ordinary cadence, unchanged."""
+    try:
+        import station_sign_on
+        first = station_sign_on.first_target(now_dt, db_path)
+    except Exception:  # noqa: BLE001 - unreadable: ordinary cadence
+        first = None
+    return first if first is not None and first < target else target
 
 
 _SENTENCE_RE = re.compile(r"[^.!?]+[.!?]*(?:\s+|$)")
 
 
 def weave_announcement(spoken: str, message: str,
-                       context: dict[str, Any] | None) -> str:
+                       context: dict[str, Any] | None,
+                       lead_in: str | None = None) -> str:
     """The deterministic floor's words with the announcement read VERBATIM
     inside them: just before the sentence that introduces the next song
     (so the outro stays the last thing said), else at the end. The message
-    is never trimmed, cleaned or guarded as DJ text."""
+    is never trimmed, cleaned or guarded as DJ text. Exact words come with
+    a short `lead_in` and end their sentence."""
     msg = (message or "").strip()
+    if lead_in and msg:
+        msg = f"{lead_in} {msg}"
+        if msg[-1] not in ".!?…\"'”’)":
+            msg += "."
     text = (spoken or "").strip()
     if not text:
         return msg
@@ -1299,7 +1350,8 @@ def _announcement_room(context: dict[str, Any]) -> None:
         context.pop(key, None)
     if context.get("writer_style") == smart_dj.WRITER_P2:
         return      # P2's 112-word room already holds it; its prompt caps at 60
-    extra = min(ANNOUNCEMENT_ROOM_MAX, len(msg.split()) + 6)
+    lead = 8 if required_hosting.announcement_verbatim(context) else 0
+    extra = min(ANNOUNCEMENT_ROOM_MAX, len(msg.split()) + 6 + lead)
     context["max_words"] = int(context.get("max_words") or MAX_WORDS) + extra
 
 
@@ -1429,6 +1481,30 @@ def _mk_aired(spoken: str, context: dict[str, Any] | None) -> list[str]:
         return []
 
 
+def _talk_said(spoken: str, context: dict[str, Any] | None,
+               talk_plan: dict[str, Any] | None,
+               nugget_decision: dict[str, Any] | None) -> list[str]:
+    """The Talk (`mt:`) facts this accepted copy carries: a Talk break's own
+    sentences when it aired as Talk, and the Talk facts the planner cited
+    AND said (music_talk_adapter.said_ids -- commit_aired's own test, no
+    model). Render time, like knowledge_aired: a fact is CONSUMED only when
+    the break completes (talk_memory settles it then). For the record only;
+    never raises."""
+    out: list[str] = []
+    try:
+        if talk_plan and (nugget_decision or {}).get("applied"):
+            out += music_talk_adapter.plan_fact_ids(talk_plan)
+        ctx = context or {}
+        off = ctx.get("talk_offered")
+        if isinstance(off, dict) and off.get("entries") and ctx.get("smart_dj"):
+            out += music_talk_adapter.said_ids(
+                off["entries"], list((ctx["smart_dj"].get("fact_ids")) or []),
+                spoken)
+    except Exception:  # noqa: BLE001
+        return out
+    return list(dict.fromkeys(out))
+
+
 def _mk_realized(spoken: str, context: dict[str, Any] | None) -> list[str]:
     """Knowledge this copy realized WITHOUT requiring a citation -- the
     deterministic floor's usage. For the record only; never spends
@@ -1450,7 +1526,8 @@ def _owed_obligations(context: dict[str, Any] | None,
     reports nothing rather than costing the break."""
     try:
         import required_hosting
-        return list(required_hosting.obligations(context, budget) or [])
+        return required_hosting.model_facing(
+            required_hosting.obligations(context, budget))
     except Exception:  # noqa: BLE001
         return []
 
@@ -1690,7 +1767,8 @@ def _nugget_sides(ctx: dict[str, Any], *, ma_album: bool = False) -> dict[str, t
 
 
 def _talk_stage(token: str, context: dict[str, Any] | None,
-                now_dt: datetime, db_path=None) -> bool:
+                now_dt: datetime, db_path=None,
+                offer_to_planner: bool = False) -> bool:
     """Before the planner: will talk mode host this scheduled break? True
     means the planner's model call is skipped, as a prepared story skips
     it. render_break resolves the same plan again (deterministic for the
@@ -1707,7 +1785,15 @@ def _talk_stage(token: str, context: dict[str, Any] | None,
     write; elsewhere talk stays staged and the floor carries the callback.
 
     A True answer marks the context `talk_staged`, which is how
-    render_break knows the planner was skipped."""
+    render_break knows the planner was skipped.
+
+    WITH A MODEL WRITER (`offer_to_planner`, Owner 12-06) the planner is
+    never skipped for Talk: the sentences Talk chose are offered to it as
+    citable facts (music_talk_adapter.editorial_facts drops the weak ones),
+    the answer is False so the planner writes the break, and the context
+    carries `talk_offered`. render_break keeps Talk's own composition as the
+    fallback for a planner that declines or is refused -- only when at
+    least one of its sentences was worth offering."""
     try:
         if _nugget_mode() != music_talk_adapter.MODE:
             return False
@@ -1726,9 +1812,27 @@ def _talk_stage(token: str, context: dict[str, Any] | None,
         plan, decision = music_talk_adapter.resolve(
             token, ctx, _nugget_sides(ctx, ma_album=True), now_dt,
             int(ctx.get("max_words") or MAX_WORDS), None, db_path)
-        _note(token, {"talk_stage": {
-            k: decision.get(k) for k in ("selected", "suppression_reason",
-                                         "shape", "facts")}}, db_path)
+        stage = {k: decision.get(k) for k in ("selected", "suppression_reason",
+                                              "shape", "facts")}
+        if plan is not None and context is not None and offer_to_planner:
+            entries, skipped = music_talk_adapter.editorial_facts(plan)
+            have = [f for f in list(context.get("knowledge_facts") or [])
+                    if isinstance(f, dict)]
+            room = max(0, smart_dj.MAX_KNOWLEDGE_FACTS - len(have))
+            offered = entries[:room]
+            if offered:
+                context["knowledge_facts"] = have + offered
+            context["talk_offered"] = {
+                "ids": [e["id"] for e in offered],
+                "entries": offered,
+                "fallback": bool(entries),
+            }
+            stage.update({"offered_to_planner": len(offered),
+                          "skipped_weak": sorted(set(skipped.values())),
+                          "fallback": bool(entries)})
+            _note(token, {"talk_stage": stage}, db_path)
+            return False
+        _note(token, {"talk_stage": stage}, db_path)
         if plan is not None and context is not None:
             context["talk_staged"] = True
         return plan is not None
@@ -2182,9 +2286,11 @@ def _host_or_complete(token: str, spoken: str, budget: int,
                 how = {**how, "refused": f"guard:{cat}"}
                 completed = None
         record = {"planner_reason": None, "draft_rejected": not completed,
-                  "obligations": required_hosting.obligations(context, budget),
-                  "unmet": [] if completed else shortfall,
-                  "completion": {**how, "completed": bool(completed)}}
+                  "obligations": required_hosting.model_facing(
+                      required_hosting.obligations(context, budget)),
+                  "unmet": [] if completed else required_hosting.model_facing(shortfall),
+                  "completion": {**how, "completed": bool(completed)},
+                  **required_hosting.station_owned(context)}
         _note(token, {"required_hosting": record}, db_path)
         if context is not None:
             context["required_hosting_record"] = record
@@ -2211,8 +2317,10 @@ def _host_or_complete(token: str, spoken: str, budget: int,
         return None, dj_writer.REASON_HOSTING_INCOMPLETE
     if shortfall:
         record = {"planner_reason": None, "draft_rejected": True,
-                  "obligations": required_hosting.obligations(context, budget),
-                  "unmet": shortfall}
+                  "obligations": required_hosting.model_facing(
+                      required_hosting.obligations(context, budget)),
+                  "unmet": required_hosting.model_facing(shortfall),
+                  **required_hosting.station_owned(context)}
         _note(token, {"required_hosting": record}, db_path)
         # DURABLE, not only in break telemetry. A later review reads the
         # forensic stream; a shortfall that only ever appears on a
@@ -2360,6 +2468,7 @@ def render_break(token: str, session: dict[str, Any],
     llm = llm_fn or default_llm
     use_llm = dj_writer.llm_in_use(llm_fn)
     tts = tts_fn or default_tts
+    llm_adapter.take_route_notes()        # this render's writer calls only
     try:
         _stamp(token, "llm_generate", now_dt, db_path)
         budget = int((context or {}).get("max_words") or MAX_WORDS)
@@ -2411,6 +2520,19 @@ def render_break(token: str, session: dict[str, Any],
                                                   render_deadline)
         talk_plan = (nugget if (nugget or {}).get("mode")
                      == music_talk_adapter.MODE else None)
+        offered = (context or {}).get("talk_offered")
+        if talk_plan and isinstance(offered, dict) and (
+                (context.get("smart_dj") or {}).get("text")
+                or not offered.get("fallback")):
+            # Talk's sentences were the planner's material: its accepted
+            # copy hosts this break, and Talk's composition is only the
+            # fallback -- never when none of its sentences was worth
+            # offering (the plain floor airs instead)
+            nugget_decision = {**(nugget_decision or {}), "applied": False,
+                               "suppression_reason": "planner_hosts"
+                               if (context.get("smart_dj") or {}).get("text")
+                               else "talk_material_weak"}
+            talk_plan = nugget = None
         # The grounded packet is the ONE input every writer gets; the
         # reduced budget must reach the WRITER, not just the trimmer.
         packet = break_packet.build_packet(
@@ -2495,16 +2617,29 @@ def render_break(token: str, session: dict[str, Any],
             if spoken:
                 smart_accepted = spoken
         ann_msg = None
+        ann_verbatim = False
         if context.get("purpose") != PURPOSE_ANNOUNCEMENT:
+            import announce_copy
             import required_hosting as _rh
             ann_msg = _rh.announcement_message(context)
+            ann_verbatim = bool(ann_msg) and _rh.announcement_verbatim(context)
         if ann_msg and spoken is not None:
             # Calendar announcements: whatever wrote these words, they
             # air as the announcement only if they carry all of it, and
             # not tacked on after the next song's introduction.
             failed = smart_dj.announcement_failure(
-                spoken, {"announcement": {"message": ann_msg},
+                spoken, {"announcement": {"message": ann_msg,
+                                          "verbatim": ann_verbatim},
                          "music": _announcement_music(context)})
+            if not failed and ann_verbatim:
+                # exact words: the operator's own characters air over the
+                # matched run (case and punctuation are the operator's)
+                spliced = announce_copy.splice_verbatim(ann_msg, spoken)
+                if spliced is None:
+                    failed = (smart_dj.FAIL_ANNOUNCEMENT, "not_verbatim")
+                else:
+                    spoken = spliced
+                    smart_accepted = smart_accepted and spliced
             if failed:
                 _note(token, {"announcement_delivery": {
                     "mode": "refused", "reason": failed[0],
@@ -2528,7 +2663,10 @@ def render_break(token: str, session: dict[str, Any],
                 except RuntimeError:
                     # no track facts: the message is the whole break
                     spoken, det_tel = "", {"template_id": None}
-                spoken = weave_announcement(spoken, ann_msg, context)
+                spoken = weave_announcement(
+                    spoken, ann_msg, context,
+                    lead_in=(announce_copy.verbatim_lead_in(token)
+                             if ann_verbatim else None))
                 _note(token, {"announcement_delivery": {
                     "mode": "verbatim_floor", "reason": reason}}, db_path)
             else:
@@ -2606,6 +2744,13 @@ def render_break(token: str, session: dict[str, Any],
             else:
                 writer_tel = dj_writer.telemetry(dj_writer.PROVIDER_OLLAMA,
                                                  dj_writer.MODE_OLLAMA_PRIMARY)
+        route = llm_adapter.take_route_notes()
+        if route:
+            # The fallback writer answered for (or was tried for) the
+            # primary on this render's free-text call(s): reason
+            # writer_fallback_used, the primary's error class, the fallback
+            # model (llm_adapter.call_writer). Absent when it did not.
+            writer_tel["writer_route"] = route
         _note(token, {"writer": writer_tel}, db_path)
         logger.info("dj break %s copy: %s%s", token[:8], writer_tel["mode"],
                     (" (" + str(writer_tel.get("fallback_reason")) + ")"
@@ -2691,7 +2836,8 @@ def render_break(token: str, session: dict[str, Any],
             _note(token, {"nugget_decision": nugget_decision}, db_path)
         if ann_msg and not is_floor_aired:
             _note(token, {"announcement_delivery": {
-                "mode": "conversational"}}, db_path)
+                "mode": "conversational",
+                **({"verbatim": True} if ann_verbatim else {})}}, db_path)
         # The break's topics as the LISTENER will experience them. This
         # is the attribution Air Check shows, so it is computed from the
         # accepted copy -- after the writer, the repair and the callback
@@ -2721,6 +2867,8 @@ def render_break(token: str, session: dict[str, Any],
                       # only place its bridge usage shows up. Observability
                       # only; it does not spend novelty.
                       knowledge_realized=_mk_realized(spoken, context),
+                      talk_said=_talk_said(spoken, context, talk_plan,
+                                           nugget_decision),
                       shadow_copy=shadow_text,
                       shadow_template_id=shadow_template_id,
                       shadow_facts_used=shadow_facts_used,
@@ -2757,15 +2905,23 @@ def render_break(token: str, session: dict[str, Any],
             riding = (context or {}).get("announcement_required")
             if isinstance(riding, dict) and riding.get("message"):
                 protected = (str(riding["message"]),)
+        # ANNOUNCE EXACT / NOW: the operator's own words, so the V1
+        # pronunciation passes (numbers, lexicon) leave them literal.
+        literal = False
+        if (context or {}).get("purpose") == PURPOSE_ANNOUNCEMENT:
+            import announce_copy
+            literal = announce_copy.is_exact_words(
+                ((context or {}).get("announcement") or {}).get("mode"))
         tts_text = speech.normalize_for_tts(
             spoken, station_name=station_name,
             station_clock=(context or {}).get("station_time"),
-            calendar_title=cal_title, protected=protected)
+            calendar_title=cal_title, protected=protected, literal=literal)
         synth_started = time.monotonic()
         audio = tts(tts_text)
         if not audio or len(audio) < 128:
             raise RuntimeError("TTS returned no usable audio")
         _stamp(token, "encode", service_clock.legacy_now(), db_path)
+        audio = _shape_speech_edges(token, audio, db_path)
         if not _is_mp3(audio):
             # Chatterbox returns WAV, a Home Assistant provider whatever it
             # produces; the break contract is finite MP3 -- ours, normalized.
@@ -2810,6 +2966,7 @@ def render_break(token: str, session: dict[str, Any],
                 audio = tts(tts_text)
                 if not audio or len(audio) < 128:
                     raise RuntimeError("TTS returned no usable audio")
+                audio = _shape_speech_edges(token, audio, db_path)
                 if not _is_mp3(audio):
                     audio = (transcode_fn or _wav_to_mp3)(audio)
             except Exception as exc:  # noqa: BLE001 - keep the first cause
@@ -2953,6 +3110,32 @@ def render_break(token: str, session: dict[str, Any],
         _transition(token, ("rendering",), "failed", service_clock.legacy_now(), db_path,
                     error=str(exc)[:300])
         return False
+
+
+def _shape_speech_edges(token: str, audio: bytes, db_path=None) -> bytes:
+    """Speech Preparation V1 (R5): the engine's own head and tail silence
+    replaced by a fixed 0.15 s lead-in and 0.25 s tail with 15/35 ms edge
+    fades (speech_edges), BEFORE the one MP3 encode and before any pad or
+    levelling. A shaped clip comes back as WAV and is encoded by the same
+    transcode as a Chatterbox render; anything else -- off
+    (DJ_SPEECH_EDGES=off), no sound found, any error -- returns the
+    engine's bytes untouched, exactly as before. An engine that already
+    returns MP3 (a Home Assistant provider) is left as it is in V1:
+    shaping it would add a second lossy encode to every break."""
+    if _is_mp3(audio):
+        return audio
+    try:
+        import speech_edges
+        shaped, stats = speech_edges.shape(audio)
+    except Exception:  # noqa: BLE001 - edge polish is never load-bearing
+        logger.debug("speech edges failed for break %s", token, exc_info=True)
+        return audio
+    if stats.get("applied"):
+        _note(token, {"speech_edges": stats}, db_path)
+    elif stats.get("reason") == "error":
+        logger.debug("speech edges skipped for break %s: %s", token,
+                     stats.get("error"))
+    return shaped
 
 
 def _tagged(audio: bytes, user_text: dict[str, str] | None = None) -> bytes:
@@ -3273,7 +3456,11 @@ def recent_template_ids(limit: int = 4, db_path=None) -> list[str]:
         c = _connect(db_path)
         try:
             rows = c.execute(
-                "SELECT json_extract(telemetry, '$.writer.template_id') "
+                # a Smart DJ break the station completed with its own
+                # clock-change reminder carries that line's id (hybrid m1)
+                "SELECT COALESCE(json_extract(telemetry, '$.writer.template_id'), "
+                "json_extract(telemetry, "
+                "'$.required_hosting.completion.seasonal_reminder.template_id')) "
                 "FROM dj_breaks WHERE state = 'completed' "
                 "ORDER BY rowid DESC LIMIT ?",
                 (max(1, min(int(limit), 8)) * 3,)).fetchall()
@@ -3343,11 +3530,16 @@ def recent_dj_memory(limit: int = smart_dj.MAX_RECENT,
 
 def _planner_note(decision: dict[str, Any]) -> dict[str, Any]:
     """The bounded telemetry record of one planner decision."""
-    return {"action": decision.get("action"),
+    note = {"action": decision.get("action"),
             "topic_key": decision.get("topic_key"),
             "fact_ids": list(decision.get("fact_ids") or [])[:smart_dj.MAX_FACTS],
             "packet_bytes": decision.get("packet_bytes"),
             "candidates": list(decision.get("candidates") or [])[:len(smart_dj.KINDS)]}
+    if decision.get("citation_dropped"):
+        # a cited fact the copy never said: dropped, judged uncited
+        note["citation_dropped"] = list(
+            decision["citation_dropped"])[:smart_dj.MAX_FACTS]
+    return note
 
 
 def _planner_for(deps: dict[str, Any] | None):
@@ -3669,8 +3861,14 @@ def _planner_held() -> dict[str, Any] | None:
         return None
     try:
         import optional_services
-        endpoint = optional_services.effective_writer().get("endpoint") or None
+        writer = optional_services.effective_writer()
+        endpoint = writer.get("endpoint") or None
         ok = bool(_planner_probe(url=endpoint).get("ok"))
+        fallback = writer.get("fallback")
+        if not ok and isinstance(fallback, dict) and fallback.get("endpoint"):
+            # A configured fallback writer that answers is a writer the
+            # planner can still reach (llm_adapter.call_writer).
+            ok = bool(_planner_probe(url=fallback["endpoint"]).get("ok"))
     except Exception:  # noqa: BLE001 - an unanswerable check is not an answer
         ok = False
     if ok:
@@ -3687,11 +3885,17 @@ def _smart_dj_stage(token: str, queue_id: str, boundary: str,
                     service_offered: dict[str, Any], planner,
                     now_dt: datetime, db_path=None,
                     next_decision_at: datetime | None = None,
-                    render_deadline: float | None = None) -> str | None:
+                    render_deadline: float | None = None,
+                    must_speak: bool = False) -> str | None:
     """Smart DJ: ONE bounded planner decision for this eligible boundary.
 
     Runs after the deterministic context enrichment and before render_break,
-    for SCHEDULED intents only. Builds the small grounded packet from what
+    for SCHEDULED intents -- and for a MANUAL one taken inside a welcome
+    session (`must_speak`), which is never declined: where a scheduled break
+    would stay silent, the built-in host writes it when there is a track to
+    host from (required_hosting_only), and otherwise the break goes on to
+    render_break as an ordinary manual break. No decline is noted on the
+    row for such a break. Builds the small grounded packet from what
     the scheduler already resolved, makes exactly one model call, validates
     the structured answer, and then either
 
@@ -3729,16 +3933,20 @@ def _smart_dj_stage(token: str, queue_id: str, boundary: str,
         if required_hosting.hostable(context):
             context["required_hosting_only"] = True
             context["planner_declined_reason"] = reason
-            owed = required_hosting.obligations(context, context.get("max_words"))
+            owed = required_hosting.model_facing(
+                required_hosting.obligations(context, context.get("max_words")))
             logger.info("dj break %s: planner held (%s, %ss left, %s timeouts); "
                         "required hosting takes the slot (owes %s)", token[:8],
                         held["why"], held["left_s"], held["strikes"],
                         ",".join(owed) or "-")
             record = {"planner_reason": reason, "draft_rejected": False,
                       "obligations": owed, "unmet": list(owed), "at": _iso(now_dt),
-                      "planner_backoff": held}
+                      "planner_backoff": held,
+                      **required_hosting.station_owned(context)}
             _note(token, {"required_hosting": record}, db_path)
             context["required_hosting_record"] = record
+            return None
+        if must_speak:
             return None
         # Nothing truthful to host: what a timed-out call would have ended
         # in (an enrichment decline with no track identity), without the wait.
@@ -3767,7 +3975,10 @@ def _smart_dj_stage(token: str, queue_id: str, boundary: str,
 
     try:
         import required_hosting
-        context["obligations_due"] = list(required_hosting.obligations(context, budget) or [])
+        # what the WRITER owes; a station-owned item it was never told of
+        # (the withheld clock-change reminder) is not a writer obligation
+        context["obligations_due"] = required_hosting.model_facing(
+            required_hosting.obligations(context, budget))
     except Exception:
         pass
     try:
@@ -3790,6 +4001,11 @@ def _smart_dj_stage(token: str, queue_id: str, boundary: str,
         if flags:
             import writer_guard
             category = writer_guard.check(text, flags)
+        if category is None and context.get(CLOCK_CHANGE_EVENING) and \
+                smart_dj.clock_change_said(text, _seasonal_masks(context)):
+            # the reminder's evening: the clock change is said only in the
+            # station's own words, never the model's (seasonal hybrid)
+            category = "seasonal_clock_change_wording"
         if category is None and colour_facts is not None:
             import atmosphere
             if atmosphere.screen_spoken(text, colour_facts,
@@ -3829,11 +4045,19 @@ def _smart_dj_stage(token: str, queue_id: str, boundary: str,
     def _shortfall(text: str) -> list[str]:
         return _rh.draft_shortfall(text, context, budget)
 
+    llm_adapter.take_route_notes()        # this decision's calls only
     decision = smart_dj.decide(
         packet, planner,
         clean_fn=lambda t: _clean_spoken(t, max_words=budget),
         guard_fn=_guard, spoken_fn=_spoken, warn_fn=_warn,
         shortfall_fn=_shortfall, timeout_s=call_s, **p2_kwargs)
+    route = llm_adapter.take_route_notes()
+    if route:
+        # the fallback writer answered for (or was tried for) the primary
+        decision["writer_route"] = route
+    if decision.get("shortfall"):
+        # the station completes its own reminder; the model was never told
+        decision["shortfall"] = _rh.model_facing(decision["shortfall"])
     decision["packet_bytes"] = size
     if call_s is not None:
         decision["call_s"] = round(call_s, 1)
@@ -3895,21 +4119,26 @@ def _smart_dj_stage(token: str, queue_id: str, boundary: str,
         # A riding announcement is owed whatever the model decided: any
         # decline hands the slot to the floor, which reads it verbatim.
         if ((reason in required_hosting.ENRICHMENT_DECLINES
-             or required_hosting.announcement_message(context))
+             or required_hosting.announcement_message(context)
+             or must_speak)
                 and required_hosting.hostable(context)):
             context["required_hosting_only"] = True
-            context["planner_declined_reason"] = reason
-            owed = required_hosting.obligations(
-                context, context.get("max_words"))
+            context["planner_declined_reason"] = (
+                reason or (MANUAL_WELCOME_DECLINED if must_speak else reason))
+            owed = required_hosting.model_facing(required_hosting.obligations(
+                context, context.get("max_words")))
             logger.info(
                 "dj break %s: planner declined (%s); required hosting "
                 "takes the slot (owes %s)", token[:8], reason,
                 ",".join(owed) or "-")
             record = {"planner_reason": reason, "draft_rejected": False,
                       "obligations": owed, "unmet": list(owed),
-                      "at": _iso(now_dt)}
+                      "at": _iso(now_dt),
+                      **required_hosting.station_owned(context)}
             _note(token, {"required_hosting": record}, db_path)
             context["required_hosting_record"] = record
+            return None
+        if must_speak:
             return None
         _note_planner_decline(token, boundary, decision, now_dt, db_path,
                               next_decision_at=next_decision_at)
@@ -4494,6 +4723,212 @@ def _story_memory():
         memory.close()
 
 
+def _seasonal_masks(context: dict[str, Any]) -> list[str]:
+    """Names a seasonal mention must not be confused with: both songs'
+    artists, titles and albums, and the station's name."""
+    out: list[str] = []
+    for key in ("pre_name", "post_name"):
+        artist, _, title = str(context.get(key) or "").partition(" - ")
+        out += [artist.strip(), title.strip()]
+    out += [str(context.get(k) or "") for k in (
+        "pre_album_name", "post_album_name", "ending_track_album", "next_track_album",
+        "station_name")]
+    return [x for x in out if len(x.strip()) >= 2]
+
+
+#: Render-context flag: this break's Seasonal moment was withheld from the
+#: writing model (_withhold_seasonal). Read by the airing record only.
+SEASONAL_WITHHELD = "seasonal_withheld_from_writer"
+#: Render-context flag: a Smart DJ break on the clock-change reminder's
+#: evening. A draft with clock-change wording is refused at the planner and
+#: the built-in host takes the break (hybrid review M1 option 3, 12-01).
+CLOCK_CHANGE_EVENING = "clock_change_evening"
+
+
+def _withhold_seasonal(context: dict[str, Any]) -> dict[str, Any] | None:
+    """Seasonal alongside Smart DJ (Owner 12-01, the narrow hybrid): the
+    writing model -- the planner and P2 -- is never given a Seasonal moment.
+    Takes `seasonal_moment` out of the context the Smart DJ stage builds its
+    packet, prompt and masks from, and returns it so the caller puts it back
+    for the built-in host (break_packet reads it at render_break), which
+    speaks it whenever the built-in host takes the break.
+
+    The clock-change reminder on its evening (seasonal_context
+    .required_reminder) is not optional: it is handed on as
+    `seasonal_reminder`, the station's own built-in sentence (the line the
+    built-in host would open this break with, seasonal_context.floor_line,
+    same rotation), which required_hosting owes and completes into an
+    accepted draft verbatim, or the built-in host takes the break. The model
+    is never told about it. Eligibility, timing, floors and caps were decided
+    before this point (service_presence) and are not touched. Never raises."""
+    moment = context.pop("seasonal_moment", None)
+    if not isinstance(moment, dict):
+        return None
+    context[SEASONAL_WITHHELD] = True
+    try:
+        import seasonal_context
+        if seasonal_context.required_reminder(moment):
+            recent = [x for tid in (context.get("recent_template_ids") or ())
+                      for x in str(tid).split("+") if x.startswith("sz.")]
+            said = seasonal_context.floor_line(moment, avoid=recent)
+            if said:
+                context["seasonal_reminder"] = {
+                    "template_id": said[0], "line": said[1],
+                    "sig": str(moment.get("sig") or ""),
+                    "anchors": list(moment.get("anchors") or ()),
+                    "masks": _seasonal_masks(context)}
+    except Exception:  # noqa: BLE001 - the built-in host still has the moment
+        logger.warning("seasonal reminder hand-off failed (built-in host only)",
+                       exc_info=True)
+    return moment
+
+
+def _seasonal_said(aired_text: str, context: dict[str, Any]) -> bool:
+    """Did the words that will air say this break's Seasonal moment?
+
+    A break whose moment went to the writers as before (the built-in writer,
+    and every break off the Smart DJ path): any mention of the occasion,
+    names masked first -- unchanged. A Smart DJ break (the moment withheld
+    from the model): only the STATION's own sentence counts, verbatim --
+    the built-in host's opener or the reminder the station completed into
+    the draft -- never the model's incidental words, which would spend an
+    airing the listener was never given."""
+    import seasonal_context
+    moment = context.get("seasonal_moment")
+    if not context.get(SEASONAL_WITHHELD):
+        return seasonal_context.spoken(aired_text, moment, _seasonal_masks(context))
+    if not (moment and aired_text):
+        return False
+    return any(line and line in aired_text
+               for _tid, line in seasonal_context._lines(moment))
+
+
+def _request_ack_sides(state: dict[str, Any]) -> dict[str, Any]:
+    """The break's ending and next music as the mix program records its
+    songs: {queue_item_id, uri, title, artist}. Fenced: {} on anything odd."""
+    try:
+        def side(item: dict[str, Any] | None) -> dict[str, Any] | None:
+            if not isinstance(item, dict) or not item:
+                return None
+            artist, _, title = str(item.get("name") or "").partition(" - ")
+            names = item.get("artist_names")
+            if isinstance(names, list) and names and isinstance(names[0], str):
+                artist = names[0]
+            return {"queue_item_id": item.get("queue_item_id"), "uri": _uri_of(item),
+                    "artist": artist.strip(), "title": (title or "").strip()}
+        return {"pre": side(state.get("current_item")),
+                "post": side(next_music_item(state)),
+                "state": {k: state.get(k) for k in ("next_items", "next_item")}}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _bind_request_ack(token: str, queue_id: str, session: dict[str, Any] | None,
+                      context: dict[str, Any], sides: dict[str, Any],
+                      now_dt: datetime, db_path=None) -> None:
+    """Offer this break the one acknowledgment it may carry. Offering spends
+    nothing: the record rides the break's telemetry, and only the break's
+    COMPLETION spends it (_request_ack_lifecycle). Fenced."""
+    try:
+        if context.get("announcement_required") or not sides:
+            return
+        if _news_before(sides.get("state") or {}):
+            # "...so here's Quarry Light" must be followed by Quarry Light:
+            # with a bulletin (live or spent) in front of the song, this break
+            # does not carry it -- it stays due, and nothing loops
+            return
+        import mix_api
+        rec = mix_api.request_ack_due(queue_id, session_id=(session or {}).get("session_id"),
+                                      pre=sides.get("pre"), post=sides.get("post"))
+        if not rec:
+            return
+        rec = {**rec, "recent_templates": _recent_ack_templates(db_path)}
+        context["request_ack"] = rec
+        _note(token, {"request_ack": {**rec, "offered_at": _iso(now_dt), "spoken": False}},
+              db_path)
+        logger.info("dj break %s: acknowledges the request for %s (%s)", token[:8],
+                    rec.get("what"), rec.get("form"))
+    except Exception:  # noqa: BLE001
+        logger.warning("request acknowledgment bind failed (ordinary break)", exc_info=True)
+
+
+def _recent_ack_templates(db_path=None, limit: int = 6) -> list[str]:
+    """The floor's acknowledgment templates the last few acknowledgments
+    that AIRED used, newest first (break telemetry; no new store). The
+    floor steps around them so the station never settles into one line."""
+    try:
+        c = _connect(db_path)
+        try:
+            rows = c.execute(
+                "SELECT json_extract(telemetry, '$.request_ack.template') FROM dj_breaks "
+                "WHERE state = 'completed' AND "
+                "json_extract(telemetry, '$.request_ack.template') IS NOT NULL "
+                "ORDER BY rowid DESC LIMIT ?", (limit,)).fetchall()
+        finally:
+            c.close()
+        return [str(r[0]) for r in rows if r and r[0]]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _note_request_ack_spoken(token: str, context: dict[str, Any], db_path=None) -> None:
+    """Did the words that will air say it? Only a break that SAID it can
+    spend the acknowledgment, whoever wrote it."""
+    try:
+        import request_hosting
+        rec = context.get("request_ack") or {}
+        brk = get_break(token, db_path) or {}
+        import required_hosting
+        text = required_hosting.dj_own_text(brk.get("spoken_text") or "",
+                                            context)
+        said = request_hosting.spoken(text, rec)
+        tel = brk.get("telemetry") or {}
+        tid = str((tel.get("writer") or {}).get("template_id") or "")
+        template = next((x for x in tid.split("+") if x.startswith("rq.")), None)
+        if template is None:
+            # ED-004: the station completed a host's draft with its own
+            # acknowledgment; that sentence's id feeds the same variety
+            # memory as the built-in host's
+            done = ((tel.get("required_hosting") or {}).get("completion") or {})
+            template = (done.get("request_ack") or {}).get("template_id") \
+                if done.get("completed") else None
+        _note(token, {"request_ack": {**rec, "spoken": said,
+                                      **({"template": template} if template else {})}},
+              db_path)
+        if not said:
+            logger.info("dj break %s: the request for %s was offered but not said; "
+                        "it stays due", token[:8], rec.get("what"))
+    except Exception:  # noqa: BLE001
+        logger.warning("request acknowledgment check failed (stays due)", exc_info=True)
+
+
+def _request_ack_lifecycle(token: str, now: datetime, db_path=None) -> None:
+    """The break completed: if it SAID a request was heard, and was heard
+    whole, that request's acknowledgment is spent. Revoked, failed, missed
+    or cut short spends nothing (the acknowledgment stays due). Fenced."""
+    try:
+        c = _connect(db_path)
+        try:
+            row = c.execute("SELECT telemetry, queue_id FROM dj_breaks WHERE token = ?",
+                            (token,)).fetchone()
+        finally:
+            c.close()
+        if not row:
+            return
+        tel = json.loads(row[0] or "{}")
+        rec = tel.get("request_ack") or {}
+        if not rec.get("spoken"):
+            return
+        if _not_all_heard(tel):
+            logger.info("dj break %s: cut short (%s); the request acknowledgment "
+                        "stays due", token[:8], _not_all_heard(tel))
+            return
+        import mix_api
+        mix_api.request_ack_aired(row[1], rec, token=token, at=_iso(now))
+    except Exception:  # noqa: BLE001
+        logger.warning("request acknowledgment lifecycle failed", exc_info=True)
+
+
 def _story_lifecycle(token: str, to_state: str, now: datetime,
                      db_path=None) -> None:
     """The memory follows the break row, the authority: `completed` (airing
@@ -5067,6 +5502,11 @@ def _context_from_state(state: dict[str, Any]) -> dict[str, Any]:
         "pre_album_type": cur.get("album_type"),
         "post_album_artist_items": nxt.get("album_artist_items"),
         "post_album_type": nxt.get("album_type"),
+        # The tracks' own uris: which service each side plays from, so
+        # talk mode can read a streaming provider's album link as album
+        # evidence (music_talk album_evidence `provider_album_link`).
+        "pre_uri": cur.get("uri"),
+        "post_uri": nxt.get("uri"),
     }
 
 
@@ -5138,8 +5578,40 @@ def clock_still_true(brk: dict[str, Any],
         return True, "clock_unreadable"
     drift = abs((air_local - anchor).total_seconds())
     if drift > CLOCK_MAX_DRIFT_S:
+        if _clock_form_still_true(str(spoken), anchor, air_local):
+            return True, "clock_form_fresh"
         return False, "stale_clock"
     return True, "clock_fresh"
+
+
+#: How long a supplied relative form stays TRUE around its anchor: the same
+#: window dj_context._clock_forms offers it in ("just after 10 AM" for the
+#: minutes 10:01-10:04, the "coming up on" form for the four minutes before
+#: its anchor), to the end of its last minute.
+CLOCK_FORM_WINDOW_S = 300.0
+
+
+def _clock_form_still_true(spoken: str, anchor: datetime,
+                           air_local: datetime) -> bool:
+    """A supplied relative form judged by what it SAYS (ED-004).
+
+    The drift bound above measures from the form's anchor, the hour or the
+    half hour. But the station offers "just after 10 AM" for a break
+    projected at 10:04, and that break is then more than three minutes from
+    10:00 by construction: it was refused `stale_clock` although its words
+    were true. So a form is also
+    fresh while the listener would still hear it inside its own window:
+    after the anchor for "just after", before it for "coming up on". An
+    exact clock has no window and keeps the drift bound alone; a form heard
+    on the wrong side of its anchor, or past its window, is stale as
+    before."""
+    low = (spoken or "").strip().lower()
+    signed = (air_local - anchor).total_seconds()
+    if low.startswith("just after "):
+        return 0.0 <= signed < CLOCK_FORM_WINDOW_S
+    if low.startswith("coming up on "):
+        return 0.0 < -signed <= CLOCK_FORM_WINDOW_S
+    return False
 
 
 def _projected_air_local(state: dict[str, Any],
@@ -5186,7 +5658,52 @@ def pre_air_revalidate(brk: dict[str, Any],
     and the sound disagree, which is worse than silence."""
     if not context_still_valid(brk, state):
         return False, "stale_context"
+    if not request_ack_still_true(brk, state):
+        return False, REQUEST_WITHDRAWN
     return clock_still_true(brk, air_local)
+
+
+#: pre_air_revalidate: the break acknowledges a request that is no longer
+#: there ("back to normal", a cancel, expiry, the session ended) or was
+#: already acknowledged. (News in front of the song is decided at render:
+#: such a break never carries it, so a spent bulletin cannot loop renders.)
+REQUEST_WITHDRAWN = "request_withdrawn"
+
+
+def request_ack_still_true(brk: dict[str, Any], state: dict[str, Any]) -> bool:
+    """A prepared break that SAYS a request was heard airs only while that
+    is still true. Breaks that do not say one are never affected; anything
+    unreadable keeps the break (request_ack_still_due fails open on an
+    error; a CORRUPT store file reads as an empty store, as it does for the
+    mix itself, so the request is gone and the break is withdrawn)."""
+    rec = (brk.get("telemetry") or {}).get("request_ack") or {}
+    if not rec.get("spoken"):
+        return True
+    try:
+        import mix_api
+        return mix_api.request_ack_still_due(brk.get("queue_id"), rec,
+                                             session_id=brk.get("session_id"))
+    except Exception:  # noqa: BLE001
+        logger.debug("request acknowledgment revalidation failed", exc_info=True)
+        return True
+
+
+def _news_before(state: dict[str, Any]) -> bool:
+    """Is a News bulletin queued between the head and the request's song?
+    "...so here's Quarry Light" must be followed by Quarry Light."""
+    items = state.get("next_items")
+    if not isinstance(items, list):
+        nxt = state.get("next_item")
+        items = [nxt] if isinstance(nxt, dict) else []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind, _ = media_ref.programming_ref(_uri_of(item))
+        if kind == "news":
+            return True
+        if not kind:
+            return False                  # the first song: nothing in front of it
+    return False
 
 
 #: How long a PAST placement keeps its boundary "already served". What the
@@ -5807,6 +6324,9 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
         # bounded page, fenced; see attach_next_items.
         attach_next_items(state, queue_id, deps.get("items_fn"))
         context = _context_from_state(state)
+        # the songs either side of this break, as the mix program knows them
+        # (request-aware hosting); read now, before `state` is rebound below
+        ack_sides = _request_ack_sides(state)
         # Who writes this break decides who owns the calendar. When the
         # Smart DJ planner is the writer, the deterministic topic editor
         # must NOT also select a calendar topic: its `upcoming_event`
@@ -5816,9 +6336,28 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
         # keep a correctly published, correctly qualified calendar from
         # ever being heard on air: each eligible event would silently
         # spend its one mention on a break that never mentioned it.
-        scheduled = break_purpose(brk.get("telemetry")) == PURPOSE_SCHEDULED
-        planner_fn = _planner_for(deps) if scheduled else None
+        purpose = break_purpose(brk.get("telemetry"))
+        scheduled = purpose == PURPOSE_SCHEDULED
+        # Station Sign-On: an open welcome back (the listener came back after
+        # an hour of quiet) shapes this break. A manual Talk Now taken while
+        # one is open must be able to carry it on any install (Owner 12-05):
+        # it is routed to a writer that can -- the Smart DJ planner where
+        # there is one, else the built-in host -- instead of the free-text
+        # writer, whose prompt has no welcome in it. Outside a welcome
+        # session a manual break is written exactly as before.
+        import station_sign_on
+        sign_on = None
+        welcome_manual = False
+        if purpose == PURPOSE_MANUAL:
+            sign_on = _open_sign_on(now_dt, db_path)
+            welcome_manual = sign_on is not None
+        planner_fn = (_planner_for(deps) if scheduled or welcome_manual
+                      else None)
         planner_active = planner_fn is not None
+        if welcome_manual and planner_active and not planner_boundary:
+            # the decision's forensic identity, read from the live queue
+            # before the enrichment below rebinds `state`
+            planner_boundary = _boundary_key(state, {})
         # NO WRITER AT ALL -- no planner and no free-text model: the
         # deterministic floor writes this break (render_break's
         # deterministic primary). The floor states a calendar entry only from
@@ -5831,11 +6370,19 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
         # this, a no-model station offered a due reminder on every break and
         # spoke it on none (public alpha register item 12, Lab F1). The
         # decision is render_break's own (dj_writer.llm_in_use on the same
-        # llm_fn), so any configured writer keeps its path unchanged.
+        # llm_fn), so any configured writer keeps its path unchanged --
+        # except a manual break inside a welcome session with no planner to
+        # take it (the kill switch, an injected writer): the built-in host
+        # writes that one too (MANUAL_WELCOME_REASON below).
         floor_writes = (not planner_active
-                        and break_purpose(brk.get("telemetry"))
-                        in (PURPOSE_SCHEDULED, PURPOSE_MANUAL)
-                        and not dj_writer.llm_in_use(deps.get("llm_fn")))
+                        and purpose in (PURPOSE_SCHEDULED, PURPOSE_MANUAL)
+                        and (welcome_manual
+                             or not dj_writer.llm_in_use(deps.get("llm_fn"))))
+        # Only a break a writer that can carry the welcome writes is given
+        # it, as with a request acknowledgment; it counts once its aired
+        # words said it and the break completed on air.
+        if sign_on is None and (planner_active or floor_writes):
+            sign_on = _open_sign_on(now_dt, db_path)
         calendar_marks = None
         # Contextual enrichment (weather/calendar/news): the deterministic
         # topic editor picks eligible facts from the latest HA snapshot,
@@ -5847,6 +6394,9 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
         extras: dict[str, Any] = {}
         service_aired: dict[str, str] = {}
         service_offered: dict[str, Any] = {}
+        # the Seasonal moment the station clock resolved for this break,
+        # before its eligibility check (Smart DJ: the reminder's evening)
+        sz_resolved: dict[str, Any] | None = None
         chat_policy = dj_persona.chattiness_policy(None)
         try:
             import dj_context
@@ -5888,6 +6438,13 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
                 # event (below).
                 cal_event, calendar_marks = dj_context.calendar_packet(
                     dj_cfg, now_dt)
+                if sign_on:
+                    # today's soonest remaining entry leads, the next few by
+                    # name, the rest as a count; a sign-on mention spends no
+                    # timing band
+                    (cal_event, calendar_marks, sign_on["calendar_more"],
+                     sign_on["calendar_rest"]) = station_sign_on.calendar_choice(
+                        sign_on, dj_cfg, now_dt, cal_event, calendar_marks)
                 if cal_event:
                     context["calendar_event"] = cal_event
                 else:
@@ -5906,11 +6463,13 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
                 # editorial slot the topic editor already respects. The weather
                 # resolved facts (tense states, daylight phase) are part of
                 # this branch of content and honor the same switch.
-                for key in ("current_weather", "high_state",
-                            "overnight_low_state", "daylight_phase",
-                            "daylight_line"):
+                for key in dj_context.WEATHER_SERVICE_KEYS:
                     service.pop(key, None)
                 extras.pop("weather_context", None)
+            if not (dj_cfg.get("content") or {}).get("seasonal", True) or not scheduled:
+                # dj.content.seasonal off (or a manual / non-scheduled break):
+                # nothing seasonal is offered, so the prompts are Alpha 5's
+                service.pop(dj_context.SEASONAL_KEY, None)
             if service.get("current_weather"):
                 # The numbers ride the standing service channel; the
                 # editorial weather slot would only duplicate them.
@@ -5934,11 +6493,28 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
             # honest fallback; service_facts omits the clock there anyway.
             try:
                 import service_presence
-                state = service_presence.ledger(queue_id=queue_id,
-                                                db_path=db_path)
+                # the session too: a reference to an earlier broadcast is
+                # judged on THIS station session's airings (Owner E-2, 11-28)
+                state = service_presence.ledger(
+                    queue_id=queue_id, db_path=db_path,
+                    session_id=(session or {}).get("session_id"))
+                if sign_on:
+                    # what aired before the listener came back was not heard
+                    state = station_sign_on.fresh_ledger(state, sign_on)
+                # whether the model sees precipitation falling NOW, noted
+                # whatever this break goes on to air, or if it fails: the
+                # weather ledger's record that the rain CAME (apply() takes
+                # the model out of the service facts)
+                wet = (service.get(dj_context.OUTLOOK_MODEL_KEY) or {}).get("wet_now")
+                if wet:
+                    _note(token, {"wx_wet": str(wet)}, db_path)
+                sz_resolved = service.get(dj_context.SEASONAL_KEY)
                 service_aired = service_presence.apply(
                     service, state, air_at or now_dt,
-                    _service_cooldown_seconds())
+                    _service_cooldown_seconds(),
+                    max_words=budget["max_words"])
+                if sign_on:
+                    station_sign_on.owe(service, state)
                 # exactly the facts the writer is about to be given; what it
                 # does with them is decided after the break is written
                 service_offered = dict(service)
@@ -5946,11 +6522,19 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
                 logger.warning("service presence policy failed (facts kept)",
                                exc_info=True)
                 service.pop("service_sig", None)
+                service.pop(dj_context.OUTLOOK_MODEL_KEY, None)
+                # optional colour is never offered without its eligibility check
+                service.pop(dj_context.SEASONAL_KEY, None)
                 service_aired = {}
             context.update(extras)
             context.update(service)
             if air_at is not None:
                 context["estimated_air_at"] = _iso(air_at)
+            if sign_on:
+                station_sign_on.bind(
+                    context, sign_on,
+                    dj_context.station_at(air_at) if air_at is not None
+                    else dj_context.station_now(now_dt))
             # Song context: grounded album facts + derived character
             # for both sides of the break, and -- only when the sparse
             # deterministic gate opens -- a short semantic note about the
@@ -5980,10 +6564,46 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
             # break and is handed to the writer as required content.
             _bind_announcement_carrier(token, queue_id, context, now_dt,
                                        deps, db_path)
+            # Request-aware hosting: an accepted request whose own song is
+            # next (or just ended) is acknowledged by THIS break -- never
+            # one an announcement rides (it keeps its precedence)
+            # only a writer that can say it: the Smart DJ planner or the
+            # floor (the free-text model's prompt has no request in it)
+            if planner_active or floor_writes:
+                _bind_request_ack(token, queue_id, session, context, ack_sides,
+                                  now_dt, db_path)
+        welcome = _sign_on_holds(context)
+        if context.get("seasonal_moment") and (
+                context.get("calendar_event") or context.get("upcoming_event")
+                or context.get("announcement_required") or welcome):
+            # a personal calendar entry or an announcement owns the extra
+            # clause: the household's own day beats a public one (and a
+            # welcome back is the station's own day)
+            context.pop("seasonal_moment", None)
+            service_aired.pop("seasonal", None)
+        if welcome:
+            # optional enrichment yields to the welcome back; its history
+            # is untouched
+            station_sign_on.room(context)
+        if welcome and welcome_manual and not planner_active \
+                and dj_writer.llm_in_use(deps.get("llm_fn")):
+            # a manual Talk Now that owes welcome-back material, on an
+            # install whose only writer is the free-text one: the built-in
+            # host writes it (no model call), when there is a track to host
+            # from; otherwise the break is written as it always was and the
+            # welcome stays owed
+            import required_hosting
+            if required_hosting.hostable(context):
+                context["required_hosting_only"] = True
+                context["planner_declined_reason"] = MANUAL_WELCOME_REASON
+        # a due acknowledgment is the station's to say: a prepared story or
+        # Talk sentences would host this break without it (they stay
+        # eligible for the next one) -- and so is a welcome back
         story = (_music_story_stage(token, queue_id, planner_boundary,
                                     context, resolved, now_dt, deps, db_path)
-                 if scheduled else None)
-        if story is None and scheduled and planner_active:
+                 if scheduled and not context.get("request_ack")
+                 and not welcome else None)
+        if story is None and scheduled and planner_active and not welcome:
             _preview_callback(token, session, resolved, context, now_dt,
                               db_path)
         if story is not None:
@@ -5991,7 +6611,9 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
             # model call at air time (split_hosting / dj_memory).
             context["story_break"] = story
             _announcement_room(context)
-        elif scheduled and _talk_stage(token, context, now_dt, db_path):
+        elif scheduled and not context.get("request_ack") and not welcome \
+                and _talk_stage(token, context, now_dt, db_path,
+                                offer_to_planner=planner_active):
             # Talk mode hosts this break from cached Music Assistant
             # sentences (music_talk_adapter): no planner call, no model
             # call at air time.
@@ -5999,7 +6621,11 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
         elif planner_active:
             # Smart DJ (smart_dj): one bounded, grounded planner decision
             # per eligible boundary -- speak, or say nothing. Manual
-            # intents skip it: the listener asked for this break.
+            # intents skip it (the listener asked for this break), except
+            # inside a welcome session, where the planner is asked so the
+            # break can carry the welcome and is never allowed silence
+            # (`must_speak`: any decline hands the break to the built-in
+            # host).
             if getattr(planner_fn, "writer_style", None) == smart_dj.WRITER_P2:
                 # P2's qualified room: the prompt's ceiling, the cleaner's
                 # cap, required-hosting completion and the floor all read
@@ -6007,11 +6633,27 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
                 context["max_words"] = smart_dj.P2_MAX_WORDS
                 context["writer_style"] = smart_dj.WRITER_P2
             _announcement_room(context)
-            outcome = _smart_dj_stage(token, queue_id, planner_boundary,
-                                      context, resolved, service_offered,
-                                      planner_fn, now_dt, db_path,
-                                      next_decision_at=planner_next_at,
-                                      render_deadline=render_deadline)
+            # the model is never given the Seasonal moment; the built-in host
+            # gets it back for any break it takes (_withhold_seasonal)
+            withheld = _withhold_seasonal(context)
+            try:
+                import seasonal_context
+                if seasonal_context.required_reminder(sz_resolved):
+                    # the reminder's evening, owed in this break or not: the
+                    # clock change is the station's to say (_smart_dj_stage)
+                    context[CLOCK_CHANGE_EVENING] = True
+            except Exception:  # noqa: BLE001
+                logger.warning("clock-change evening check failed", exc_info=True)
+            try:
+                outcome = _smart_dj_stage(token, queue_id, planner_boundary,
+                                          context, resolved, service_offered,
+                                          planner_fn, now_dt, db_path,
+                                          next_decision_at=planner_next_at,
+                                          render_deadline=render_deadline,
+                                          must_speak=welcome_manual)
+            finally:
+                if withheld is not None:
+                    context["seasonal_moment"] = withheld
             if outcome is not None:
                 return outcome
         else:
@@ -6024,6 +6666,18 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
                           render_deadline=render_deadline)
         if not ok:
             return "render_failed"
+        if context.get("request_ack"):
+            _note_request_ack_spoken(token, context, db_path)
+        if context.get("sign_on"):
+            # which welcome-back break this is, and the calendar entry its
+            # words said; it counts once the break completes on air
+            try:
+                aired = (get_break(token, db_path) or {}).get("spoken_text") or ""
+                _note(token, {"sign_on": station_sign_on.record(context, aired)},
+                      db_path)
+            except Exception:  # noqa: BLE001
+                logger.warning("sign-on record failed (break unaffected)",
+                               exc_info=True)
         if context.get("semantic_themes"):
             # The cooldown/repetition ledger IS break telemetry -- no
             # bespoke state file.
@@ -6041,7 +6695,11 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
             # composition -- and keep only the concepts genuinely spoken.
             try:
                 aired_brk = get_break(token, db_path) or {}
-                final_text = aired_brk.get("spoken_text") or ""
+                # what the DJ said: a riding announcement read word for
+                # word records no clock and no weather for the station
+                import required_hosting as _rh_own
+                final_text = _rh_own.dj_own_text(
+                    aired_brk.get("spoken_text") or "", context)
                 heard = dj_context.spoken_service_concepts(
                     final_text, service_offered)
                 # atmosphere records what it SAID: a code-owned daylight line
@@ -6053,6 +6711,15 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
                     heard = set(heard) | {"daylight"}
                 service_aired = {k: v for k, v in service_aired.items()
                                  if k in heard}
+                if "weather_forecast" in service_aired:
+                    # only the forecast items the listener actually heard
+                    # (a full outlook half-said records its said half)
+                    fx = dj_context.forecast_aired_sig(final_text,
+                                                       service_offered)
+                    if fx:
+                        service_aired["weather_forecast"] = fx
+                    else:
+                        service_aired.pop("weather_forecast", None)
                 # the supplied clock the text stated (exact or an equivalent
                 # form): the fact the five-minute time gap is measured from
                 clock = dj_context.spoken_clock(final_text, service_offered)
@@ -6062,6 +6729,23 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
                 logger.warning("spoken service check failed (recording "
                                "nothing)", exc_info=True)
                 service_aired = {}
+        if context.get("seasonal_moment"):
+            # Seasonal Awareness: recorded only when the words that will air
+            # mention the occasion -- song titles, artists, albums and the
+            # station name masked first ("Last Christmas" is not a mention);
+            # on a Smart DJ break, only the station's own sentence
+            # (_seasonal_said)
+            try:
+                aired_text = (get_break(token, db_path) or {}).get("spoken_text") or ""
+                if _seasonal_said(aired_text, context):
+                    service_aired = {**(service_aired or {}),
+                                     "seasonal": str(context["seasonal_moment"].get("sig"))}
+                else:
+                    service_aired.pop("seasonal", None)
+            except Exception:  # noqa: BLE001
+                logger.warning("seasonal spoken check failed (recording nothing)",
+                               exc_info=True)
+                service_aired.pop("seasonal", None)
         if service_aired:
             _note(token, {"service_aired": service_aired}, db_path)
         if calendar_marks and context.get("calendar_event"):
@@ -6078,6 +6762,36 @@ def _schedule_once(queue_id: str, session: dict[str, Any], now_dt: datetime,
                     marks = {**(marks or {}), **calendar_marks}
             except Exception:  # noqa: BLE001
                 logger.warning("calendar mark check failed (band kept)",
+                               exc_info=True)
+        if isinstance(context.get("sign_on"), dict) and \
+                context["sign_on"].get("calendar_more"):
+            # a welcome back's all-day entries named after the lead: marked
+            # as mentioned once said, as the lead is
+            try:
+                aired = (get_break(token, db_path) or {}).get(
+                    "spoken_text") or ""
+                more = station_sign_on.more_marks(context, aired)
+                if more:
+                    marks = {**(marks or {}), "calendar": {
+                        **((marks or {}).get("calendar") or {}), **more}}
+            except Exception:  # noqa: BLE001
+                logger.warning("sign-on calendar mark check failed",
+                               exc_info=True)
+        if isinstance(context.get("talk_offered"), dict) and \
+                context["talk_offered"].get("entries") and context.get("smart_dj"):
+            # Talk sentences the planner's AIRED copy cited and SAID: they
+            # rest and are remembered exactly as a Talk break's facts are
+            try:
+                aired = (get_break(token, db_path) or {}).get(
+                    "spoken_text") or ""
+                told = music_talk_adapter.commit_aired(
+                    token, context["talk_offered"]["entries"],
+                    list((context["smart_dj"].get("fact_ids")) or []), aired,
+                    now_dt)
+                if told:
+                    _note(token, {"talk_aired_by_planner": told}, db_path)
+            except Exception:  # noqa: BLE001
+                logger.warning("talk fact commit failed (facts stay eligible)",
                                exc_info=True)
         if context.get("knowledge_facts") and context.get("smart_dj"):
             # FACT NOVELTY COMMITS HERE AND NOWHERE ELSE. Not when the
@@ -6558,6 +7272,30 @@ def verify_placement(queue_id: str, state: dict[str, Any] | None,
     return "vanished"
 
 
+def note_track_on_crossfade(token: str, delivery: Any, db_path=None) -> bool:
+    """Record `program_track_on_crossfade_queue` in this break's telemetry
+    when ma_queue's delivery report says its audio went in as a TRACK (any
+    fallback: the setting off, an unlevelled clip, a dynamic queue) on a
+    queue with crossfade on. MA crossfades a track into the songs on
+    either side, so its first and last words can play under the music;
+    Broadcast Diagnostics shows it at the queue insert, so the Owner can
+    see why a break sounded clipped. Best effort: an injected insert that
+    reports nothing, or any fault, records nothing."""
+    try:
+        import ma_queue
+        if not (isinstance(delivery, dict)
+                and delivery.get(ma_queue.PROGRAM_TRACK_ON_CROSSFADE) is True):
+            return False
+        _note(token, {ma_queue.PROGRAM_TRACK_ON_CROSSFADE: {
+            "reason": delivery.get("track_reason"),
+            "crossfade_enabled": True}}, db_path)
+        return True
+    except Exception:  # noqa: BLE001 - a diagnostic never fails a break
+        logger.debug("program_track_on_crossfade_queue note failed",
+                     exc_info=True)
+        return False
+
+
 def try_insert(token: str, now: datetime | None = None,
                state_fn: Callable[[str], dict[str, Any]] | None = None,
                insert_fn: Callable[..., None] | None = None,
@@ -6636,7 +7374,8 @@ def try_insert(token: str, now: datetime | None = None,
         return outcome
     try:
         _stamp(token, "enqueue", service_clock.legacy_now(), db_path)
-        do_insert(brk["queue_id"], audio_url(token), BREAK_ITEM_TITLE, BREAK_ITEM_ARTIST)
+        delivery = do_insert(brk["queue_id"], audio_url(token),
+                             BREAK_ITEM_TITLE, BREAK_ITEM_ARTIST)
     except Exception as exc:  # noqa: BLE001
         logger.warning("dj break %s enqueue failed: %s", token, exc)
         try:
@@ -6651,6 +7390,7 @@ def try_insert(token: str, now: datetime | None = None,
         _trace_insert(token, INSERT_MA_FAILURE, state, now_dt, db_path,
                       detail=type(exc).__name__)
         return "failed"
+    note_track_on_crossfade(token, delivery, db_path)
     # Read back what MA did with it. Only for the real insert, or a caller
     # that supplies the read: an injected insert_fn queues into nothing a
     # real read could see.
@@ -8092,7 +8832,10 @@ def stale_at_serve(brk: dict[str, Any] | None,
             anchor = None
         if anchor is not None:
             late = (local_now - anchor).total_seconds()
-            if late > CLOCK_MAX_DRIFT_S:
+            # a supplied form inside its own window is still true (ED-004,
+            # the same rule clock_still_true applies before the hand-over)
+            if late > CLOCK_MAX_DRIFT_S and not _clock_form_still_true(
+                    str(spoken), anchor, local_now):
                 return {"why": "stale_clock", "clock": str(spoken),
                         "late_s": round(late), "bound_s": CLOCK_MAX_DRIFT_S}
     return None
@@ -8152,6 +8895,83 @@ def audio_available(token: str, db_path=None,
         stone = program_audio.tombstone()
         return (200, stone) if stone else (410, None)
     return 200, path
+
+
+# --- listen again (a person hearing an aired break once more, locally) ---------
+
+#: The shape of a public program ref (now_playing.program_ref).
+_REF_RE = re.compile(r"^[a-f0-9]{16}$")
+
+REPLAY_OK = "ok"
+REPLAY_EXPIRED = "expired"      # it aired; its recording is no longer kept
+REPLAY_UNKNOWN = "unknown"      # nothing here ever had that ref
+
+
+def replay_file(token: str | None, audio_path: str | None,
+                state: str | None) -> Path | None:
+    """The original recording of an AIRED break, if it is still kept.
+
+    Only a completed break has one worth hearing again, and only the file
+    render_break wrote for that token counts -- the same identity check the
+    transport route makes, so a row can never point this at anything else.
+    Pure and read-only: one stat."""
+    if state != "completed" or not token or not audio_path:
+        return None
+    if not _TOKEN_RE.match(token):
+        return None
+    path = Path(audio_path)
+    if path != audio_dir() / f"{token}.mp3":
+        return None
+    try:
+        return path if path.is_file() else None
+    except OSError:
+        return None
+
+
+def replay_audio(ref: str | None, db_path=None) -> tuple[str, Path | None]:
+    """(REPLAY_*, path) for LISTEN AGAIN, addressed by the break's PUBLIC ref.
+
+    This is not the transport route and must never become it. That route
+    (`audio_available`) is Music Assistant's: it answers by token, serves a
+    silence in place of a finished break, revokes a break asked for too late
+    and records every whole-file fetch as delivery evidence. A person
+    pressing "listen again" wants the opposite on every count -- the real
+    words of a break that already aired, and no trace that they asked.
+
+    So this READS and does nothing else: no row is written, no state moves,
+    nothing is noted as served, and nothing reaches Music Assistant. It is
+    asked by ref because the token is the transport route's credential and
+    no screen ever holds it (now_playing.program_ref); the ref is resolved
+    against the retained rows, a few hundred at most.
+
+    `expired` is said only for a ref this installation can still vouch for:
+    a retained row whose file is gone, or a token the retirement ledger
+    remembers. Anything else is `unknown`."""
+    if not _REF_RE.match(ref or ""):
+        return REPLAY_UNKNOWN, None
+    import now_playing
+    import program_tokens
+    c = _connect(db_path)
+    try:
+        rows = c.execute(
+            "SELECT token, audio_path, state FROM dj_breaks").fetchall()
+        for token, audio_path, state in rows:
+            if now_playing.program_ref("dj_break", token) != ref:
+                continue
+            path = replay_file(token, audio_path, state)
+            return (REPLAY_OK, path) if path else (REPLAY_EXPIRED, None)
+        try:
+            retired = c.execute(
+                "SELECT token FROM retired_program_tokens WHERE kind = ?",
+                (program_tokens.KIND_DJ,)).fetchall()
+        except sqlite3.Error:
+            retired = []
+    finally:
+        c.close()
+    for (token,) in retired:
+        if now_playing.program_ref("dj_break", token) == ref:
+            return REPLAY_EXPIRED, None
+    return REPLAY_UNKNOWN, None
 
 
 # --- read-only status (GET /dj/status; Music Brain is the state authority) ----
@@ -8247,6 +9067,11 @@ def _status_queue(dj: dict[str, Any], db_path=None) -> str | None:
             return target
     except Exception:
         logger.debug("dj status: ownership resolve failed", exc_info=True)
+    try:
+        import ma_observer
+        outputs = ma_observer._listed_outputs(outputs) or {}
+    except Exception:  # noqa: BLE001
+        pass
     enabled = outputs.get("enabled") or []
     return enabled[0] if enabled else None
 
@@ -8259,8 +9084,9 @@ def status_snapshot(now: datetime | None = None,
     STRICTLY read-only: no settings writes, no break creation, no queue
     writes, no lifecycle mutation. The optional MA read (state_fn) is used
     only to estimate seconds-to-air from the current track's remaining time
-    when the scheduler target alone cannot answer; any MA failure simply
-    yields a null estimate.
+    when the scheduler target alone cannot answer (no slot, a slot gone by,
+    or a slot the current track runs past); any MA failure simply yields
+    the slot, or a null estimate.
 
     Statuses: off / idle / waiting / warming / preparing / ready / up_next /
     on_air, plus speech_off (DJ on, DJ speech switched off: no ordinary
@@ -8318,7 +9144,8 @@ def status_snapshot(now: datetime | None = None,
         last_row = None
         if queue_id:
             r = c.execute(
-                "SELECT spoken_text, updated_at, telemetry, token FROM dj_breaks "
+                "SELECT spoken_text, updated_at, telemetry, token, audio_path "
+                "FROM dj_breaks "
                 "WHERE queue_id = ? AND state = 'completed' "
                 "ORDER BY updated_at DESC LIMIT 1", (queue_id,)).fetchone()
             if r:
@@ -8327,6 +9154,10 @@ def status_snapshot(now: datetime | None = None,
                 except (TypeError, ValueError):
                     tel = {}
                 last_row = {"completed_at": r[1], "id": _public_ref(r[3]),
+                            # Listen again: is the original recording still
+                            # kept? Decided here, from the row and the file.
+                            "audio_available": replay_file(
+                                r[3], r[4], "completed") is not None,
                             **_break_detail(tel, r[0] or "")}
                 if tel.get("coverage"):   # not all of it was heard
                     last_row["coverage"] = tel["coverage"]["verdict"]
@@ -8425,6 +9256,25 @@ def status_snapshot(now: datetime | None = None,
                        - now_dt).total_seconds()
             except (TypeError, ValueError):
                 eta = None
+        if eta is not None and eta > 0:
+            # The slot is still ahead, but a break airs only at a song's
+            # end. When the song now playing runs past the slot (or ends
+            # within BOUNDARY_SLACK_S of it), that end IS the airtime --
+            # the same rule estimated_air_at gives the writer. Counting
+            # down to the slot itself reached zero in the middle of an
+            # 8:52 song and then jumped back up to the song's remaining six
+            # minutes. Unknowable (paused, buffer moved on,
+            # MA unreadable): the slot stands.
+            try:
+                import ma_queue
+                read_state = state_fn or ma_queue.queue_state
+                at = estimated_air_at(
+                    read_state(queue_id),
+                    {"telemetry": {"target_air_at": target_iso}}, now_dt)
+                if at is not None:
+                    eta = max(0.0, (at - now_dt).total_seconds())
+            except Exception:  # noqa: BLE001 - the slot stands
+                pass
         if eta is None or eta <= 0:
             # No usable slot target, or the slot already went by (a missed
             # break, DJ off through a slot, a queue rewind that moved the
@@ -8561,6 +9411,9 @@ def _bind_announcement_carrier(token: str, queue_id: str,
         return
     context["announcement_required"] = {
         "message": carrier["copy"], "occurrence_id": carrier["occurrence_id"]}
+    if carrier.get("verbatim"):
+        # exact words: said word for word, and the floor leads into them
+        context["announcement_required"]["verbatim"] = True
     _note(token, {"announcement": {k: v for k, v in carrier.items()
                                    if k != "copy"}}, db_path)
 
@@ -8887,6 +9740,14 @@ def on_music_track_start(session: dict[str, Any], queue_id: str,
                                                db_path)
         except Exception:
             logger.warning("news music hook failed (music unaffected)",
+                           exc_info=True)
+        # Alpha 7: an ANNOUNCE NOW parked behind the speech just completed
+        # goes now, not at its next re-check (its send gate still decides)
+        try:
+            import announce_now
+            announce_now.speech_ended(queue_id)
+        except Exception:
+            logger.warning("announce_now wake failed (music unaffected)",
                            exc_info=True)
         _news_pass(session, queue_id, now_dt, deps, db_path)
         _announcements_pass(session, queue_id, now_dt, deps, db_path)

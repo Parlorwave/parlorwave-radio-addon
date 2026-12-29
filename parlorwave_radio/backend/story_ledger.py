@@ -388,7 +388,7 @@ _TITLE_NEXT = re.compile("(?:['\u2019]s)?\\s+[A-Z]|[\"*\u201d]|['\u2019](?!\\w)"
 
 def _named(text: str, m: re.Match, titles: frozenset[str] | set[str]) -> bool:
     """Is the capitalised negation or hedge at `m` a name, not the word? A
-    title this text names ("Nowhere Bells", the album; "Rumours of Rain"), a word inside a
+    title this text names ("Nowhere Bells", the album; "Whispers of Rain"), a word inside a
     clause ("the song No Harbour", "with Nobody's Pilot"), or a title-cased
     phrase after a quote or a comma ("No Harbour"). Opening a sentence or a
     clause it is the word -- "No recordings were used.", "None of the takes
@@ -442,8 +442,8 @@ def _negated(clause: str, titles: frozenset[str] | set[str] = frozenset()) -> bo
 
 def _hedge(text: str, titles: frozenset[str] | set[str] = frozenset(),
            pattern: re.Pattern = _HEDGE) -> re.Match | None:
-    """The text's first hedge, or None: not a title's ("Rumours",
-    "Reasonable Doubt")."""
+    """The text's first hedge, or None: not a title's ("Maybe Tomorrow",
+    "Probably Fine")."""
     for m in pattern.finditer(text):
         if not _named(text, m, titles):
             return m

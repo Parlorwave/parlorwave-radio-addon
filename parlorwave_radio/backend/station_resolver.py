@@ -718,7 +718,9 @@ def _scores(pool: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
              "album": t.get("album") or ""})
         out[t["path"]] = {"public_score": score, "is_intro": intro,
                           "is_skit": skit, "holiday_tag": holiday}
-    return out
+    # the listener's ratings (track_ratings): liked drawn more, disliked never
+    import track_ratings
+    return track_ratings.merge(out, pool)
 
 
 def build_candidates(res: Resolution, *, count: int, rng: random.Random,

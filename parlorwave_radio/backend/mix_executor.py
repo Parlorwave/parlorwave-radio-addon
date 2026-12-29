@@ -214,6 +214,11 @@ def _ahead(queue_id: str, st: dict[str, Any], window_fn) -> list[dict[str, Any]]
 
 # --- the slot: is the NEXT music slot safe to give away? --------------------------
 
+def _dynamic_keeps_next() -> bool:
+    import provider_music as PM
+    return bool(PM.finite_next_kept_on_dynamic())
+
+
 def slot_problem(queue_id: str, st: dict[str, Any], *,
                  break_pending_fn: Callable[[str, str | None], bool],
                  request_pending_fn: Callable[[str], bool]) -> tuple[str, str] | None:
@@ -226,7 +231,12 @@ def slot_problem(queue_id: str, st: dict[str, Any], *,
     if state != "playing":
         return ("nothing_playing", "")
     if st.get("is_dynamic") is True:
-        return ("dynamic_queue", "")
+        # MA 2.11.0rc3+ keeps a finite item sent next on a dynamic queue
+        # (V1, Lab 12-06; Pandora PR3); before it the queue rebuilds
+        import provider_music as PM
+        if not PM.finite_next_kept_on_dynamic():
+            return ("dynamic_queue",
+                    "pandora" if PM.domain_of(st.get("current_item")) == "pandora" else "")
     cur, nxt = st.get("current_item"), st.get("next_item")
     for it in (nxt, cur):
         kind = _program_kind(it)
@@ -317,7 +327,9 @@ def _avoid_filter(prog: MP.Program, subject: dict[str, Any], cat, entries):
     return entries
 
 
-def _song_for_request(prog: MP.Program, r: MP.Request, cat, played, upcoming
+def _song_for_request(prog: MP.Program, r: MP.Request, cat, played, upcoming,
+                      heard: Callable[[], dict[str, str]] = lambda: {},
+                      ahead: Callable[[], list[str]] = lambda: []
                       ) -> tuple[dict[str, Any] | None, str | None]:
     """(song, None), or (None, why): "already_next" (the song is the queue's
     own next one: it plays next anyway) or "no_fresh" (any-song requests
@@ -333,23 +345,130 @@ def _song_for_request(prog: MP.Program, r: MP.Request, cat, played, upcoming
     if not _played_since(r, played):
         return mine, None                 # the pick, made against recent plays
     recent = {t.get("uri") for t in played[-60:]} | ({upcoming.get("uri")} if upcoming else set())
+    recent |= set(ahead())
     entries = MS.pool(r.subject, cat)
     if r.kind == MP.REQ_CATEGORY:
         entries = _avoid_filter(prog, r.subject, cat, entries)
+    # salted with when it was asked as well as its id: ids restart at r1
     song = MP.pick_any(entries, recent_uris=recent,
-                       avoid_artists=[t.get("artist") for t in played[-2:]], salt=r.id)
+                       avoid_artists=[t.get("artist") for t in played[-2:]],
+                       salt=f"{r.id}|{r.created_at}", last_heard=heard(),
+                       exclude=_disliked(entries))
     return (song, None) if song else (None, "no_fresh")
 
 
-def _song_for_pref(prog: MP.Program, p: MP.Pref, cat, played, upcoming
-                   ) -> dict[str, Any] | None:
+def _disliked(entries) -> set[str]:
+    """Songs the listener disliked (track_ratings): ParlorWave's own picks
+    leave them out. A song the listener names is never filtered here."""
+    try:
+        import track_ratings
+        return track_ratings.disliked_uris(entries)
+    except Exception:  # noqa: BLE001 - a rating read never stops the music
+        return set()
+
+
+def _song_for_pref(prog: MP.Program, p: MP.Pref, cat, played, upcoming,
+                   heard: Callable[[], dict[str, str]] = lambda: {},
+                   ahead: Callable[[], list[str]] = lambda: [],
+                   allow_relax: bool = True) -> dict[str, Any] | None:
     import mix_subjects as MS
     entries = _avoid_filter(prog, p.subject, cat, MS.pool(p.subject, cat))
     recent = [t.get("uri") for t in played[-60:]] + ([upcoming["uri"]] if upcoming else [])
     avoid = [t.get("artist") for t in played[-2:]] + (
         [upcoming.get("artist")] if upcoming else [])
+    # never a song already coming up further down the queue: the least
+    # recently heard songs are exactly what a station runway holds
     return MP.pick(entries, p, recent_uris=recent, avoid_artists=avoid,
-                   exclude=[r.uri for r in prog.requests])
+                   exclude=[r.uri for r in prog.requests] + ahead() + sorted(_disliked(entries)),
+                   last_heard=heard(), allow_relax=allow_relax)
+
+
+def once_ahead(queue_id: str, st: dict[str, Any], window_fn,
+               known: list[dict[str, Any]] | None = None) -> Callable[[], list[str]]:
+    """The uris queued after the current item (_ahead), read at most once
+    and only if a pick needs them; unplaceable is none."""
+    memo: list[list[str]] = []
+
+    def _get() -> list[str]:
+        if not memo:
+            items = known if known is not None else _ahead(queue_id, st, window_fn)
+            memo.append([u for u in (str((as_track(i) or {}).get("uri") or "")
+                                     for i in items or []) if u])
+        return memo[0]
+    return _get
+
+
+def once_heard(heard_fn: Callable[[], dict[str, str]] | None) -> Callable[[], dict[str, str]]:
+    """`heard_fn` read at most once, and only if a pick needs it; anything
+    unreadable is no history (the pick it would have made without it)."""
+    memo: list[dict[str, str]] = []
+
+    def _get() -> dict[str, str]:
+        if not memo:
+            try:
+                got = heard_fn() if heard_fn else {}
+            except Exception:  # noqa: BLE001 - history only orders; never a reason to fail
+                logger.warning("mix play history unreadable: picking without it",
+                               exc_info=True)
+                got = {}
+            memo.append(dict(got) if isinstance(got, dict) else {})
+        return memo[0]
+    return _get
+
+
+# --- standing programming (the Programming Calendar's overlay, N6 section 2) ----------
+
+def _overlay(standing_fn, now: datetime, prog: MP.Program | None) -> list[MP.Pref]:
+    """The calendar's overlay for this tick; anything unreadable is none
+    (the calendar never costs the listener's music)."""
+    try:
+        prefs, _held = standing_fn(now, prog)
+        return [p for p in prefs or [] if isinstance(p, MP.Pref)]
+    except Exception:  # noqa: BLE001
+        logger.warning("standing programming unavailable at this boundary", exc_info=True)
+        return []
+
+
+def _view(queue_id: str, session_id: str | None, prog: MP.Program | None,
+          overlay: list[MP.Pref]) -> MP.Program | None:
+    """The per-tick view the choice is made over: the listener's program
+    plus the overlay. Never stored."""
+    if not overlay:
+        return prog
+    base = prog or MP.Program(queue_id=queue_id, session_id=session_id)
+    return replace(base, prefs=base.prefs + tuple(overlay))
+
+
+def _ranked_standing(view: MP.Program, order: dict[str, int], played, upcoming,
+                     members) -> list[MP.Pref]:
+    """N6 section 4 among the due preferences: the listener's own mix first
+    (in mix_program.ranked's order), then the calendar's policies, most
+    specific first (the overlay's own order)."""
+    due = MP.ranked(view, played, upcoming, members)
+    return ([p for p in due if p.id not in order]
+            + sorted((p for p in due if p.id in order), key=lambda p: order[p.id]))
+
+
+def _choose_standing(view: MP.Program, order: dict[str, int], played, upcoming,
+                     members) -> tuple[str, Any] | None:
+    """mix_program.choose with N6 section 4's precedence: a listener's own
+    waiting request, then any other waiting request (a due scheduled
+    one-shot), each oldest first; then _ranked_standing."""
+    waiting = [r for r in view.requests if r.state == MP.WAITING]
+    if waiting:
+        return ("request", sorted(waiting, key=lambda r: (
+            r.origin_kind != MP.LISTENER_REQUEST, r.created_at, r.id))[0])
+    due = _ranked_standing(view, order, played, upcoming, members)
+    return ("pref", due[0]) if due else None
+
+
+def _record_standing(standing_record_fn, pref_id: str, event: str, **kw) -> bool:
+    try:
+        return bool(standing_record_fn(pref_id, event, **kw))
+    except Exception:  # noqa: BLE001
+        logger.warning("standing programming record failed (%s %s)", event, pref_id,
+                       exc_info=True)
+        return False
 
 
 # --- one boundary -----------------------------------------------------------------
@@ -364,15 +483,40 @@ def tick(queue_id: str, now: datetime, *, store,
          request_pending_fn: Callable[[str], bool] = lambda q: False,
          window_fn: Callable[..., dict[str, Any]] | None = None,
          sleep: Callable[[float], None] = time.sleep,
-         only_request: str | None = None) -> dict[str, Any]:
+         only_request: str | None = None,
+         heard_fn: Callable[[], dict[str, str]] | None = None,
+         standing_fn: Callable[[datetime, MP.Program | None],
+                               tuple[list[MP.Pref], list[dict[str, Any]]]] | None = None,
+         standing_record_fn: Callable[..., bool] | None = None) -> dict[str, Any]:
     """Consult the program for `queue_id` at `now` (the station clock,
     aware) and insert at most one song. Returns {action, reason, ...};
     `action` is "inserted", "expired" or "none". With `only_request`, the
     one request the listener just asked for is the only candidate (the
-    conversation's immediate attempt). Never raises."""
+    conversation's immediate attempt). `heard_fn` is the household's actual
+    plays, {uri: when it last started} (mix_api._heard); a pick prefers the
+    songs heard least recently, and without it picks as before. Never
+    raises.
+
+    STANDING PROGRAMMING (the Programming Calendar, N6 section 2), only when
+    the caller wires both doors: `standing_fn(now, program)` is the
+    calendar's overlay for this queue and instant, ([Pref], [held]), built
+    with the listener's program read only; `standing_record_fn(pref_id,
+    event, uri=, now=, queue_item_id=)` records a song put in for an overlay
+    preference in the CALENDAR's ledger -- "inserted" durably before the one
+    write, then "confirmed" or "failed". The choice is made over a per-tick
+    view, the listener's program plus the overlay, in N6 section 4's order:
+    the listener's request, a due scheduled one-shot, the listener's own
+    mix, then the calendar's policies. The same gates, the same one insert
+    next and the same read-back apply to every song. Only the listener's
+    program is ever written to `store`; an overlay preference never is. The
+    overlay plays no part in `only_request`'s immediate attempt. Without
+    `standing_fn` every step is exactly as before."""
     try:
+        heard = once_heard(heard_fn)
         prog = store.get(queue_id)
-        if prog is None:
+        standing = (standing_fn is not None and standing_record_fn is not None
+                    and not only_request)
+        if prog is None and not standing:
             return {"action": "none", "reason": "no_directive"}
         session_id, last_music_at = session_fn(queue_id)
         ended: list[tuple[str, str]] = []
@@ -383,15 +527,26 @@ def tick(queue_id: str, now: datetime, *, store,
             new, gone = MP.prune(cur, now, session_id=session_id, last_music_at=last_music_at)
             ended.extend(gone)
             return new
-        prog = store.update(queue_id, _prune)
-        if ended:
-            logger.info("mix program on %s: ended %s", queue_id, ended)
-        if prog is None:
-            return {"action": "expired", "reason": ended[0][1] if ended else "expired"}
+        # `idle`: what this tick says when nothing of the listener's is left
+        # and nothing standing runs either
+        idle = {"action": "none", "reason": "no_directive"}
+        if prog is not None:
+            prog = store.update(queue_id, _prune)
+            if ended:
+                logger.info("mix program on %s: ended %s", queue_id, ended)
+            if prog is None:
+                idle = {"action": "expired", "reason": ended[0][1] if ended else "expired"}
+                if not standing:
+                    return idle
+        overlay = _overlay(standing_fn, now, prog) if standing else []
+        if prog is None and not overlay:
+            return idle
+        order = {p.id: i for i, p in enumerate(overlay)}
 
         st = state_fn(queue_id) or {}
         history = [t for t in (history_fn(queue_id, "") or []) if t]
-        if prog.requests:
+        ahead = None
+        if prog is not None and prog.requests:
             ahead = _ahead(queue_id, st, window_fn)
             events: list[tuple[str, str]] = []
 
@@ -404,19 +559,20 @@ def tick(queue_id: str, now: datetime, *, store,
             prog = store.update(queue_id, _rec)
             if events:
                 logger.info("mix requests on %s: %s", queue_id, events)
-            if prog is None:
+            if prog is None and not overlay:
                 return {"action": "none", "reason": "no_directive"}
+        view = _view(queue_id, session_id, prog, overlay)
 
         if only_request and prog.request(only_request) is None:
             return {"action": "none", "reason": "request_gone"}
         if only_request and prog.request(only_request).state != MP.WAITING:
             return {"action": "none", "reason": "request_waiting", "detail": "request"}
-        waiting = [r for r in prog.requests if r.state == MP.WAITING]
-        if not prog.adds and not waiting:
+        waiting = [r for r in view.requests if r.state == MP.WAITING]
+        if not view.adds and not waiting:
             return {"action": "none", "reason": "not_due"}
         problem = slot_problem(queue_id, st, break_pending_fn=break_pending_fn,
                                request_pending_fn=request_pending_fn)
-        if problem is None and _request_ahead(prog) is not None:
+        if problem is None and _request_ahead(view) is not None:
             problem = ("request_waiting", "request")
         if problem:
             return {"action": "none", "reason": problem[0], "detail": problem[1]}
@@ -439,13 +595,15 @@ def tick(queue_id: str, now: datetime, *, store,
             choice = ("request", r)
         else:
             import mix_subjects as MS
-            members = {p.id: MS.member_fn(p.subject, cat) for p in prog.adds}
-            choice = MP.choose(prog, played, upcoming, members)
+            members = {p.id: MS.member_fn(p.subject, cat) for p in view.adds}
+            choice = (_choose_standing(view, order, played, upcoming, members) if standing
+                      else MP.choose(prog, played, upcoming, members))
         if choice is None:
             return {"action": "none", "reason": "not_due"}
         kind, what = choice
         if kind == "request":
-            song, why = _song_for_request(prog, what, cat, played, upcoming)
+            song, why = _song_for_request(prog, what, cat, played, upcoming, heard,
+                                          once_ahead(queue_id, st, window_fn, ahead))
             if song is None:
                 store.update(queue_id, lambda c: c.drop_request(what.id) if c else None)
                 return {"action": "none", "request": what.id, "title": what.title,
@@ -454,15 +612,28 @@ def tick(queue_id: str, now: datetime, *, store,
                                    else "request_unavailable")}
         else:
             song, dry = None, []
-            for p in MP.ranked(prog, played, upcoming, members):
-                song = _song_for_pref(prog, p, cat, played, upcoming)
+            coming = once_ahead(queue_id, st, window_fn, ahead)
+            due = (_ranked_standing(view, order, played, upcoming, members) if standing
+                   else MP.ranked(prog, played, upcoming, members))
+            # a STRICT pass first: a due preference with fresh songs takes
+            # the slot before another one repeats its oldest (relaxed)
+            for relax in (False, True):
+                for p in due:
+                    song = _song_for_pref(view, p, cat, played, upcoming, heard,
+                                          coming, allow_relax=relax)
+                    if song is not None:
+                        what = p
+                        break
+                    if not relax:
+                        dry.append(p.id)
                 if song is not None:
-                    what = p
                     break
-                dry.append(p.id)
             if song is None:
-                return {"action": "none", "reason": "pool_exhausted", "pref": dry[0] if dry
-                        else what.id}
+                out = {"action": "none", "reason": "pool_exhausted", "pref": dry[0] if dry
+                       else what.id}
+                if standing:
+                    out["standing_dry"] = [x for x in dry if x in order]
+                return out
 
         # THE LAST LOOK: the library read above can take a while. A DJ
         # break that started rendering for this boundary meanwhile has
@@ -470,7 +641,15 @@ def tick(queue_id: str, now: datetime, *, store,
         if break_pending_fn(queue_id, cur_t.get("queue_item_id")):
             return {"action": "none", "reason": "break_prepared", "detail": "break"}
         again = state_fn(queue_id) or {}
-        if (again.get("state") != "playing" or again.get("is_dynamic") is True
+        # the last look applies slot_problem's own dynamic rule: on MA
+        # 2.11.0rc3+ a finite item sent next survives a dynamic queue (a
+        # Pandora station is always dynamic), so only a queue that BECAME
+        # dynamic between the two reads, or an older MA, stops the insert
+        # (Lab 12-07 D4: the last look refused every station request)
+        if again.get("is_dynamic") is True and (st.get("is_dynamic") is not True
+                                                 or not _dynamic_keeps_next()):
+            return {"action": "none", "reason": "queue_changed", "detail": "busy"}
+        if (again.get("state") != "playing"
                 or _qid(again.get("current_item")) != _qid(cur)
                 or _qid(again.get("next_item")) != _qid(nxt)
                 or not _gate_open(again)
@@ -494,6 +673,16 @@ def tick(queue_id: str, now: datetime, *, store,
                 store.put(live.put_request(replace(
                     rr, state=MP.INSERTING, uri=uri, title=song.get("title") or rr.title,
                     artist=song.get("artist") or rr.artist, attempt_at=MP._iso(now))))
+            elif what.id in order:
+                # STANDING: asked again under the lock (a rest, a cancel or a
+                # listener's own mix said during the library read wins), and
+                # recorded in the CALENDAR's occurrence ledger before the one
+                # write -- never in the listener's program
+                if what.id not in {p.id for p in _overlay(standing_fn, now, live)}:
+                    return {"action": "none", "reason": "pref_gone", "pref": what.id}
+                if not _record_standing(standing_record_fn, what.id, "inserted", uri=uri,
+                                        now=now, queue_item_id=None):
+                    return {"action": "none", "reason": "standing_unrecorded", "pref": what.id}
             else:
                 pp = live.pref(what.id) if live else None
                 if pp is None:
@@ -509,6 +698,8 @@ def tick(queue_id: str, now: datetime, *, store,
                         c.request(what.id), state=MP.WAITING, attempt_at=None,
                         attempts=c.request(what.id).attempts + 1))
                         if c and c.request(what.id) else c)
+                elif what.id in order:
+                    _record_standing(standing_record_fn, what.id, "failed", uri=uri, now=now)
                 else:
                     store.update(queue_id, lambda c: c.put_pref(MP.unrecord_insert(
                         c.pref(what.id), uri=uri)) if c and c.pref(what.id) else c)
@@ -528,12 +719,18 @@ def tick(queue_id: str, now: datetime, *, store,
             store.update(queue_id, lambda c: c.put_request(replace(
                 c.request(what.id), state=MP.INSERTED, queue_item_id=got_qid,
                 why_waiting=None)) if c and c.request(what.id) else c)
+        elif what.id in order:
+            if got_qid:
+                _record_standing(standing_record_fn, what.id, "confirmed", uri=uri, now=now,
+                                 queue_item_id=got_qid)
         elif got_qid:
             store.update(queue_id, lambda c: c.put_pref(MP.confirm_insert(
                 c.pref(what.id), uri=uri, queue_item_id=got_qid))
                 if c and c.pref(what.id) else c)
         out = {"uri": uri, "title": song.get("title"), "artist": song.get("artist"),
                "kind": kind, ("request" if kind == "request" else "pref"): what.id}
+        if kind != "request" and what.id in order:
+            out["standing"] = True
         if confirmed:
             return dict(out, action="inserted", reason=None)
         # Not shown next, but possibly there: recorded by uri, so the next

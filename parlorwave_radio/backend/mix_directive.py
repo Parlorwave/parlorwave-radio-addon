@@ -53,7 +53,9 @@ from typing import Any, Callable, Iterable
 #: enough for an afternoon of cooking; short enough that tomorrow's music
 #: is never still Christmas because of something said today.
 DEFAULT_TTL = timedelta(hours=4)
-#: The longest a listener may ask for ("for the rest of the day").
+#: The longest a listener may ask for in HOURS ("for six hours"). "For the
+#: rest of the day" is not a duration: it lasts until the next local midnight
+#: (Owner 12-07; rest_of / mix_program.rest_of_end), whatever the hour.
 MAX_TTL = timedelta(hours=12)
 #: The listening session is over when the queue has played no music for
 #: this long. A directive never outlives its session.
@@ -78,6 +80,27 @@ REPEAT_WINDOW = 40
 MIN_TRACK_S = 120
 
 MODES = ("every",)          # weighted ("share") and avoid arrive in phase 3
+
+#: ROTATION ACROSS MIXES (A51-MR, Alpha 5.1). Given the household's actual
+#: plays -- {uri: when it last started}, any session on any queue -- a pick
+#: draws only from the songs heard LEAST recently: every candidate never
+#: heard, then the oldest heard, ROTATION_TIER_MIN of them at least and one
+#: in ROTATION_TIER_DIV of the candidates otherwise (8 of 49), ties at the
+#: tier's edge kept in. Inside the tier the draw is mildly weighted toward
+#: the oldest. History only ORDERS the candidates the existing rules left;
+#: it never removes one, so it can never cost a slot or a cadence, and with
+#: no history the pick is exactly the seeded choice it always was.
+ROTATION_TIER_MIN = 3
+ROTATION_TIER_DIV = 6
+#: WHEN THE POOL IS TOO SMALL FOR THE WINDOWS (A51-MR). The windows above
+#: keep a song out for 60 queue items, so a pool smaller than what a
+#: cadence needs in that time ("only Christmas" from 49 songs; every other
+#: song from 25) used to give the slot back to the listener's own music --
+#: silently, the listener was told nothing would run out. With `relax`, the
+#: pick instead repeats the songs this queue played LONGEST ago (the same
+#: tier, by queue position), never one of its last RELAX_MIN_GAP songs. The
+#: caller relaxes only for a pool the listener was not warned is small.
+RELAX_MIN_GAP = 8
 
 
 @dataclass(frozen=True)
@@ -439,6 +462,17 @@ def _theme_named(text: str) -> str | None:
     return None
 
 
+_REST_OF_RE = re.compile(r"\bfor the rest of the (day|afternoon|evening|night)\b", re.I)
+
+
+def rest_of(text: str) -> str | None:
+    """"day" / "afternoon" / "evening" / "night" when the sentence asks for
+    the rest of one ("for the rest of the day"), else None. The end is a
+    clock time (mix_program.rest_of_end), never a fixed length."""
+    m = _REST_OF_RE.search(str(text or ""))
+    return m.group(1).lower() if m else None
+
+
 def _ttl(text: str) -> timedelta | None:
     m = _FOR_RE.search(text)
     if not m:
@@ -623,25 +657,99 @@ def due(d: Directive, played: list[dict[str, Any]],
     return others >= d.every - 1
 
 
+def heard_any(choices: list[dict[str, Any]], last_heard: dict[str, str] | None) -> bool:
+    return bool(last_heard) and any(str(e.get("uri")) in last_heard for e in choices)
+
+
+def rotation_tier(choices: list[dict[str, Any]], last_heard: dict[str, str]
+                  ) -> list[tuple[dict[str, Any], int]]:
+    """The songs a history-aware pick may draw from, with their weights,
+    oldest first: everything never heard (weight highest), then the oldest
+    heard until the tier holds max(ROTATION_TIER_MIN, n // ROTATION_TIER_DIV),
+    plus any that last played at the same moment as the tier's newest (so
+    URI order never decides who is in). A heard song's weight is one more
+    than the number of tier songs heard after it. With n songs all heard, a
+    song just played cannot return for n - tier picks (41 of 49)."""
+    never = [e for e in choices if str(e.get("uri")) not in last_heard]
+    heard = sorted((e for e in choices if str(e.get("uri")) in last_heard),
+                   key=lambda e: (str(last_heard[str(e.get("uri"))]), str(e.get("uri"))))
+    size = max(ROTATION_TIER_MIN, len(choices) // ROTATION_TIER_DIV)
+    take = heard[:max(0, size - len(never))]
+    if take:
+        edge = str(last_heard[str(take[-1].get("uri"))])
+        take += [e for e in heard[len(take):] if str(last_heard[str(e.get("uri"))]) == edge]
+    at = [str(last_heard[str(e.get("uri"))]) for e in take]
+    out = [(e, len(take) + 1) for e in never]
+    out += [(e, sum(1 for b in at if b > a) + 1) for e, a in zip(take, at)]
+    return out
+
+
+def rotation_choice(choices: list[dict[str, Any]], rng: random.Random,
+                    last_heard: dict[str, str] | None) -> dict[str, Any]:
+    """One of `choices` (sorted, non-empty): the seeded choice as always
+    when none of them has been heard; otherwise a weighted draw from the
+    rotation tier, so randomness never reaches a song heard more recently
+    than every song in the tier."""
+    if not heard_any(choices, last_heard):
+        return rng.choice(choices)
+    tier = rotation_tier(choices, last_heard or {})
+    return rng.choices([e for e, _w in tier], weights=[w for _e, w in tier], k=1)[0]
+
+
+def relaxed_pick(entries: list[dict[str, Any]], recent_uris: Iterable[str],
+                 avoid_artists: Iterable[str], rng: random.Random,
+                 mine: Iterable[str] = ()) -> dict[str, Any] | None:
+    """The pick for a pool the windows have used up: never one of the
+    queue's last RELAX_MIN_GAP songs (`recent_uris` oldest first, ending
+    with the current and the upcoming song) nor of the mix's own latest
+    inserts (`mine`, oldest first: one MA never showed may still be in the
+    queue), and among the rest the ones the queue played longest ago
+    (rotation_tier over queue positions). None when that leaves nothing."""
+    recent = [u for u in recent_uris if u]
+    pos: dict[str, int] = {}
+    for i, u in enumerate(recent):
+        pos[u] = i
+    cut = len(recent) - RELAX_MIN_GAP
+    own = [u for u in mine if u][-min(RELAX_MIN_GAP, len(entries) // 2):] \
+        if len(entries) >= 2 else []
+    ok = [e for e in entries if pos.get(str(e.get("uri")), -1) < cut
+          and e.get("uri") not in own]
+    if not ok:
+        return None
+    avoid = {str(a or "").lower() for a in avoid_artists if a}
+    preferred = [e for e in ok if str(e.get("artist") or "").lower() not in avoid]
+    choices = sorted(preferred or ok, key=lambda e: str(e.get("uri")))
+    order = {str(e.get("uri")): f"{pos[str(e.get('uri'))]:06d}" for e in choices
+             if str(e.get("uri")) in pos}
+    return rotation_choice(choices, rng, order)
+
+
 def pick(entries: list[dict[str, Any]], d: Directive, *,
          recent_uris: Iterable[str] = (), avoid_artists: Iterable[str] = (),
-         seed: int = 0) -> dict[str, Any] | None:
+         seed: int = 0, last_heard: dict[str, str] | None = None,
+         relax: bool = False) -> dict[str, Any] | None:
     """One theme track: never one the directive put in within the repeat
     window, never one the queue played recently, preferring an artist other
     than the ones just heard. Deterministic for a seed. None when the pool
-    has nothing left that is not a repeat."""
+    has nothing left that is not a repeat. With `last_heard` (uri -> when
+    it last started playing, any session, any queue), among what is left
+    the songs heard least recently come first (rotation_choice). With
+    `relax`, a pool the windows have used up repeats what this queue played
+    longest ago instead of giving the slot up (relaxed_pick)."""
     if not entries:
         return None
+    recent_uris = list(recent_uris)
     window = max(0, min(REPEAT_WINDOW, len(entries) - 1))
     mine = [i.get("uri") for i in d.inserted][-window:] if window else []
     banned = set(mine) | {u for u in recent_uris if u}
     fresh = [e for e in entries if e.get("uri") not in banned]
     if not fresh:
-        return None
+        return relaxed_pick(entries, recent_uris, avoid_artists, random.Random(seed),
+                            mine=[i.get("uri") for i in d.inserted]) if relax else None
     avoid = {str(a or "").lower() for a in avoid_artists if a}
     preferred = [e for e in fresh if str(e.get("artist") or "").lower() not in avoid]
     choices = sorted(preferred or fresh, key=lambda e: str(e.get("uri")))
-    return random.Random(seed).choice(choices)
+    return rotation_choice(choices, random.Random(seed), last_heard)
 
 
 def record_insert(d: Directive, *, uri: str, queue_item_id: str | None,

@@ -18,8 +18,8 @@ opens through _urlopen, the ONE credential-safe transport: a redirect to
 any other origin never carries the key (optional_services.urlopen_safe,
 TASK-A5-01B / A5-01-F1). Unconditionally -- production and every test run
 the same transport, and a test that fakes these calls patches
-providers._urlopen. The keyless calls (ollama_probe, ollama_warm, Kokoro)
-still use urllib.request.urlopen, which must stay late-bound
+providers._urlopen. The keyless calls (ollama_probe, an unkeyed ollama_warm,
+Kokoro) still use urllib.request.urlopen, which must stay late-bound
 (module-attribute call, never `from urllib.request import urlopen`) --
 several tests patch it globally.
 """
@@ -110,11 +110,23 @@ def _require_llm(model: str, url: str | None = None) -> None:
         raise RuntimeError("no writing model name is configured")
 
 
+def _writer_fields(payload: dict[str, Any], think: bool | None,
+                   keep_alive: str | int | None) -> None:
+    """The configured writer's optional top-level fields, each only when it
+    is stated: an unstated one is not sent, never sent as null."""
+    if think is not None:
+        payload["think"] = bool(think)
+    if keep_alive is not None:
+        payload["keep_alive"] = keep_alive
+
+
 def ollama_generate(prompt: str, model: str, *, timeout: float,
                     format: str | dict | None = None,
                     url: str | None = None,
                     api_key: str | None = None,
-                    options: dict[str, Any] | None = None) -> dict[str, Any]:
+                    options: dict[str, Any] | None = None,
+                    think: bool | None = None,
+                    keep_alive: str | int | None = None) -> dict[str, Any]:
     """One non-streaming Ollama /api/generate call; returns the DECODED
     BODY. Callers keep their own response-field semantics (the DJ writer
     tolerates a missing 'response'; the station builder requires it), so
@@ -127,7 +139,10 @@ def ollama_generate(prompt: str, model: str, *, timeout: float,
     reliable). `options` is Ollama's per-request runtime map (num_ctx,
     num_predict, ...); omitted, the payload is exactly what it always was
     -- the Smart DJ planner is the one caller that states its context
-    window, and the free-text writer deliberately does not."""
+    window, and the free-text writer deliberately does not. `think` and
+    `keep_alive` are the configured writer's top-level request fields
+    (settings services.writer); None -- the default -- sends neither, which
+    is the request as it always was."""
     _require_llm(model, url)
     payload: dict[str, Any] = {"model": model, "prompt": prompt,
                                "stream": False}
@@ -135,6 +150,7 @@ def ollama_generate(prompt: str, model: str, *, timeout: float,
         payload["format"] = format
     if options:
         payload["options"] = dict(options)
+    _writer_fields(payload, think, keep_alive)
     # `url` and `api_key` are the CONFIGURED writer, resolved by the caller
     # at call time. Omitted, this is exactly the environment-configured
     # call it has always been.
@@ -162,6 +178,8 @@ def ollama_generate_background(prompt: str, model: str, *,
                                url: str | None = None,
                                api_key: str | None = None,
                                options: dict[str, Any] | None = None,
+                               think: bool | None = None,
+                               keep_alive: str | int | None = None,
                                cancel: Callable[[], bool] | None = None,
                                poll_s: float = 0.05) -> dict[str, Any]:
     """One STREAMING generate for background work only (story preparation).
@@ -186,6 +204,7 @@ def ollama_generate_background(prompt: str, model: str, *,
         payload["format"] = format
     if options:
         payload["options"] = dict(options)
+    _writer_fields(payload, think, keep_alive)
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -250,24 +269,35 @@ def ollama_generate_background(prompt: str, model: str, *,
 
 
 def ollama_warm(model: str, *, timeout: float,
-                keep_alive: str = "10m",
-                options: dict[str, Any] | None = None) -> None:
+                keep_alive: str | int = "10m",
+                options: dict[str, Any] | None = None,
+                url: str | None = None,
+                api_key: str | None = None) -> None:
     """Empty-prompt keep_alive poke to load the model off the critical
     path. The response body is deliberately never read (the original warm
     path never parsed it). Raises on failure -- the caller owns the
     best-effort semantics. `options` as for ollama_generate: a warm must
     load the model with the context window the calls after it will ask
-    for, or the first of them reloads it."""
-    _require_llm(model)
+    for, or the first of them reloads it.
+
+    `url` / `api_key` are the CONFIGURED writer, as for ollama_generate, so
+    the warm loads the model on the server the writer will call. Omitted,
+    this is the environment-configured, keyless poke it always was; a key
+    travels only through the credential-safe transport."""
+    _require_llm(model, url)
     payload: dict[str, Any] = {"model": model, "prompt": "", "stream": False,
                                "keep_alive": keep_alive}
     if options:
         payload["options"] = dict(options)
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(OLLAMA_URL, data=body,
-                                 headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url or OLLAMA_URL, data=body,
+                                 headers=headers)
     with writer_gate.live():               # a warm is live demand too
-        with urllib.request.urlopen(req, timeout=timeout):
+        opener = _urlopen if api_key else urllib.request.urlopen
+        with opener(req, timeout=timeout):
             pass
 
 

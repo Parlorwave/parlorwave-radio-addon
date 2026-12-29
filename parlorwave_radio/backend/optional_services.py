@@ -116,6 +116,11 @@ def resolve(kind: str, cfg: Any = None) -> dict[str, Any]:
     else:
         out["provider"] = str(stored.get("provider") or "ollama")
         out["model"] = str(stored.get("model") or "")
+        # The optional inference options and fallback writer, as STORED
+        # (effective_writer decides whether they apply).
+        out["stored_extras"] = {k: stored.get(k)
+                                for k in ("num_ctx", "think", "keep_alive",
+                                          "fallback") if k in stored}
         if not base:
             env_url, env_model = _env_writer(cfg)
             if env_url:
@@ -297,6 +302,13 @@ def effective_writer(cfg: Any = None) -> dict[str, Any]:
         "api_key": "",
         "usable": False,
         "reason": "",
+        # The optional inference options and fallback writer (settings
+        # services.writer, Unified inference 2026-12-06). None = not
+        # configured = the request the writer has always sent.
+        "num_ctx": None,
+        "think": None,
+        "keep_alive": None,
+        "fallback": None,
     }
     if not base:
         out["reason"] = NOT_CONFIGURED
@@ -318,7 +330,45 @@ def effective_writer(cfg: Any = None) -> dict[str, Any]:
     out.update(mode=WRITER_MODE_LLM, source=source or SOURCE_FALLBACK,
                endpoint=endpoint, model=model,
                api_key=key, usable=True)
+    if source == SOURCE_SETTINGS:
+        # EVERY HALF FROM ONE SOURCE, again: the options and the fallback
+        # are settings, so they belong to a settings writer only. An
+        # environment writer is exactly the request it always was.
+        extras = res.get("stored_extras") or {}
+        out.update(_writer_options(extras))
+        out["fallback"] = _fallback_writer(extras.get("fallback"))
     return out
+
+
+def _writer_options(node: Any) -> dict[str, Any]:
+    try:
+        import settings as settings_mod
+        return settings_mod.writer_inference(node)
+    except Exception:  # noqa: BLE001 - an unreadable option is no option
+        return {"num_ctx": None, "think": None, "keep_alive": None}
+
+
+def _fallback_writer(node: Any) -> dict[str, Any] | None:
+    """The FALLBACK writer as the runtime uses it, or None.
+
+    Stated beside the primary in settings (services.writer.fallback):
+    an Ollama address and a model, with its own optional key and inference
+    options. Half a fallback -- no address, no model, another provider --
+    is no fallback: the primary's failures then end where they always did.
+    """
+    if not isinstance(node, dict):
+        return None
+    if str(node.get("provider") or RUNTIME_PROVIDER) != RUNTIME_PROVIDER:
+        return None
+    base = str(node.get("base_url") or "").strip()
+    model = str(node.get("model") or "").strip()
+    endpoint = generate_url(base)
+    if not (endpoint and model):
+        return None
+    return {"provider": RUNTIME_PROVIDER, "base_url": base,
+            "endpoint": endpoint, "model": model,
+            "api_key": str(node.get("api_key") or ""),
+            **_writer_options(node)}
 
 
 def writer_runtime(cfg: Any = None) -> dict[str, Any]:
@@ -330,6 +380,10 @@ def writer_runtime(cfg: Any = None) -> dict[str, Any]:
     """
     out = dict(effective_writer(cfg))
     out["key_set"] = bool(out.pop("api_key", ""))
+    if isinstance(out.get("fallback"), dict):
+        fb = dict(out["fallback"])
+        fb["key_set"] = bool(fb.pop("api_key", ""))
+        out["fallback"] = fb
     return out
 
 

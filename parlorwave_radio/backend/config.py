@@ -97,6 +97,14 @@ Development only:
                                that is the playback.queue_hygiene setting,
                                which the engine checks on every pass -- and
                                it never touches settings. Off by default.
+    MUSICBRAIN_QUEUE_HYGIENE_ENDED
+                               "1" lets queue hygiene remove spent program
+                               items from a queue Music Assistant has marked
+                               ENDED (queue_hygiene.sweep_ended), while
+                               nothing plays. It adds to the
+                               playback.queue_hygiene setting, which is still
+                               required. Off by default: unset, the ended
+                               sweep reads nothing and removes nothing.
 
 Compatibility:
 
@@ -152,6 +160,7 @@ ENV_OBSERVER_QUEUE = "MA_OBSERVER_QUEUE"
 ENV_OBSERVER_POLL_S = "MA_OBSERVER_POLL_S"
 ENV_DEBUG_DOCS = "MUSICBRAIN_DEBUG_DOCS"
 ENV_QUEUE_HYGIENE_CONTROL = "MUSICBRAIN_QUEUE_HYGIENE_CONTROL"
+ENV_QUEUE_HYGIENE_ENDED = "MUSICBRAIN_QUEUE_HYGIENE_ENDED"
 OBSERVER_OFF, OBSERVER_SHADOW, OBSERVER_AUTHORITATIVE = "off", "shadow", "authoritative"
 OBSERVER_MODES = (OBSERVER_OFF, OBSERVER_SHADOW, OBSERVER_AUTHORITATIVE)
 OBSERVER_QUEUE_AUTO = "auto"
@@ -244,6 +253,7 @@ class Config:
     debug_docs: bool = False
     #: the manual queue-hygiene pass route exists. Not permission.
     queue_hygiene_control: bool = False
+    queue_hygiene_ended: bool = False
 
     # --- derived -------------------------------------------------------
     @property
@@ -409,6 +419,7 @@ def load(env: Mapping[str, str] | None = None) -> Config:
         observer_poll_s=get(ENV_OBSERVER_POLL_S),
         debug_docs=get(ENV_DEBUG_DOCS) == "1",
         queue_hygiene_control=get(ENV_QUEUE_HYGIENE_CONTROL) == "1",
+        queue_hygiene_ended=get(ENV_QUEUE_HYGIENE_ENDED) == "1",
     )
 
 
@@ -421,6 +432,23 @@ def current() -> Config:
     if _CURRENT is None:
         _CURRENT = load()
     return _CURRENT
+
+
+def queue_hygiene_ended(switch_file: str | None = None) -> bool:
+    """Is the ended-queue sweep switched on for this process
+    (MUSICBRAIN_QUEUE_HYGIENE_ENDED=1, or -- when `switch_file` is named --
+    that file in the station's data folder, unless the environment says
+    "0")? Any failure to read the configuration or the folder is 'no': an
+    unreadable switch never permits a removal."""
+    try:
+        if current().queue_hygiene_ended:
+            return True
+        if not switch_file or os.environ.get(ENV_QUEUE_HYGIENE_ENDED, "") == "0":
+            return False
+        import paths
+        return (Path(paths.BASE_DIR) / switch_file).is_file()
+    except Exception:  # noqa: BLE001 - never a reason to mutate
+        return False
 
 
 def reload(env: Mapping[str, str] | None = None) -> Config:
@@ -593,4 +621,5 @@ def describe(cfg: Config) -> dict[str, Any]:
         "lidarr": bool(cfg.lidarr_url),
         "debug_docs": cfg.debug_docs,
         "queue_hygiene_control": cfg.queue_hygiene_control,
+        "queue_hygiene_ended": cfg.queue_hygiene_ended,
     }

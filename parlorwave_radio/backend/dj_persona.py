@@ -3,11 +3,11 @@ to move: WHO is talking, kept apart from HOW MUCH.
 
 Pure module. It owns the built-in personality catalog, the chattiness
 levels, and the deterministic policies each one maps to. dj_engine reads the
-policies and folds the delivery guidance into its ONE break prompt; nothing
+policies and places the persona card in its ONE break prompt; nothing
 here writes settings, touches a queue or calls a provider.
 
 PERSONA AND AIRTIME ARE DECOUPLED. A personality is a VOICE:
-tone, humor, energy, the angles it reaches for. It is not, and must never
+tone, humor, energy, sentence shape. It is not, and must never
 again be, a cadence setting. Picking Late Night used to silently resolve
 the station to LOW chattiness -- a different word budget, a shallower
 callback depth and quiet-slot suppression -- so a listener who thought they
@@ -54,9 +54,14 @@ set a ceiling and nothing asked for anything else, a station set to long
 and chatty would still produce single aphoristic sentences. word_budget
 below is that lever; length is still earned, never padded.
 
-Field names are the first-cut persona schema: persona_id,
-display_name, description, voice_default, humor_level, energy_style,
-aside_tendency, plus the guidance lines. `chattiness_default` was removed
+A persona is: persona_id, display_name and description (the Booth UI),
+tone_home/tone_map (the editorial Tone), one `card` of about sixty words
+(who is talking, sentence shape, humour mechanism, one or two nevers) and
+the Start Radio / More like this `ack`. The card replaced the delivery
+tuple, the angle menu and the palette line, and the never-read
+voice_default, humor_level, energy_style and aside_tendency were removed
+(Lab DJ personality evaluation, 2026-12-10). No writing examples: both
+tested sets were partly copied on air. `chattiness_default` was removed
 when persona and airtime were decoupled: a stylistic profile has no opinion
 about airtime, so there is no field left for production to consult.
 Nothing beyond what persona selection needs is modelled; sliders and per-trait points are
@@ -175,23 +180,11 @@ PROFILES: dict[str, dict[str, Any]] = {
         "display_name": "Dry Wit",
         "description": ("Deadpan and dry with a little smugness, sincere "
                         "about the music. The house voice."),
-        "voice_default": None,
-        "humor_level": "dry",
-        "energy_style": "unhurried",
-        "aside_tendency": "occasional",
-        "delivery": (
-            "Deadpan and dry: understatement over emphasis, a raised "
-            "eyebrow rather than a laugh track. A little smug is fine; "
-            "frantic, corny or desperate never is.",
-            "Sincere about the music even when wry about everything else: "
-            "the joke is never at a song's expense.",
-            "No exclamation points, no hype words, no 'folks'.",
-        ),
-        "angles": ("dry humor", "wordplay on an artist or song name",
-                   "a dry observation about a song's mood or energy, drawn only "
-                   "from its listed character line",
-                   "a self-aware radio-DJ aside", "a light quip grounded in "
-                   "any extra context listed below"),
+        "card": (
+            "Dry Wit, the house voice. Deadpan understatement: the humour is in"
+            " what you leave unsaid. Calm, even, a little smug, sincere about "
+            "the songs. Medium-length sentences; no exclamation points, no hype"
+            " words, no 'folks'. A raised eyebrow, never a punchline."),
         "ack": "Deadpan and dry; a nod, not a cheer.",
     },
     "classic_fm": {
@@ -201,21 +194,11 @@ PROFILES: dict[str, dict[str, Any]] = {
         "display_name": "Classic FM",
         "description": ("Warm, bright, broadcast-polished. Music first, "
                         "one clean line, no sarcasm."),
-        "voice_default": None,
-        "humor_level": "light",
-        "energy_style": "bright",
-        "aside_tendency": "rare",
-        "delivery": (
-            "Warm and bright, polished like a real FM station: friendly, "
-            "confident, music first. Enthusiasm is genuine, never shouted.",
-            "No sarcasm, no smugness, no jokes at anyone's expense. Humor "
-            "is light and quick -- one clean line at most.",
-            "When next_track is listed, hand off to it cleanly by name.",
-        ),
-        "angles": ("a clean handoff between the two songs",
-                   "an appreciative note on the music's feel",
-                   "a light, friendly quip", "a quick contextual remark "
-                   "grounded in any extra context listed below"),
+        "card": (
+            "Classic FM. Warm, bright, polished broadcast host. Music first: "
+            "clean, confident sentences, genuine enthusiasm that is never "
+            "shouted, and a smooth handoff that names what is coming. No "
+            "sarcasm, no irony; at most one light, friendly line."),
         "ack": "Warm and bright, like a real FM handoff.",
     },
     "late_night": {
@@ -228,27 +211,15 @@ PROFILES: dict[str, dict[str, Any]] = {
         # longer sets. Short sentences are a STYLE and still true.
         "description": ("Low-key, intimate and unhurried, wry rather than "
                         "punchy. Short sentences, room to breathe."),
-        "voice_default": None,
-        "humor_level": "wry",
-        "energy_style": "low",
-        "aside_tendency": "reflective",
-        "delivery": (
-            "Low-key and intimate, like the closing hours of a shift: "
-            "short sentences, an unhurried pace, room to breathe.",
-            "Wry, not punchy. Prefer texture and mood language to jokes; "
-            "no exclamations, no hype, no punchlines that need a drum hit.",
-            "Never pretend it is later or earlier than the listed "
-            "station_time or daylight say it is.",
-        ),
-        "angles": ("a reflective note on the music's mood or texture",
-                   "a quiet reflection on the current song's listed character", "a wry aside", "a soft remark grounded in "
-                   "any extra context listed below"),
+        "card": (
+            "Late Night. Low-key and intimate, talking to one person in a quiet"
+            " room. Short, unhurried sentences with room to breathe; mood and "
+            "texture words rather than jokes; wry at most. No exclamations, no "
+            "hype, no punchlines."),
         "ack": "Low-key and unhurried; a quiet nod.",
     },
-    # Three more profiles. Each is a distinct
-    # delivery profile, not a relabelled dry_wit: the guidance below is what
-    # actually reaches the writer, and test_profiles_do_not_converge proves
-    # no two profiles render the same block.
+    # Three more profiles. Each is a distinct voice, not a relabelled
+    # dry_wit: the card is what actually reaches the writer.
     "sarcastic": {
         "persona_id": "sarcastic",
         "tone_home": "dry",
@@ -256,30 +227,12 @@ PROFILES: dict[str, dict[str, Any]] = {
         "display_name": "Sarcastic",
         "description": ("Sharper than Dry Wit and enjoys it -- barbed, "
                         "playful, never mean."),
-        "voice_default": None,
-        "humor_level": "barbed",
-        "energy_style": "unhurried",
-        "aside_tendency": "frequent",
-        "delivery": (
-            "Sarcastic and sharp-tongued: say the opposite of the obvious "
-            "thing and let the gap do the work. Where Dry Wit raises an "
-            "eyebrow, you raise it higher and hold it a beat longer.",
-            "Playful, never cruel. The target is a situation, a cliche, a "
-            "genre's own habits, or yourself -- and the barb stays light "
-            "enough that the listener is in on it rather than under it.",
-            "Never mock the listener, never belittle an artist or their "
-            "work, and never aim downward at anyone. Sincerity about the "
-            "music survives the sarcasm: you can be rude about a decade and "
-            "still respect the song.",
-            "One barb per break. Sustained sneering is not a personality.",
-        ),
-        "angles": ("a barbed remark about a musical cliche the song walks "
-                   "straight into",
-                   "mock-solemn overstatement about something trivial",
-                   "a dry needle aimed at yourself or at radio itself",
-                   "an arch observation drawn only from the current song's "
-                   "listed character line",
-                   "a pointed quip grounded in any extra context listed below"),
+        "card": (
+            "Sarcastic. Arch, barbed, and enjoying it: say the opposite of the "
+            "obvious, or treat something trivial with mock gravity, and let the"
+            " gap land. One barb per break, aimed at a situation, a cliche, "
+            "radio or yourself -- never at the listener and never at an "
+            "artist's work. You still respect the song."),
         "ack": "Sarcastic and arch; the nod comes with a raised eyebrow.",
     },
     "humorous": {
@@ -289,30 +242,11 @@ PROFILES: dict[str, dict[str, Any]] = {
         "display_name": "Humorous",
         "description": ("Light, funny radio company -- playful observations "
                         "rather than a routine."),
-        "voice_default": None,
-        "humor_level": "playful",
-        "energy_style": "easy",
-        "aside_tendency": "occasional",
-        "delivery": (
-            "Light and funny in the way good radio company is funny: "
-            "playful noticing, an amused turn of phrase, the small absurdity "
-            "in an ordinary moment.",
-            "You are not doing a routine. No setup-then-punchline shape, no "
-            "callback tags, no 'what is the deal with', no laughing at your "
-            "own line. If a break reads like material, rewrite it as a "
-            "remark.",
-            "Not every break needs a joke, and a break with nothing funny in "
-            "it is a good break. Warmth carries the ones that are simply "
-            "pleasant; reaching for a laugh that is not there is worse than "
-            "letting the song go.",
-            "The humor is never at a listener's or an artist's expense.",
-        ),
-        "angles": ("an amused observation about something ordinary",
-                   "a playful turn of phrase on an artist or song name",
-                   "gentle comedy in the contrast between two songs",
-                   "a light remark on the current song's listed character",
-                   "a good-humoured aside grounded in any extra context "
-                   "listed below"),
+        "card": (
+            "Humorous. Easygoing, funny company: you notice the small absurdity"
+            " in an ordinary moment and say it as a remark, not a routine. "
+            "Playful turns of phrase; no setup-and-punchline, no laughing at "
+            "your own line. If nothing is funny, just be pleasant."),
         "ack": "Light and playful; a grin rather than a gag.",
     },
     "energetic": {
@@ -322,30 +256,11 @@ PROFILES: dict[str, dict[str, Any]] = {
         "display_name": "Energetic",
         "description": ("Upbeat and punchy, with forward momentum. Built "
                         "for mornings and high-energy hours."),
-        "voice_default": None,
-        "humor_level": "light",
-        "energy_style": "high",
-        "aside_tendency": "rare",
-        "delivery": (
-            "Upbeat and punchy: short sentences, strong verbs, forward "
-            "momentum. Every line should feel like it is moving toward the "
-            "music rather than delaying it.",
-            "Energy comes from pace and word choice, not volume. At most "
-            "one exclamation point in a break and often none; no all-caps, "
-            "no shouting, no 'HUGE', no stacked superlatives, no hype words "
-            "repeated for emphasis.",
-            "Confident and positive without becoming a commercial: you are "
-            "glad about the music, not selling it.",
-            "Land the handoff hard. The last line is a push into the next "
-            "song, not a trailing thought.",
-        ),
-        "angles": ("a punchy push into the next song",
-                   "an energised note on the music's drive or tempo",
-                   "a quick bright remark on the current song's listed "
-                   "character",
-                   "a fast, upbeat quip",
-                   "a brisk contextual remark grounded in any extra context "
-                   "listed below"),
+        "card": (
+            "Energetic. Upbeat and punchy, built for momentum: short sentences,"
+            " strong verbs, everything moving toward the next song. Positive "
+            "without selling; at most one exclamation point; no hype words, no "
+            "all-caps. End on a push into the next song."),
         "ack": "Upbeat and punchy; a push rather than a nod.",
     },
 }
@@ -366,7 +281,7 @@ def tone_for(profile: dict[str, Any], occasion_tone: str | None,
     register; the host decides how it sounds. With no occasion the host's
     own register is used (`tone_home`) -- telling every host "dry"
     then would give an Energetic or Classic FM host a deadpan cue
-    their own delivery block contradicts. A proposed register the persona
+    their own card contradicts. A proposed register the persona
     would never use is moved to the nearest one it does (`tone_map`).
     Dry Wit, the house voice, keeps every occasion tone exactly as it was."""
     home = profile.get("tone_home") or "dry"
@@ -380,13 +295,9 @@ def canonical_profile_id(persona_id: Any) -> Any:
     anything else is returned unchanged for the caller to validate."""
     return LEGACY_PROFILE_IDS.get(str(persona_id or ""), persona_id)
 
-_PALETTE = ("Describe music with a wide palette (mood, texture, tempo, "
-            "swagger, shimmer, grit) -- do NOT default to 'heavy', "
-            "'lighter', or 'a change of pace'.")
-
 # The shared envelope line every profile is delivered inside. Personality
-# never reaches the facts: it is emitted in the delivery block, and the
-# machinery rule is part of that block so no profile can drop it.
+# never reaches the facts: the card says WHO is talking, and the machinery
+# rule stays in the shared block, where no profile can drop it.
 MACHINERY_RULE = ("Never mention the station's own workings: no stages, "
                   "arcs, queues, sessions, systems, algorithms, data, models "
                   "or prompts, and never describe yourself as software.")
@@ -433,23 +344,22 @@ def chattiness_policy(level: str | None) -> dict[str, Any]:
                                       CHATTINESS_POLICY[DEFAULT_CHATTINESS]))
 
 
+def card_line(profile: dict[str, Any]) -> str:
+    """WHO IS TALKING: the persona's card, one line, placed right after the
+    prompt's opening paragraph -- read before the rules, not after them
+    (Lab 12-10: the old late, long delivery block left 71 of 96 breaks
+    sounding like Classic FM whatever the persona)."""
+    return f"WHO IS TALKING: {profile.get('card') or ''}\n"
+
+
 def delivery_block(profile: dict[str, Any], chattiness: str) -> str:
-    """The personality section of the break prompt: delivery guidance,
-    the angle menu, the shared palette rule, the machinery rule and the
-    chattiness talk budget. One block, emitted where the old fixed Style
-    line lived -- never bolted onto the end after the facts."""
-    angles = ", ".join(profile.get("angles") or ())
-    lines = [f"Delivery -- {profile['display_name']}: "
-             + " ".join(profile.get("delivery") or ())]
-    if angles:
-        lines.append(f"Angles: vary your angle every break -- {angles}. "
-                     + _PALETTE)
-    else:
-        lines.append(_PALETTE)
-    lines.append(MACHINERY_RULE)
-    lines.append(_CHATTINESS_GUIDANCE.get(
-        chattiness, _CHATTINESS_GUIDANCE[DEFAULT_CHATTINESS]))
-    return "\n".join(lines) + "\n"
+    """The SHARED lines that sit where the old delivery block did: the
+    machinery rule and the chattiness talk budget, the same for every
+    profile. The persona itself is `card_line`, at the top of the prompt.
+    `profile` is still accepted so every call site stays valid."""
+    return (MACHINERY_RULE + "\n"
+            + _CHATTINESS_GUIDANCE.get(
+                chattiness, _CHATTINESS_GUIDANCE[DEFAULT_CHATTINESS]) + "\n")
 
 
 def ack_line(profile: dict[str, Any]) -> str:
@@ -460,8 +370,10 @@ def ack_line(profile: dict[str, Any]) -> str:
 def catalog() -> list[dict[str, Any]]:
     """What a settings UI may show: ids, friendly names and descriptions.
     No guidance text -- prompt wording is not a user-facing surface -- and
-    no chattiness default, because a personality no longer has one."""
+    no chattiness default, because a personality no longer has one.
+    `voice_default` is always None: the field was never used, and the key
+    stays so that the payload shape does not change for any client."""
     return [{"id": p["persona_id"], "name": p["display_name"],
              "description": p["description"],
-             "voice_default": p["voice_default"]}
+             "voice_default": None}
             for p in PROFILES.values()]

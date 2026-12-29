@@ -170,17 +170,26 @@ def _writer_call(prompt: str, schema: dict, *, temperature: float,
     from inference import llm_adapter
     adapter = llm_adapter.default_adapter()
     role = llm_adapter.ROLE_DJ_WRITER
-    model = adapter.model_override() or adapter.model_for(role)
-    url, key = adapter.endpoint()
     since = writer_gate.epoch()
     if writer_gate.interrupted(since) or not writer_gate.quiet():
         raise providers.GenerationCancelled("live_writer")
-    body = providers.ollama_generate_background(
-        prompt, model, max_s=CALL_TIMEOUT_S, format=schema,
-        url=url or None, api_key=key or None,
-        options={"temperature": temperature, "num_predict": num_predict,
-                 "num_ctx": smart_dj.PLANNER_NUM_CTX},
-        cancel=lambda: writer_gate.interrupted(since))
+
+    # The configured writer's window / think / keep_alive when set, and one
+    # retry on the fallback writer after a TRANSPORT failure inside the same
+    # CALL_TIMEOUT_S (llm_adapter.call_writer). A cancellation for live
+    # demand is never a reason to try the fallback.
+    def send(t, max_s):
+        return providers.ollama_generate_background(
+            prompt, t.model, max_s=max_s, format=schema,
+            url=t.url, api_key=t.api_key,
+            options=t.options({"temperature": temperature,
+                               "num_predict": num_predict,
+                               "num_ctx": smart_dj.PLANNER_NUM_CTX}),
+            cancel=lambda: writer_gate.interrupted(since), **t.fields())
+
+    body, _used = llm_adapter.call_writer(send, timeout=CALL_TIMEOUT_S,
+                                          path=llm_adapter.PATH_STORY,
+                                          adapter=adapter, role=role)
     if body.get("done_reason") == "length":
         raise providers.GenerationCancelled("length")   # a cut-off reply
     return str(body.get("response") or "")

@@ -94,6 +94,71 @@ def _is_live(queue_id: str, state_fn: Callable[[str], Any] | None) -> bool:
         return False
 
 
+# Announcement refusals for a REMEMBERED speaker (one the caller did not name)
+ANNOUNCE_NOT_PLAYING = "dj_speaker_not_playing"
+ANNOUNCE_NOT_SELECTED = "dj_speaker_not_selected"
+
+
+def announcement_problem(queue_id: str | None, *,
+                         outputs: dict[str, Any] | None = None,
+                         station_fn: Callable[[], Any] | None = None,
+                         players_fn: Callable[[], Any] | None = None,
+                         state_fn: Callable[[str], Any] | None = None
+                         ) -> str | None:
+    """May an announcement go to `queue_id`, a speaker ParlorWave REMEMBERS
+    (the active listening session's, the station's, the observer's) rather
+    than one the caller named? None when it may, else the refusal reason.
+
+    Session retention is deliberate: a paused speaker keeps the DJ's
+    attention for the pause grace, so pressing play resumes the station
+    there. That is the right answer for the DJ and the wrong one for an
+    announcement, which must be heard now, where the listener chose. So a
+    remembered speaker must still be:
+
+      * selected -- the running ParlorWave station's own speaker, or one of
+        the DJ's chosen outputs (dj.outputs.enabled);
+      * eligible -- one Music Assistant still lists;
+      * actively playing -- its own queue reads "playing" now (a speaker
+        synced into a group reads idle on its own queue, so it is refused).
+
+    Otherwise the announcement is refused with a reason the listener can act
+    on. It is never sent somewhere else instead: another speaker that
+    happens to be playing is not where anyone asked for it. Fails closed:
+    an unreadable queue is not playing."""
+    if not queue_id:
+        return ANNOUNCE_NOT_PLAYING
+    try:
+        import player_identity
+        listed = player_identity.listed_id(queue_id)
+    except Exception:  # noqa: BLE001 - compare the raw id
+        listed = queue_id
+    ids = {queue_id, listed}
+    station = None
+    try:
+        if station_fn is not None:
+            station = station_fn()
+        else:
+            import station_live
+            station = station_live.active_queue_id()
+    except Exception:  # noqa: BLE001 - no station is known to be on air
+        station = None
+    outs = outputs if outputs is not None else _load_outputs()
+    try:
+        import ma_observer
+        outs = ma_observer._listed_outputs(outs) or {}
+    except Exception:  # noqa: BLE001 - PI-1 mapping fails open
+        pass
+    enabled = {o for o in (outs.get("enabled") or []) if o}
+    if not (station and station in ids) and not (ids & enabled):
+        return ANNOUNCE_NOT_SELECTED
+    known = _inventory(players_fn)
+    if known is not None and not (ids & known):
+        return ANNOUNCE_NOT_PLAYING
+    if not (_is_live(listed, state_fn) or (listed != queue_id and _is_live(queue_id, state_fn))):
+        return ANNOUNCE_NOT_PLAYING
+    return None
+
+
 def resolve(explicit: str | None = None, *,
             require_playing: bool = True,
             outputs: dict[str, Any] | None = None,
@@ -109,6 +174,11 @@ def resolve(explicit: str | None = None, *,
     station from one that may start from idle.
     """
     outs = outputs if outputs is not None else _load_outputs()
+    try:
+        import ma_observer
+        outs = ma_observer._listed_outputs(outs) or {}
+    except Exception:  # noqa: BLE001 - PI-1 mapping fails open
+        pass
     enabled = [o for o in (outs.get("enabled") or []) if o]
     known = _inventory(players_fn)
     unavailable = ([o for o in enabled if o not in known]

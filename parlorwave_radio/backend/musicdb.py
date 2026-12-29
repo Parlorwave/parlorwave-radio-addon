@@ -386,6 +386,16 @@ def init_db():
     if track_count() == 0:
         seed_from_index()
 
+def _with_ratings(scores):
+    """The listener's ratings (track_ratings) on the catalog's score rows.
+    Never breaks a score read."""
+    try:
+        import track_ratings
+        return track_ratings.merge_rows(scores)
+    except Exception:  # noqa: BLE001
+        return scores
+
+
 def get_scores():
     ensure_schema()
     c = conn()
@@ -399,7 +409,7 @@ def get_scores():
     rows = cur.execute("SELECT * FROM tracks").fetchall()
     cols = [d[0] for d in cur.description]
     c.close()
-    return {dict(zip(cols, r))["path"]: dict(zip(cols, r)) for r in rows}
+    return _with_ratings({dict(zip(cols, r))["path"]: dict(zip(cols, r)) for r in rows})
 
 
 def artist_signals():
@@ -489,7 +499,7 @@ def get_scores_for_artists(names):
     ).fetchall()
     cols = [d[0] for d in cur.description]
     c.close()
-    return {dict(zip(cols, r))["path"]: dict(zip(cols, r)) for r in rows}
+    return _with_ratings({dict(zip(cols, r))["path"]: dict(zip(cols, r)) for r in rows})
 
 VALID_PLAY_EVENTS = {"start", "complete", "skip", "partial", "resurfaced"}
 

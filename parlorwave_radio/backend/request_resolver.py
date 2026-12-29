@@ -253,10 +253,11 @@ def match_pandora_station(request_text: str,
     Returns a structured result; NEVER creates or seeds a station -- current
     MA has no such capability, so an unmatched request is `station_not_found`,
     not a fabricated station."""
-    want = _norm(request_text)
-    # strip filler that surrounds a station name
-    for filler in ("play", "my", "the", "pandora", "station", "radio", "put on"):
-        want = _norm(want.replace(filler, " "))
+    # strip filler WORDS that surround a station name (whole words only:
+    # "radio" must not eat the start of "Radiohead")
+    filler = {"play", "my", "the", "pandora", "station", "radio", "put", "on"}
+    raw = _norm(request_text).split()
+    want = " ".join(w for w in raw if w not in filler) or " ".join(raw)
     want_tokens = set(want.split())
     if not want_tokens:
         return {"status": STATION_NOT_FOUND, "station": None, "candidates": []}
@@ -266,8 +267,9 @@ def match_pandora_station(request_text: str,
         ntok = set(_norm(name).split())
         if not ntok:
             continue
-        if want == _norm(name):
-            scored.append((2, s))                     # exact name
+        bare = " ".join(w for w in _norm(name).split() if w not in filler)
+        if want == _norm(name) or (bare and want == bare):
+            scored.append((2, s))                     # exact name (or bare name)
         elif want_tokens <= ntok or ntok <= want_tokens:
             scored.append((1, s))                     # strong token containment
     scored.sort(key=lambda x: -x[0])

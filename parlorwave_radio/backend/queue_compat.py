@@ -1,13 +1,16 @@
 """Can this queue carry ParlorWave's program audio without touching the
 listener's music?
 
-A Music Assistant DYNAMIC queue (an Endless Mix, an Infinite Mix, a
+A Music Assistant DYNAMIC queue (an Endless Mix, a similar dynamic mix, a
 provider station: MA's `is_dynamic`) takes a play-next item literally only
 when it is a TRACK. A sound effect sent there becomes a new pool source; the
 new source rebuilds the whole upcoming tail and then resolves to nothing, so
 the call succeeds, the break never airs and the listener's next songs were
-replaced (MA 2.10.0 through 2.10.9 and 2.11 dev, queue_loader
-`plays_next_track`; Lab 2026-11-08). A track would stay, and be analysed
+replaced (MA 2.10.0 through 2.10.15, queue_loader `plays_next_track`;
+Lab 2026-11-08, re-proven on 2.10.14 by the Lab 2026-12-06). MA 2.11.0rc3
+fixed it upstream: any finite item sent next on a dynamic queue is inserted
+literally and kept through refills and listener adds (Lab 2026-12-06,
+`lab-inbound/endless-mix-2-10-14-lab-20261206`). A track would stay, and be analysed
 into MA's Sonic Similarity and recommended back as music. So on such a
 queue ParlorWave neither renders nor inserts anything, and says why.
 
@@ -29,8 +32,10 @@ order:
      same identity as the build it patched, Lab 2026-11-08);
   2. what a read-back on this server identity (server_id + server_version)
      learned: a sound effect found where it was put, or not (`learn`);
-  3. a release known to carry the fix (FIXED_IN_MA; none yet);
-  4. otherwise unsupported, which is every MA release so far.
+  3. a release known to carry the fix (FIXED_IN_MA: 2.11.0rc3, the release
+     candidate the Lab tested, and every later RC, 2.11.0 itself and later
+     releases; earlier 2.11 pre-releases are not trusted);
+  4. otherwise unsupported (every 2.10 release).
 An upgrade or a replaced server is a new identity, so nothing learned about
 the old one carries over.
 """
@@ -38,6 +43,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from typing import Any
@@ -49,11 +55,16 @@ logger = logging.getLogger("musicbrain")
 #: The reason every door reports when it refuses.
 BLOCK_REASON = "queue_incompatible"
 
-#: The first MA release that keeps a sound effect sent "next" on a dynamic
-#: queue, as (major, minor, patch); None while no release does. The Lab's
-#: upstream fix (2026-11-08) is unreleased. A hint only: a read-back on the
-#: server still overrides it (`learn`).
-FIXED_IN_MA: tuple[int, int, int] | None = None
+#: The first MA build that keeps a sound effect sent "next" on a dynamic
+#: queue. 2.11.0rc3 is the release candidate the Lab qualified (2026-12-06:
+#: started and appended mixes, News order, refills, listener adds, Flow on
+#: and off); later RCs, 2.11.0 and later releases compare above it, earlier
+#: 2.11 pre-releases (dev, alpha, beta, rc1, rc2) below it. A hint only: a
+#: read-back on the server still overrides it (`learn`).
+#: RECHECK on 2.11.0 final (Lab, one grep): queue_loader's `plays_next`
+#: must still read `option == NEXT and (TRACK or (already_dynamic and not
+#: is_dynamic_source(item)))`; tests/test_queue_compat.py pins this value.
+FIXED_IN_MA: str | None = "2.11.0rc3"
 
 SETTING_VALUES = ("auto", "supported", "unsupported")
 
@@ -107,11 +118,56 @@ def _read_learned() -> dict[str, Any]:
         return {}
 
 
-def _version_tuple(raw: Any) -> tuple[int, ...] | None:
-    try:
-        return tuple(int(p) for p in str(raw).split(".")[:3])
-    except ValueError:
+#: Pre-release stages, lowest first: a dev build comes before an alpha, a
+#: beta, a release candidate and the final release of the same number.
+_STAGES = {"dev": 0, "a": 1, "alpha": 1, "b": 2, "beta": 2, "rc": 3}
+_FINAL = 4
+_VERSION_RE = re.compile(
+    r"\s*v?(\d+)\.(\d+)(?:\.(\d+))?"
+    r"(?:[.\-_]?(dev|alpha|a|beta|b|rc)[.\-_]?(\d*))?"
+    r"(?:\+[0-9A-Za-z.\-]*)?\s*")
+
+
+def parse_ma_version(raw: Any) -> tuple[int, int, int, int, int] | None:
+    """A Music Assistant server_version as a comparable
+    (major, minor, patch, stage, number): '2.10.14' -> (2, 10, 14, 4, 0),
+    '2.11.0rc3' -> (2, 11, 0, 3, 3), '2.11.0.dev20261201' -> (2, 11, 0, 0,
+    20261201). A final release sorts above every pre-release of the same
+    number. Anything else is None (unknown: no release hint applies)."""
+    if raw is None or isinstance(raw, bool):
         return None
+    m = _VERSION_RE.fullmatch(str(raw))
+    if not m:
+        return None
+    major, minor, patch, stage, num = m.groups()
+    rank = _FINAL if stage is None else _STAGES[stage]
+    return (int(major), int(minor), int(patch or 0), rank,
+            int(num) if num else 0)
+
+
+def is_prerelease(raw: Any) -> bool:
+    v = parse_ma_version(raw)
+    return v is not None and v[3] != _FINAL
+
+
+def version_at_least(raw: Any, floor: Any) -> bool:
+    """True when `raw` parses and is at or above `floor` (a version string or
+    an already parsed / (major, minor, patch) tuple). Unknown is False."""
+    v = parse_ma_version(raw)
+    if v is None or floor is None:
+        return False
+    if isinstance(floor, tuple):
+        f = floor if len(floor) == 5 else (tuple(floor) + (0, 0, 0))[:3] + (_FINAL, 0)
+    else:
+        f = parse_ma_version(floor)
+    return f is not None and v >= f
+
+
+def _version_tuple(raw: Any) -> tuple[int, ...] | None:
+    """(major, minor, patch) of a server_version, pre-release suffixes
+    tolerated ('2.11.0rc3' -> (2, 11, 0)); None when unreadable."""
+    v = parse_ma_version(raw)
+    return v[:3] if v else None
 
 
 def _setting() -> str:
@@ -132,7 +188,8 @@ def _identity() -> dict[str, Any] | None:
 
 def sound_effects_supported() -> tuple[bool, str, dict[str, Any] | None]:
     """(supported, how it is known, server identity) for the connected MA.
-    'how' is one of setting / learned / release / presumed."""
+    'how' is one of setting / learned / release / release_candidate /
+    presumed (release_candidate: a pre-release at or above the tested RC)."""
     mode = _setting()
     if mode == "unsupported":
         return False, "setting", None
@@ -146,9 +203,11 @@ def sound_effects_supported() -> tuple[bool, str, dict[str, Any] | None]:
         return True, "setting", identity
     if isinstance(learned, bool):
         return learned, "learned", identity
-    version = _version_tuple((identity or {}).get("server_version"))
-    if FIXED_IN_MA and version and version >= FIXED_IN_MA:
-        return True, "release", identity
+    raw = (identity or {}).get("server_version")
+    if FIXED_IN_MA and version_at_least(raw, FIXED_IN_MA):
+        # a tested release candidate says so: 2.11 final is still to recheck
+        return True, ("release_candidate" if is_prerelease(raw)
+                      else "release"), identity
     return False, "presumed", identity
 
 

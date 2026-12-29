@@ -1677,6 +1677,23 @@ def _parse_local(iso: Any) -> datetime | None:
 
 # --- going on air -------------------------------------------------------------
 
+BULLETIN_NOT_LEVELLED = "bulletin_not_levelled"
+
+
+def _skip_unlevelled(state, hour_key, now_dt, db_path):
+    """Give the hour up: this bulletin cannot go into this queue. Terminal,
+    like boundary_too_late, with its own history row. The bulletin is not
+    retired; nothing was sent to MA."""
+    logger.warning("news %s skipped: the bulletin is not levelled, and this "
+                   "queue takes ParlorWave audio only as a levelled sound "
+                   "effect", hour_key)
+    state = mark_target_skipped(state, hour_key, BULLETIN_NOT_LEVELLED, now_dt)
+    save_state(state)
+    _record_history(state, news_history.SKIPPED, now_dt,
+                    reason=BULLETIN_NOT_LEVELLED, db_path=db_path)
+    return {"state": state["state"], "reason": BULLETIN_NOT_LEVELLED}
+
+
 def _go_on_air(state, session, queue_id, q, local_now, now_dt, deps,
                bulletins, current, db_path):
     """ARMED -> rendering -> ready -> queued, in one pass.
@@ -1691,6 +1708,17 @@ def _go_on_air(state, session, queue_id, q, local_now, now_dt, deps,
     import news_bulletins
 
     hour_key = state["target_hour"]
+
+    # 0. Can this bulletin go into this queue at all? On a dynamic queue
+    # (a Pandora station, an Endless Mix) MA takes our audio only as a
+    # sound effect, and an unlevelled bulletin never becomes one: the
+    # enqueue is refused, every pass, until the slot expires. Asked before
+    # the boundary is claimed and before an intro is rendered, so the hour
+    # is given up once, with its reason, instead of rendering and throwing
+    # away an intro every 30 s (23 intros).
+    if ma_queue.refuses_unlevelled_on_dynamic(
+            q, [news_bulletins.audio_url(state["bulletin_token"])]):
+        return _skip_unlevelled(state, hour_key, now_dt, db_path)
 
     # 1. Who owns this boundary?
     state_fn = deps.get("state_fn")
@@ -1717,6 +1745,8 @@ def _go_on_air(state, session, queue_id, q, local_now, now_dt, deps,
                     hour_key, ", ".join(t[:8] for t in revoked))
 
     # 2. The intro line. Deterministic text, ordinary TTS path.
+    armed_item = (q.get("current_item") or {}).get("queue_item_id")
+    armed_remaining = dj_engine._remaining_s(q)
     intro_token = state.get("intro_break_id")
     intro_ready = False
     if intro_token:
@@ -1790,8 +1820,22 @@ def _go_on_air(state, session, queue_id, q, local_now, now_dt, deps,
         save_state(state)
         return {"state": WATCHING, "reason": "queue_unreadable"}
 
-    ok, why = final_insertion_gate(state, session, queue_id, q, local_now,
-                                   now_dt, bulletins, db_path)
+    # The queue was just re-read, so MA's position includes the seconds the
+    # intro took to render; the clock it is measured from must include them
+    # too. Measured from the pass's original instant, the boundary came out
+    # early by the render time: one a few seconds inside the window read
+    # 'too early' after every render, and a fresh intro was rendered and
+    # revoked every pass for the rest of the song.
+    # Measured as the music MA says played meanwhile (same item), so a
+    # queue that did not move adds nothing.
+    spent = timedelta(0)
+    after = dj_engine._remaining_s(q)
+    if (armed_remaining is not None and after is not None and armed_item
+            and (q.get("current_item") or {}).get("queue_item_id") == armed_item):
+        spent = timedelta(seconds=min(max(0.0, armed_remaining - after), 300.0))
+    ok, why = final_insertion_gate(state, session, queue_id, q,
+                                   local_now + spent, now_dt + spent,
+                                   bulletins, db_path)
     if not ok:
         terminal = why in ("boundary_too_late", "target_hour_already_completed",
                            "bulletin_already_aired", "disabled_mid_event")
@@ -1853,13 +1897,18 @@ def _go_on_air(state, session, queue_id, q, local_now, now_dt, deps,
 
     insert_many = deps.get("insert_many_fn") or ma_queue.insert_next_many
     try:
-        insert_many(queue_id, [bulletin_url] if ordered else urls)
+        delivery = insert_many(queue_id, [bulletin_url] if ordered else urls)
     except Exception as exc:  # noqa: BLE001
         logger.warning("news enqueue failed (music untouched): %s", exc)
         if intro_token:
             dj_engine.revoke(intro_token, now_dt, db_path,
                              reason="news_enqueue_failed")
             state["intro_break_id"] = None
+        if str(exc) == ma_queue.REFUSED_UNLEVELLED_ON_DYNAMIC:
+            # The same answer on every pass (step 0 normally catches it):
+            # never retried. Refused before any call to MA, so nothing of
+            # the bulletin is spent.
+            return _skip_unlevelled(state, hour_key, now_dt, db_path)
         # A failure MA may have acted on (a timeout, any answer at all) can
         # have left the bulletin in its queue with no event to own it. Only
         # a request that provably never left this host keeps the bulletin
@@ -1873,10 +1922,14 @@ def _go_on_air(state, session, queue_id, q, local_now, now_dt, deps,
         state["last_result_at"] = _iso(now_dt)
         save_state(state)
         return {"state": WATCHING, "reason": "enqueue_failed"}
+    if intro_token:
+        # A TRACK on a crossfade-on queue (ma_queue's delivery report): the
+        # intro's row is where Broadcast Diagnostics can show it.
+        dj_engine.note_track_on_crossfade(intro_token, delivery, db_path)
 
     if ordered:
         try:
-            insert_many(queue_id, [intro_url])
+            delivery = insert_many(queue_id, [intro_url])
         except Exception as exc:  # noqa: BLE001
             # The bulletin is MA's next item and the intro is not: the
             # product still stands and airs alone, exactly as after a failed
@@ -1888,6 +1941,7 @@ def _go_on_air(state, session, queue_id, q, local_now, now_dt, deps,
             intro_token = intro_url = None
             state["intro_break_id"] = None
         else:
+            dj_engine.note_track_on_crossfade(intro_token, delivery, db_path)
             placed = _verify_news_block(queue_id, q, intro_token,
                                         state["bulletin_token"], deps)
             logger.info("news block inserted one item at a time (shuffle on): "

@@ -684,7 +684,8 @@ def normalize_abbreviations(text: str, protected: tuple[str, ...] = ()) -> str:
 def normalize_for_tts(text: str, station_name: str | None = None,
                       station_clock: str | None = None,
                       calendar_title: str | None = None,
-                      protected: tuple[str, ...] = ()) -> str:
+                      protected: tuple[str, ...] = (),
+                      literal: bool = False) -> str:
     """The speech copy of a finished line. Pure, total, and never a reason
     a break fails: an unexpected error returns the original text, so the
     worst case is the pronunciation we already ship today. `station_name`
@@ -698,14 +699,85 @@ def normalize_for_tts(text: str, station_name: str | None = None,
     changes. Abbreviations are said as words (normalize_abbreviations)
     everywhere but inside `protected` text and inside the configured
     station name, which is said exactly as before so its frequency still
-    finds it."""
+    finds it. Lexicon names (normalize_names) and years, decades, money,
+    temperatures and percentages (normalize_numbers) are pronunciation-only
+    token rewrites and never touch the operator's own words: not inside
+    `protected` text (an announcement riding a DJ break), and not at all
+    when `literal` is set (ANNOUNCE EXACT / NOW renders, Announce Now).
+    The clock, glyph and abbreviation passes treat operator copy exactly
+    as they did before V1."""
     try:
         said = normalize_calendar_title(text, calendar_title, protected)
+        if not literal:
+            said = _outside_protected(said, protected, normalize_names)
         said = normalize_abbreviations(said, tuple(protected or ()) + (
             (station_name,) if station_name else ()))
         said = normalize_glyphs(said)
         said = normalize_clock_expressions(normalize_station_name(said, station_name))
         said = normalize_bare_clocks(said, station_clock)
+        if not literal:
+            said = _outside_protected(said, protected, normalize_numbers)
         return capitalize_spelled_starts(said)
     except Exception:      # noqa: BLE001 - speech polish is never load-bearing
         return text
+
+
+# --- Speech Preparation V1 (Lab, 2026-12-05) -----------------------------------
+# Two passes around the existing ones, both pronunciation-only and both off
+# with DJ_SPEECH_PREP=off (the copy is then exactly what it was before):
+#   * names FIRST (speech_lexicon): the artist lexicon that already existed
+#     but never reached audio, plus the owner-corrections data file, before
+#     the abbreviation pass so a correction can pre-empt any later rule;
+#   * numbers LAST (speech_numbers): years, decades, year ranges, money,
+#     temperatures, percentages and speeds, after the clocks and the
+#     station frequency have taken their digits, so neither can change.
+# Each pass fails open to its own input: a defect costs that one polish,
+# never the clock/abbreviation copy that ships today.
+
+def normalize_names(text: str) -> str:
+    try:
+        import speech_lexicon
+        if not speech_lexicon.enabled():
+            return text
+        return speech_lexicon.apply(text)
+    except Exception:      # noqa: BLE001
+        return text
+
+
+def normalize_numbers(text: str) -> str:
+    try:
+        import speech_lexicon
+        import speech_numbers
+        if not speech_lexicon.enabled():
+            return text
+        return speech_numbers.normalize_numbers(text)
+    except Exception:      # noqa: BLE001
+        return text
+
+
+def _outside_protected(text: str, protected: tuple[str, ...] | None, fn) -> str:
+    """`fn` applied to the text between the `protected` strings only, the
+    protected spans carried as they are. Operator copy is literal for the
+    V1 passes (Owner D3, 2026-12-06). If a protected string is no longer
+    found in the line (an earlier pass, e.g. the clocks, already reshaped
+    it), the whole line is left to the pre-V1 copy: the V1 polish is lost
+    for that one line, never applied to the operator's words."""
+    literals = [str(x) for x in protected or () if x and str(x).strip()]
+    if not literals:
+        return fn(text)
+    spans: list[tuple[int, int]] = []
+    for literal in literals:
+        found = [(m.start(), m.end()) for m in re.finditer(_literal_pattern(literal), text)]
+        if not found:
+            return text
+        spans += found
+    out, pos = [], 0
+    for a, b in sorted(spans):
+        if b <= pos:
+            continue
+        a = max(a, pos)
+        out.append(fn(text[pos:a]) if a > pos else "")
+        out.append(text[a:b])
+        pos = b
+    out.append(fn(text[pos:]) if pos < len(text) else "")
+    return "".join(out)

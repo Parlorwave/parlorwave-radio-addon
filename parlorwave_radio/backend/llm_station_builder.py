@@ -10,6 +10,7 @@ from collections import defaultdict
 import library_repo
 import providers
 from musicdb import artist_signals, get_scores_for_artists, holiday_allowed
+from track_ratings import LIKED_SCORE
 
 # HTTP mechanics + the authoritative endpoint/model defaults live in
 # providers.py; MODEL stays a module attribute for existing patch points.
@@ -85,12 +86,20 @@ def effective_score(t, scores):
     skips = int(s.get("skip_count", 0))
     up = int(s.get("thumbs_up_count", 0))
     down = int(s.get("thumbs_down_count", 0))
-    return base + personal + (up * 8) - (skips * 10) - (down * 40)
+    # a liked song (track_ratings) stays in its artist's better tier
+    liked = LIKED_SCORE if s.get("rating") == 1 else 0
+    return base + personal + (up * 8) - (skips * 10) - (down * 40) + liked
 
 
 def allowed(t, scores, request):
     s = scores.get(t.get("path", ""), {})
     text_request = request.lower()
+
+    # A song the listener disliked is never picked automatically again
+    # (track_ratings). Naming it in a request still plays it: requests do
+    # not come through here.
+    if s.get("rating") == -1:
+        return False
 
     if s.get("holiday_tag") and not holiday_allowed(s.get("holiday_tag")):
         return False

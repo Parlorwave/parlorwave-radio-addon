@@ -7,9 +7,12 @@ SOURCES. Nothing else is read; nothing is written; no new ledger.
       `aired` (RENDER time, not proof of air), `insert`, `completed` (proof
       of air) and `opportunity_suppressed`. Read NEWEST FIRST in blocks,
       within SCAN_BUDGET_BYTES per request, never loaded whole.
+  Music Talk's memory (talk_memory, read-only) -- which Talk facts a
+      break was CONFIRMED to put on air; the `facts` reading only.
   the break's dj_breaks row (dj_engine) -- state, the revoke reason
       (`error`), duration, and telemetry (air_start, coverage, purpose,
-      writer_authority_guard). Only while the row lives: the reaper retires
+      writer_authority_guard, program_track_on_crossfade_queue). Only
+      while the row lives: the reaper retires
       completed rows after 24 h and other terminal rows after 6 h.
 
 HONESTY RULES.
@@ -102,12 +105,19 @@ _FLOOR_FACTS = {"ending": "ending_track", "next": "next_track", "station_time": 
 _HEADLINES = {
     "ungrounded_claim": "A fact-shaped claim the packet did not supply",
     "unsupplied_clock": "A clock time the packet did not supply",
+    "unfinished_draft": "The draft ended on an unfinished thought",
+    "repeated_recent_phrasing": "The draft reused a phrase from a recent break",
+    "off_language": "The draft was not in the station's language",
+    "unsupplied_countdown": "A countdown the packet did not supply for that event",
     "internal_metadata_leak": "Internal metadata in the copy",
     "guard_rejected": "Writer authority guard rejected the copy",
     "fact_reference_mismatch": "Cited fact ids did not match the copy",
     "fact_value_not_said": "A cited fact's value was not said",
     "fact_subject_not_said": "A cited fact's subject was not said",
     "fact_relationship_drift": "A cited relationship was restated differently",
+    # not a refusal: recorded on the decision (smart_dj.citation_unsaid)
+    "citation_dropped": "A cited fact was never said, so its citation was dropped "
+                        "and the copy judged as uncited",
     "required_hosting_unmet": "Owed hosting (tracks, time, weather) not met",
     "music_talk_unavailable": "Talk mode could not host it, so the station floor did",
     "model_said_nothing": "The model chose silence",
@@ -124,7 +134,16 @@ _HEADLINES = {
     "insert_rejected": "Insertion refused before air",
     "insert_vanished": "Music Assistant accepted the break, then rebuilt the upcoming songs without it",
     "cut": "Cut short on air",
+    "program_track_on_crossfade_queue": "Went in as a track on a queue with crossfade on, so Music "
+                                        "Assistant may have faded its first and last words under the songs",
 }
+#: delivery findings a break's row records at the queue insert
+#: (dj_engine.note_track_on_crossfade); shown, never an outcome
+_DELIVERY_WARNINGS = ("program_track_on_crossfade_queue",)
+
+
+def _delivery_warnings(tel: dict) -> list[str]:
+    return [w for w in _DELIVERY_WARNINGS if isinstance(tel.get(w), dict)]
 
 _SCRUB = [(re.compile(r"\b[a-f0-9]{32}\b"), "[redacted]"),
           (re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.I), "[redacted-url]"),
@@ -376,7 +395,10 @@ def _obligations(ev: dict[str, Any], deliv: dict[str, Any]) -> dict[str, Any]:
             srcs[key] = f"aired.{block}.{flag}"
     hosting = (aired or {}).get("required_hosting") or {}
     draft_unmet = ((aired or {}).get("obligations") or {}).get("draft_unmet")
-    if draft_unmet is None and hosting.get("unmet") is not None:
+    if draft_unmet is None and hosting.get("unmet") is not None and not new_shape:
+        # the older shape only: there the hosting note is the one place a
+        # draft-side list exists. In the newer shape a null `draft_unmet`
+        # MEANS "the draft was never measured" (ED-004) and stays null.
         draft_unmet = hosting.get("unmet")
     delivered_list = comp.get("delivered") if comp and "delivered" in comp else None
     items = []
@@ -576,7 +598,55 @@ def _hide(text: Any, ev: dict[str, Any], code_ok: bool = False) -> Any:
     return _mask_calendar(text, ev["titles"])
 
 
-def _detail(token: str, recs: list[dict[str, Any]], row: dict | None) -> dict[str, Any]:
+def _facts(ev: dict[str, Any], talk_heard: list[str] | None = None) -> dict[str, Any]:
+    """Which cited facts the listener HEARD -- both kinds, read as recorded.
+
+    `said`: what the accepted copy carried (render time): the knowledge
+    pack's `aired.knowledge_aired`, and Music Talk's `aired.talk_said`
+    (older records: the break row's `talk_aired_by_planner`, the planner's
+    Talk facts only; None when neither exists -- never guessed).
+    `talk_heard`: Talk's own durable memory of this break (talk_memory,
+    CONFIRMED airings only, as packet ids) -- the settled answer, and the
+    only one left once the break row is retired; used when it names any.
+    `consumed`: said AND the break completed whole. Talk's durable memory
+    (talk_memory) and the novelty ledger spend from exactly this.
+    `state`: consumed / said_not_delivered / cited_not_said (the copy did
+    not carry what it cited -- not a miss: the fact stays eligible) /
+    talk_not_recorded (a Talk fact was cited and this record predates the
+    Talk field) / none (nothing cited, nothing said)."""
+    aired, dec, tel = ev["aired"] or {}, ev["decision"] or {}, ev["tel"]
+    cited = list(dec.get("fact_ids_cited") or dec.get("cited_fact_ids") or [])
+    k_said = list(aired.get("knowledge_aired") or [])
+    if "talk_said" in aired:
+        t_said, t_src = list(aired.get("talk_said") or []), "aired.talk_said"
+    elif "talk_aired_by_planner" in tel or (ev["row"] is not None and not _is_talk(ev["aired"])):
+        t_said, t_src = list(tel.get("talk_aired_by_planner") or []), "dj_breaks.telemetry.talk_aired_by_planner"
+    else:
+        t_said, t_src = None, None
+    if talk_heard:
+        t_said = list(dict.fromkeys(list(t_said or []) + list(talk_heard)))
+        t_src = "talk_memory" if t_src is None else f"{t_src}+talk_memory"
+    whole = ev["delivery"]["state"] == "completed"
+    said_any = bool(k_said or t_said)
+    if whole and said_any:
+        state = "consumed"
+    elif said_any:
+        state = "said_not_delivered"
+    elif t_said is None and (_is_talk(ev["aired"]) or any(str(c).startswith("mt:") for c in cited)):
+        state = "talk_not_recorded"
+    elif cited:
+        state = "cited_not_said"
+    else:
+        state = "none"
+    return {"cited": cited,
+            "said": {"knowledge": k_said, "talk": t_said},
+            "consumed": {"knowledge": k_said if whole else [],
+                         "talk": (t_said if whole else []) if t_said is not None else None},
+            "talk_source": t_src, "state": state}
+
+
+def _detail(token: str, recs: list[dict[str, Any]], row: dict | None,
+            talk_heard: list[str] | None = None) -> dict[str, Any]:
     ev = _evidence(recs, row)
     out = _summary(token, recs, row, ev)
     mask = lambda s: _hide(s, ev)  # noqa: E731
@@ -614,12 +684,14 @@ def _detail(token: str, recs: list[dict[str, Any]], row: dict | None) -> dict[st
         "fact_ids_cited": list(dec.get("fact_ids_cited") or dec.get("cited_fact_ids") or []),
         "unknown_fact_ids": list(dec.get("unknown_fact_ids") or []),
         "moment_refs": list(dec.get("moment_refs") or []),
+        "citation_dropped": list(dec.get("citation_dropped") or []),
         "warnings": [mask(w) for w in dec.get("warnings") or []],
         "decisions": [{"at": d.get("at"), "action": d.get("action"), "reason": d.get("reason"),
                        "guard_category": d.get("guard_category"),
                        "offending_span": mask(_span(d if d.get("action") == "say_nothing" else None)[0]),
                        "draft": mask(d.get("draft"))} for d in ev["decisions"]],
     }
+    out["facts"] = _facts(ev, talk_heard)
     mode, comp = _completion(ev["aired"])
     out["aired_copy"] = {
         "final_text": mask(aired.get("text")) if ev["aired"] else None,
@@ -645,6 +717,16 @@ def _detail(token: str, recs: list[dict[str, Any]], row: dict | None) -> dict[st
     out["obligations"] = obl
     tel, last_insert = ev["tel"], (ev["inserts"][-1] if ev["inserts"] else None)
     render_ready = bool((row or {}).get("duration_s")) or bool(ev["inserts"])
+    warnings = _delivery_warnings(tel)
+    insert_detail = (f"attempt {last_insert.get('attempt')} at {last_insert.get('stage')}"
+                     # free text like the row's error, so the same filter
+                     + (f" ({_hide(last_insert['detail'], ev, code_ok=True)})"
+                        if last_insert.get("detail") else "")
+                     + f"; {len(ev['inserts'])} insert record(s)") if last_insert else None
+    if warnings:
+        # the panel shows insert_detail as the queue-insert step's line
+        said = "; ".join(f"{_HEADLINES[w]} ({w})" for w in warnings)
+        insert_detail = f"{insert_detail}; {said}" if insert_detail else said
     out["pipeline"] = {
         "writer_state": out["writer_outcome"],
         "writer_detail": (f"{len(ev['decisions'])} planner decision(s); writer mode "
@@ -652,11 +734,7 @@ def _detail(token: str, recs: list[dict[str, Any]], row: dict | None) -> dict[st
         "render_state": "audio_ready" if render_ready else ("copy_accepted" if ev["aired"] else None),
         "render_detail": (f"{round(row['duration_s'], 1)} s audio" if (row or {}).get("duration_s") else None),
         "insert_state": last_insert.get("outcome") if last_insert else None,
-        "insert_detail": (f"attempt {last_insert.get('attempt')} at {last_insert.get('stage')}"
-                          # free text like the row's error, so the same filter
-                          + (f" ({_hide(last_insert['detail'], ev, code_ok=True)})"
-                             if last_insert.get("detail") else "")
-                          + f"; {len(ev['inserts'])} insert record(s)") if last_insert else None,
+        "insert_detail": insert_detail,
         "completion_state": deliv["state"],
         "completion_detail": "; ".join(x for x in (
             f"source {deliv['source']}" if deliv["source"] else None,
@@ -755,6 +833,19 @@ def list_opportunities(limit: int = 50, before: str | None = None, outcome: str 
                                                   "sources")}})
 
 
+def talk_heard(tokens: list[str] | None = None) -> dict[str, list[str]]:
+    """{break token: [Talk packet ids]} the listener CONFIRMEDLY heard
+    (talk_memory, read-only). {} when Talk's memory is absent or unreadable:
+    the reading then says what the records say, no more."""
+    try:
+        import music_talk_adapter
+        import talk_memory
+        return {t: [music_talk_adapter.packet_id(rk) for rk in rks]
+                for t, rks in talk_memory.heard(tokens).items()}
+    except Exception:  # noqa: BLE001 - a reader never fails for an optional source
+        return {}
+
+
 def opportunity_detail(opportunity_id: str, db_path=None) -> dict[str, Any] | None:
     """Everything recorded about one opportunity, or None."""
     if not _REF.match(opportunity_id or ""):
@@ -765,10 +856,12 @@ def opportunity_detail(opportunity_id: str, db_path=None) -> dict[str, Any] | No
         for recs in _groups(stats):
             token = recs[0]["break_id"]
             if token in held or _ref(token) == opportunity_id:
-                return _scrub({"ok": True, "schema": SCHEMA, **_detail(token, recs, rows.get(token))})
+                return _scrub({"ok": True, "schema": SCHEMA, **_detail(
+                    token, recs, rows.get(token), talk_heard([token]).get(token))})
         if held:
             token = next(iter(held))
-            return _scrub({"ok": True, "schema": SCHEMA, **_detail(token, [], rows.get(token))})
+            return _scrub({"ok": True, "schema": SCHEMA, **_detail(
+                token, [], rows.get(token), talk_heard([token]).get(token))})
         return None
     finally:
         rows.close()

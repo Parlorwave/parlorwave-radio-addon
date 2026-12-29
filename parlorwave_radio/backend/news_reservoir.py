@@ -657,15 +657,18 @@ class Reservoir:
 
     # --- what may air -------------------------------------------------------------
 
-    def candidates(self, now: datetime) -> dict[str, list]:
+    def candidates(self, now: datetime, reuse_after_h: float = 0.0) -> dict[str, list]:
         """{'fresh': [(story row, [article rows newest first])],
-        'updates': [(story row, article row)]}. A candidate story offers
-        its eligible, fresh articles; an aired story offers only a
-        pending significant update. Being selected, prepared or queued
-        by an OPEN bulletin changes nothing here: eligibility is lost
-        only at confirmation."""
+        'updates': [(story row, article row)], 'reruns': [same shape as
+        fresh]}. A candidate story offers its eligible, fresh articles; an
+        aired story offers a pending significant update, or -- with
+        `reuse_after_h` > 0 and no update pending -- itself again once it
+        last aired at least that long ago and its articles are still
+        fresh (bulletins.story_reuse_hours). Being selected, prepared or
+        queued by an OPEN bulletin changes nothing here: eligibility is
+        lost only at confirmation, which also restarts the reuse clock."""
         self.expire(now)
-        fresh, updates = [], []
+        fresh, updates, reruns = [], [], []
         for st in self.db.execute("SELECT * FROM stories WHERE state=? ORDER BY created", (CANDIDATE,)).fetchall():
             arts = self.db.execute(
                 "SELECT * FROM articles WHERE story=? AND eligible=1 ORDER BY published_at DESC",
@@ -679,7 +682,20 @@ class Reservoir:
             a = self.db.execute("SELECT * FROM articles WHERE aid=?", (st["update_aid"],)).fetchone()
             if a and a["eligible"]:
                 updates.append((st, a))
-        return {"fresh": fresh, "updates": updates}
+        if reuse_after_h and reuse_after_h > 0:
+            cutoff = iso(now - timedelta(hours=float(reuse_after_h)))
+            for st in self.db.execute(
+                    "SELECT * FROM stories WHERE state=? AND update_aid IS NULL "
+                    "AND aired_at IS NOT NULL AND aired_at<=? ORDER BY aired_at",
+                    (AIRED, cutoff)).fetchall():
+                arts = self.db.execute(
+                    "SELECT * FROM articles WHERE story=? AND eligible=1 ORDER BY published_at DESC",
+                    (st["story"],)).fetchall()
+                limit = now - timedelta(hours=st["max_age_h"])
+                arts = [a for a in arts if _when(a["published_at"]) and _when(a["published_at"]) >= limit]
+                if arts:
+                    reruns.append((st, arts))
+        return {"fresh": fresh, "updates": updates, "reruns": reruns}
 
     # --- bulletin lifecycle --------------------------------------------------------
 

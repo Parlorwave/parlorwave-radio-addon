@@ -149,7 +149,9 @@ docker run -d --name "$NAME" --network bridge \
   "$IMAGE" -m serve >/dev/null
 
 # The watchdog route is what the Supervisor itself polls, so it is the right
-# thing to wait on.
+# thing to wait on. One attempt a second: an attempt that is refused returns
+# in well under a tenth of a second, so without the pause sixty of them were
+# spent in about four seconds -- less than the service takes to start.
 ready=""
 i=0
 while [ $i -lt 60 ]; do
@@ -163,8 +165,9 @@ while [ $i -lt 60 ]; do
     fail "the container exited before it answered"
   fi
   i=$((i + 1))
+  sleep 1
 done
-[ -n "$ready" ] || fail "the service did not answer within 60 attempts"
+[ -n "$ready" ] || fail "the service did not answer within 60 seconds"
 echo "    up after $i attempts"
 
 probe() {

@@ -11,7 +11,7 @@
 #   * Speech renders through the Core API proxy (homeassistant_api: true,
 #     SUPERVISOR_TOKEN); playback and queues stay with Music Assistant.
 name: ParlorWave Radio
-version: "0.1.0-alpha.6"
+version: "0.7.0"
 # Published multi-architecture image; the tag is `version` above.
 image: ghcr.io/parlorwave/parlorwave-radio-addon
 slug: parlorwave_radio

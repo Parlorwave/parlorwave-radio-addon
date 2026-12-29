@@ -1640,6 +1640,8 @@ def handle_event(session_id: str, kind: str, payload: dict[str, Any] | None = No
                                                now=now_dt, db_path=db_path):
         return {"ok": True, "deduped": True}
 
+    # judged on the session as it stood BEFORE this event (station_sign_on)
+    advanced = kind == "position" and _position_advanced(payload, session)
     c = _connect(db_path)
     try:
         result: dict[str, Any] = {"ok": True}
@@ -1896,6 +1898,18 @@ def handle_event(session_id: str, kind: str, payload: dict[str, Any] | None = No
         c.commit()
     finally:
         c.close()
+    if (advanced or (kind == "track_start" and result.get("started") is not None)
+            or (kind == "resumed" and result.get("resumed"))):
+        # Music heard: an hour of quiet before it opens a welcome back
+        # (station_sign_on). Reads only, one write when one opens; before
+        # the DJ hook, so the first break can be planned for it. Fenced.
+        try:
+            import station_sign_on
+            station_sign_on.observe(
+                session, str(payload.get("queue_id") or session.get("queue_id")
+                             or ""), now_dt, db_path=db_path)
+        except Exception:
+            pass
     if kind == "track_start" and result.get("started") is not None:
         # Queue-native DJ hook, strictly after commit and strictly fenced:
         # completes an aired break, and (only when dj.enabled permits this

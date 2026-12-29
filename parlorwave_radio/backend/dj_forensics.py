@@ -134,6 +134,21 @@ def _build_obligations(owed: list[str] | None = None,
             unmet = list(required_hosting.unmet(spoken, ctx, max_words) or [])
         except Exception:
             unmet = []
+    # a station-owned item the writer was never told of (the withheld
+    # clock-change reminder) is not the writer's obligation or miss; it is
+    # recorded apart (seasonal hybrid, review m4)
+    station: dict[str, Any] = {}
+    try:
+        import required_hosting
+        owed = required_hosting.model_facing(owed) if owed is not None else owed
+        unmet = required_hosting.model_facing(unmet) if unmet is not None else unmet
+        line = required_hosting.seasonal_reminder_line(ctx)
+        if line:
+            station = {"station_owned": [required_hosting.SEASONAL_REMINDER]}
+            if spoken is not None:
+                station["station_owned_met"] = line in spoken
+    except Exception:  # noqa: BLE001
+        station = {}
     if satisfied is None:
         unmet_set = set(unmet or [])
         satisfied = [o for o in (owed or []) if o not in unmet_set]
@@ -150,6 +165,7 @@ def _build_obligations(owed: list[str] | None = None,
         "weather_due": weather_due,
         "calendar_due": calendar_due,
         "suppression_reason": suppression_reason,
+        **station,
     }
 
 
@@ -188,6 +204,9 @@ def _build_weather(context: dict[str, Any] | None,
     if spoken:
         try:
             import dj_context
+            import required_hosting
+            # the DJ's own words: a riding announcement is not the reading
+            spoken = required_hosting.dj_own_text(spoken, ctx)
             weather_aired = "weather" in dj_context.spoken_service_concepts(spoken, ctx)
         except Exception:
             weather_aired = False
@@ -248,6 +267,11 @@ def _build_calendar(context: dict[str, Any] | None,
 
     calendar_aired = False
     if spoken and cal_ev:
+        try:
+            import required_hosting
+            spoken = required_hosting.dj_own_text(spoken, ctx)
+        except Exception:  # noqa: BLE001
+            pass
         try:
             import smart_dj
             calendar_aired = bool(smart_dj.calendar_spoken(spoken, {"calendar": cal_ev}))
@@ -470,6 +494,10 @@ def decision(token: str, queue_id: str, boundary: str,
         # name ("time", "weather"): not a citation, dropped by the validator.
         if d.get("moment_refs"):
             rec["moment_refs"] = list(d["moment_refs"])
+        # A cited fact the copy said nothing of (smart_dj.citation_unsaid):
+        # the citation was dropped and the words judged as uncited.
+        if d.get("citation_dropped"):
+            rec["citation_dropped"] = list(d["citation_dropped"])
         # THE WRITER'S INPUT, RECORDED (dj_engine._writer_contract): the
         # REQUIRED lines, the music roles, whether an anchor is required of
         # the draft, the prompt's hash and size. And the renderer's hosting
@@ -500,9 +528,22 @@ def decision(token: str, queue_id: str, boundary: str,
             if d.get("accepted_attempt"):
                 rec["accepted_attempt"] = d["accepted_attempt"]
 
+        # THE FALLBACK WRITER answered for (or was tried for) the primary
+        # on this decision's model call (llm_adapter.call_writer): the
+        # reason, the primary's error class, the fallback model. Present
+        # only when that happened.
+        if d.get("writer_route"):
+            rec["writer_route"] = [dict(r) for r in d["writer_route"]][:4]
         # Schema 2.0 additions:
         rec["planner"] = _build_planner(d, ctx)
         rec["obligations"] = _build_obligations(context=ctx)
+        # ED-004: this record is written from the context alone -- no words
+        # are judged here -- so it states what is OWED and says plainly that
+        # nothing was measured. It used to list every owed obligation as
+        # `satisfied` by default, which read as a verdict on the draft.
+        rec["obligations"]["satisfied"] = []
+        rec["obligations"]["unmet"] = []
+        rec["obligations"]["measured"] = False
         wx = _build_weather(ctx)
         if wx is not None:
             rec["weather"] = wx
@@ -558,6 +599,7 @@ def aired(token: str, spoken: str, context: dict[str, Any] | None,
           callback: dict[str, Any] | None = None,
           owed: list[str] | None = None,
           knowledge_realized: list[str] | None = None,
+          talk_said: list[str] | None = None,
           shadow_copy: str | None = None,
           shadow_template_id: str | None = None,
           shadow_facts_used: list[str] | None = None,
@@ -613,12 +655,32 @@ def aired(token: str, spoken: str, context: dict[str, Any] | None,
             rec["callback"] = dict(callback)
 
         # Schema 2.0 additions:
+        # ED-004: `unmet` / `satisfied` describe the AIRED words, measured
+        # (required_hosting.unmet on `spoken`). They used to inherit the
+        # hosting note's list, so the built-in host's break was recorded as
+        # paying nothing after a planner refusal whose "unmet" was every
+        # owed obligation by construction. What the DRAFT missed travels
+        # beside it as `draft_unmet`, and only when it was measured:
+        #   the render check refused it        -> what that check found
+        #   the station completed it           -> what the completion added
+        #   it aired as accepted               -> the same measurement
+        #   the planner refused it / no draft  -> null (never measured)
+        draft_unmet = None
+        if hosting and hosting.get("draft_rejected"):
+            draft_unmet = list(hosting.get("unmet") or [])
+        elif hosting and isinstance(hosting.get("completion"), dict) \
+                and hosting["completion"].get("completed"):
+            draft_unmet = list(hosting["completion"].get("missing") or [])
         rec["obligations"] = _build_obligations(
             owed=owed or (hosting.get("obligations") if hosting else None),
-            unmet=hosting.get("unmet") if hosting else None,
             context=ctx,
-            spoken=spoken,
+            spoken=spoken or "",
         )
+        if draft_unmet is None and smart_accepted and not (
+                hosting and hosting.get("planner_reason")):
+            draft_unmet = list(rec["obligations"]["unmet"])
+        rec["obligations"]["draft_unmet"] = draft_unmet
+        rec["obligations"]["measured"] = True
         wx = _build_weather(ctx, spoken=spoken)
         if wx is not None:
             rec["weather"] = wx
@@ -633,6 +695,13 @@ def aired(token: str, spoken: str, context: dict[str, Any] | None,
             "realized_ids": r_ids,
             "knowledge_aired": bool(a_ids or r_ids),
         }
+        # Music Talk's facts (`mt:`), which the knowledge-pack lists above
+        # never held: the Talk break's own sentences, and the ones the
+        # planner cited AND said. Without this the record showed a Talk
+        # fact the listener heard as no fact at all, and a count of
+        # "consumed" facts read from knowledge_aired alone undercounted.
+        # Render time; consumed = this AND a `completed` record.
+        rec["talk_said"] = list(talk_said or [])
 
         cb_data = callback or ctx.get("callback_decision")
         if cb_data:

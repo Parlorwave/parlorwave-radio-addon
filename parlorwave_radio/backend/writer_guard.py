@@ -252,6 +252,8 @@ def _comparative_forms(stem: str) -> list[str]:
 
 
 _ER_FORMS = sorted({f for s in _SONIC_STEMS for f in _comparative_forms(s)})
+#: comparative form -> its stem, to tell title wordplay from a comparison
+_ER_STEM = {f: s for s in _SONIC_STEMS for f in _comparative_forms(s)}
 
 # --- claim-shape patterns (matched against masked, lowercased text) ---------
 
@@ -376,6 +378,126 @@ _RE_CHARACTER_FELT = re.compile(r"\b(?:felt|seemed|sounded)\b")
 # earlier item at all, so ordinary talk about the current song is untouched.
 _RE_CHARACTER_ANAPHORA = re.compile(
     r"\b(?:that|this|the\s+same|its)\s+(?:" + _NOUNS_RE + r")\b")
+
+
+# --- TITLE WORDPLAY ---------------------------------------------------------
+# "Mara Quill is here to prove some things only get... brighter" going
+# into "Brighter Than the Harbour" plays on a word of the SUPPLIED
+# title. It reads like a sonic comparison (brighter) but claims nothing the
+# break was not given: the word is the title's, and the title is the
+# writer's input (refused, Owner: allow it). Only the
+# ADJACENT pair's own title words qualify -- an earlier song's word used
+# this way is cross-song borrowing (below), never wordplay.
+_WORDPLAY_STOP = frozenset(
+    "the and you your for with from this that all are was not but its it's "
+    "she's he's i'm one two our out off who what when where how why his her "
+    "him they them their there here now just only some more less".split())
+
+
+def _title_words(ctx: dict[str, Any]) -> frozenset[str]:
+    """Content words of the adjacent pair's supplied names (artist and
+    title of the ending and next songs), lower-cased, qualifiers dropped."""
+    out: set[str] = set()
+    for key in ("pre_name", "post_name"):
+        val = ctx.get(key)
+        if not isinstance(val, str):
+            continue
+        for w in re.findall(r"[a-z']+", val.lower().replace("\u2019", "'")):
+            w = w.strip("'")
+            if len(w) >= 3 and w not in _WORDPLAY_STOP:
+                out.add(w)
+    return frozenset(out)
+
+
+def _in_words(word: str, words) -> bool:
+    w = word.lower()
+    return w in words or (w.endswith("s") and w[:-1] in words)
+
+
+def _drop_title_wordplay(sentence: str, words) -> str:
+    """The sentence with every comparison whose key word is a word of an
+    adjacent supplied title blanked: "brighter" before "Brighter Than...",
+    "a different kind of tide" after "Grey Tide". Any other comparison in
+    the sentence is still there to be judged."""
+    if not words:
+        return sentence
+    s = _RE_COMPARATIVE.sub(
+        lambda m: " ~ " if _ER_STEM.get(m.group(0)) in words else m.group(0),
+        sentence)
+    s = _RE_MORE_LESS.sub(
+        lambda m: " ~ " if m.group(1) in words else m.group(0), s)
+    return re.sub(
+        r"\b(?:different|similar|same)\s+(?:kind|sort)s?\s+of\s+(\w+)",
+        lambda m: " ~ " if _in_words(m.group(1), words) else m.group(0), s)
+
+
+# --- CROSS-SONG BORROWING ----------------------------------------------------
+# "Well, that was a lullaby gone electric" after Wren Hollis's "Salt
+# Road", with a song called "Lullaby" the one before, and "a harbourside
+# elegy" for the next song after one called "Harbour Side". An
+# earlier song's name hung on the song being introduced or seen off, with
+# nothing saying it is a callback, is the writer mixing the songs up.
+_RE_CALLBACK = re.compile(
+    r"\b(?:ago|earlier|before|after|back|previously|heard|played|followed|"
+    r"following|last\s+time|a\s+while)\b")
+_RE_ADJACENT_REF = re.compile(
+    r"§|\bthat\s+(?:was|one)\b|\bthis\s+one\b|\bnext\b|\bup\s+next\b"
+    r"|\bcoming\s+up\b|\bjust\s+(?:heard|played|finished|wrapped)\b")
+
+
+def _borrowed_earlier(sentence: str) -> bool:
+    return ("¤" in sentence and not _RE_CALLBACK.search(sentence)
+            and bool(_RE_ADJACENT_REF.search(sentence)))
+
+
+# --- CREATIVE TRANSITIONS (Owner 12-08) ---------------------------------------
+# The rule above refused EVERY line relating the two songs when no contrast
+# was supplied. The Owner's direction: the host's own take on the move -- a
+# taste call ("a bit more grit"), a metaphor ("a deep dive" into a song
+# called the ocean), wordplay on a title, a joke -- is the personality the
+# station wants, and refusing it sent breaks to the plain floor. What stays
+# refused is a FACT about how two things connect that nothing supplied:
+# influence, shared history, members, where a name came from, a career
+# turn, a date. Those words mark the sentence as a factual relationship;
+# without them it is commentary and airs. With them it airs only when the
+# supplied facts ground it -- at least two of its distinctive words are in
+# an offered fact -- and a NAME ORIGIN never does here: it is the claim most
+# easily told about the wrong thing (a band's name story told about its
+# song), and a fact the planner wants to tell is told plainly, not as a
+# transition. Earlier-session comparisons (above) are unchanged: they are
+# the writer mixing songs up, not commentary.
+_RE_FACT_RELATION = re.compile(
+    r"\b(?:influenc\w*|inspir\w*|cues?\s+from|took\s+(?:its|their|his|her)\s+name"
+    r"|named\s+(?:after|for)|(?:name|title)\b[^.!?]{0,20}\b(?:comes?|came)\s+from|coined"
+    r"|borrow\w*|sampl\w*|cover(?:ed|s|ing)?|wrote|written|produc\w+|recorded|formed|founded"
+    r"|members?|bandmates?|shar(?:e|ed|ing)\s+(?:a|an|the|their|his|her)|toured|opened\s+for"
+    r"|collaborat\w*|histor\w*|career|debut\w*"
+    r"|era|decades?|years?|anniversar\w*|milestones?|turned\s+(?:\w+-)?\w+ty|(?:19|20)\d\d"
+    r"|(?:their|his|her)\s+(?:old|new|early|earlier|later|previous)|(?:new|old)\s+sound"
+    r"|used\s+to|traded|same\s+(?:producer|label|year|city|town|studio|session|songwriter|band)"
+    r"|both\s+(?:from|came|formed|recorded|signed|grew))\b")
+_RE_NAME_ORIGIN = re.compile(
+    r"\b(?:took\s+(?:its|their|his|her)\s+name|named\s+(?:after|for)"
+    r"|(?:name|title)\b[^.!?]{0,20}\b(?:comes?|came)\s+from|coined)\b")
+#: words too common to ground anything on their own
+_GROUND_STOP = frozenset(
+    "about after again album albums along always another around band bands before being cover "
+    "different every first found later music never other really record records right since "
+    "something sound sounds still their there these thing things those through track tracks "
+    "under until where which while would years".split())
+
+
+def _creative_transition(sentence: str, flags: dict[str, Any]) -> bool:
+    """A relating sentence that is the host's own commentary (no factual
+    relationship in it), or a factual one the offered facts ground."""
+    if not _RE_FACT_RELATION.search(sentence):
+        return True
+    if _RE_NAME_ORIGIN.search(sentence):
+        return False
+    known = flags.get("knowledge_tokens") or set()
+    hits = {w for w in re.findall(r"[a-z']+", sentence)
+            if len(w) >= 5 and w not in _GROUND_STOP and w in known}
+    return len(hits) >= 2
 
 
 def _comparison_shape(s: str):
@@ -613,6 +735,10 @@ def authority_flags(context: dict[str, Any] | None,
             "contrast", "major_contrast"),
         "masks": adjacent,
         "earlier_masks": _earlier_values(resolved, adjacent),
+        "earlier_compact": _earlier_compact(resolved, adjacent),
+        # content words of the adjacent names: wordplay on them is the
+        # writer playing with its input, not a comparison claim
+        "title_words": _title_words(ctx),
         # --- fact gates -------------------------------------------
         # Is there an AUTHORITATIVE next track? This is the gate for
         # UNKNOWN_NEXT_NAMED and the forward-phrasing warning: with no
@@ -623,6 +749,9 @@ def authority_flags(context: dict[str, Any] | None,
         # here is licensed; that is the whole gate.
         "fact_text": _blob(ctx, _FACT_KEYS),
         "fact_tokens": set(re.findall(r"[a-z']+", _blob(ctx, _FACT_KEYS))),
+        # the offered facts alone (knowledge pack and Music Talk): what a
+        # factual relationship in a transition must be grounded in
+        "knowledge_tokens": set(re.findall(r"[a-z']+", _blob(ctx, ("knowledge_facts",)))),
         "service_text": _blob(ctx, _SERVICE_KEYS),
         "calendar_supplied": isinstance(ctx.get("calendar_event"), dict)
         and bool(ctx.get("calendar_event")),
@@ -728,6 +857,22 @@ def _earlier_values(resolved: list | None, adjacent: list[str]) -> list[str]:
 #: Release qualifiers Music Assistant carries inside a title and a writer
 #: never speaks: "(live at the Cinder Rooms, ...)", "[Remastered 2011]".
 _RE_TITLE_QUALIFIER = re.compile(r"\([^)]*\)|\[[^\]]*\]")
+
+
+def _earlier_compact(resolved: list | None, adjacent: list[str]) -> list[str]:
+    """Earlier-session TITLES of two or more words said as one word: "Beach
+    Side" as "beachside". Masked like the titles."""
+    adj = {re.sub(r"\s+", "", a.lower()) for a in adjacent}
+    out: set[str] = set()
+    for r in (resolved or [])[-12:]:
+        if not isinstance(r, dict) or r.get("outcome") != "played":
+            continue
+        v = r.get("title")
+        if isinstance(v, str) and len(v.split()) >= 2:
+            compact = re.sub(r"\s+", "", v.strip().lower())
+            if len(compact) >= 5 and compact not in adj:
+                out.add(compact)
+    return sorted(out, key=len, reverse=True)
 
 
 def _mask_forms(out: set[str], val: str) -> None:
@@ -909,8 +1054,11 @@ def check(text: str, flags: dict[str, Any]) -> str | None:
             return UNAUTHORIZED_GENRE
 
 
-    for m in flags.get("earlier_masks") or []:
-        t = re.sub(re.escape(m), "¤", t)        # t is already lower-cased
+    for m in list(flags.get("earlier_masks") or []) + list(
+            flags.get("earlier_compact") or []):
+        # whole words only: "the end" must not mask inside "the ending"
+        t = re.sub(r"(?<!\w)" + re.escape(m) + r"(?!\w)", "¤",
+                   t)                           # t is already lower-cased
     # Earlier-session comparisons are rejected under EVERY
     # transition class -- contrast authority is local to the adjacent
     # ending->next pair and never extends to characterizing or comparing an
@@ -926,6 +1074,8 @@ def check(text: str, flags: dict[str, Any]) -> str | None:
             continue
         if _comparison_shape(sentence):
             return UNAUTHORIZED_TRANSITION
+        if _borrowed_earlier(sentence):
+            return UNAUTHORIZED_EARLIER_CHARACTER
         # Characterizing the earlier entry at all -- no comparison
         # required, and no contrast connective required either. A sentence
         # that names ONLY an adjacent track (and no earlier identity) is
@@ -948,7 +1098,9 @@ def check(text: str, flags: dict[str, Any]) -> str | None:
         # before, and a break supplied no service subject is judged exactly
         # as before.
         subjects = flags.get("service_subjects") or ()
+        words = flags.get("title_words") or ()
         for sentence in re.split(r"(?<=[.!?])\s+", t):
+            sentence = _drop_title_wordplay(sentence, words)
             if not (_RE_GOING_FROM.search(sentence)
                     or _RE_MOVE_NOUN.search(sentence)
                     or _comparison_shape(sentence)):
@@ -957,6 +1109,8 @@ def check(text: str, flags: dict[str, Any]) -> str | None:
                 continue
             if (not _music_referring(sentence)
                     and _service_scoped(sentence, t, subjects)):
+                continue
+            if _creative_transition(sentence, flags):
                 continue
             return UNAUTHORIZED_TRANSITION
     # NO AUTHORITATIVE NEXT TRACK, AND A NAMED ACT ANYWAY. The
@@ -1041,6 +1195,9 @@ _RE_MOMENT_NOUN = re.compile(
 WARN_UNKNOWN_NEXT_FORWARD = "w1_unknown_next_forward"
 WARN_UNSUPPORTED_CHARACTER = "x1_unsupported_character"
 WARN_UNSUPPORTED_BIOGRAPHY = "i4_unsupported_biography"
+#: a line relating the two songs as the host's own take, which aired
+#: (see _creative_transition): counted, never refused
+WARN_CREATIVE_TRANSITION = "t1_creative_transition"
 
 
 # --- WHOSE DIARY IT IS, beyond the first person (opt-in P2 writer) ----------
@@ -1270,6 +1427,9 @@ def warnings(text: str, flags: dict[str, Any]) -> list[str]:
     WARN_UNSUPPORTED_BIOGRAPHY -- unsupported biography/history. See
     `unsupported_biography`.
 
+    WARN_CREATIVE_TRANSITION -- sentences relating the two songs as the
+    host's own take (no contrast supplied). See `_creative_transition`.
+
     Never raises: telemetry must not be able to cost a break.
     """
     out: list[str] = []
@@ -1291,6 +1451,17 @@ def warnings(text: str, flags: dict[str, Any]) -> list[str]:
                                 tail, re.IGNORECASE):
                     out.append(f"{WARN_UNKNOWN_NEXT_FORWARD}:"
                                f"{m.group(0).strip().lower()}")
+        if flags.get("has_song_facts") and not flags.get("transition_allowed"):
+            words = flags.get("title_words") or ()
+            n = 0
+            for sentence in re.split(r"(?<=[.!?])\s+", _masked(t, flags.get("masks") or [])):
+                sentence = _drop_title_wordplay(sentence, words)
+                if ((_RE_GOING_FROM.search(sentence) or _RE_MOVE_NOUN.search(sentence)
+                     or _comparison_shape(sentence)) and not _bare_handoff(sentence)
+                        and _music_referring(sentence) and _creative_transition(sentence, flags)):
+                    n += 1
+            if n:
+                out.append(f"{WARN_CREATIVE_TRANSITION}:{n}")
         bio = unsupported_biography(t, flags)
         if bio:
             out.append(f"{WARN_UNSUPPORTED_BIOGRAPHY}:"

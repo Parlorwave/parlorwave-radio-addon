@@ -21,7 +21,9 @@ words; when material runs out the bulletin is shorter and
 `plan["underfilled"]` says by how much. Nothing is invented to fill time.
 
 NON-REPETITION. Candidates come from the reservoir (stories not yet
-aired, or aired and holding a strict update). A fresh story that is a
+aired, or aired and holding a strict update, or -- with
+bulletins.story_reuse_hours above 0 -- aired at least that long ago and
+still fresh: a rerun, which ranks after every new story). A fresh story that is a
 probable repeat of one aired in the last 24 h -- topic overlap AND a
 shared DISTINCTIVE anchor (a name or number carried by at most two
 current stories, so a town name every local story carries proves
@@ -306,10 +308,16 @@ def clusters(items: list[dict[str, Any]], source_words) -> list[list[dict[str, A
     return sorted(groups.values(), key=lambda c: c[0]["age_h"])
 
 
+#: A cluster made only of reruns (stories aired before, bulletins.story_
+#: reuse_hours) ranks below every new story: new news leads.
+RERUN_PENALTY = 100.0
+
+
 def score(c: list[dict[str, Any]]) -> float:
     text = " ".join(i["title"] + " " + i["summary"] for i in c)
     newest = min(i["age_h"] for i in c)
-    return 2 * (len(c) - 1) + min(2, len(SIGNIFICANT.findall(text))) + (1 if newest < 3 else 0) - newest / 24
+    base = 2 * (len(c) - 1) + min(2, len(SIGNIFICANT.findall(text))) + (1 if newest < 3 else 0) - newest / 24
+    return base - (RERUN_PENALTY if all(i.get("rerun") for i in c) else 0.0)
 
 
 def rundown(items: list[dict[str, Any]], sources: dict[str, dict[str, Any]],
@@ -329,7 +337,8 @@ def rundown(items: list[dict[str, Any]], sources: dict[str, dict[str, Any]],
     lead_ok = [c for c in general if any(i["use"] in ("full", "summary_only") for i in c)]
     leads = lead_ok[:max_leads]
     rest = [c for c in general if c not in leads]
-    tech = sorted(tech, key=lambda c: min(i["age_h"] for i in c))[:3]
+    tech = sorted(tech, key=lambda c: (all(i.get("rerun") for i in c),
+                                       min(i["age_h"] for i in c)))[:3]
     return {"leads": leads, "headlines": rest, "tech": tech, "target_words": target_words}
 
 
@@ -507,10 +516,17 @@ def probable_repeat(res: R.Reservoir, a: Any, now: datetime, common: set[str],
 # --- the plan ---------------------------------------------------------------------------
 
 def plan(res: R.Reservoir, sources: dict[str, dict[str, Any]], now: datetime,
-         duration: str = "medium", station: str = "ParlorWave News") -> dict[str, Any]:
+         duration: str = "medium", station: str = "ParlorWave News",
+         reuse_after_h: float = 0.0) -> dict[str, Any]:
     """What this slot airs. `now` must be an aware datetime in the
     station's zone. Never raises for an empty reservoir; the plan's
-    `kind` is roundup, feature or skip, and `reason_code` says why."""
+    `kind` is roundup, feature or skip, and `reason_code` says why.
+
+    STORY REUSE (bulletins.story_reuse_hours, `reuse_after_h`): a story
+    that last aired at least that long ago, and that its feed still
+    carries fresh, may join a ROUNDUP again, after every new story. It is
+    never a feature and never makes a lone thin story into a bulletin;
+    0 keeps the old rule (an aired story returns only as an update)."""
     if duration not in DURATIONS:
         raise ValueError(f"duration must be one of {', '.join(DURATIONS)}")
     if now.tzinfo is None:
@@ -518,9 +534,10 @@ def plan(res: R.Reservoir, sources: dict[str, dict[str, Any]], now: datetime,
     views = {sid: _source_view(sid, s) for sid, s in sources.items()}
     source_words = {k: {R.stem(w) for w in re.findall(r"[a-z]+", (s["name"] + " " + k).lower())}
                     | {R.stem("agency"), R.stem("government")} for k, s in views.items()}
-    cand = res.candidates(now)
+    cand = res.candidates(now, reuse_after_h=reuse_after_h)
     common = common_anchors(res, now)
     fresh, set_aside = [], []
+    loose_aired: set[str] = set()
     for st, arts in cand["fresh"]:
         a = arts[0]
         if a["source_id"] not in views:
@@ -541,16 +558,24 @@ def plan(res: R.Reservoir, sources: dict[str, dict[str, Any]], now: datetime,
             with res._tx():
                 res._log(now, "loose_match_airs_as_new", story=st["story"], aired=aired["story"],
                          evidence=evidence, adds=why)
+            loose_aired.add(aired["story"])
         fresh.append((st, a))
     updates = [(st, a) for st, a in cand["updates"] if a["source_id"] in views]
+    # a rerun whose newer report airs as new this time stays down
+    reruns = [(st, arts[0]) for st, arts in cand.get("reruns", [])
+              if arts[0]["source_id"] in views and st["story"] not in loose_aired]
     supply = res.supply(now)
     feeds = supply["sources"]
     base = {"at": R.iso(now), "duration": duration, "target_words": DURATIONS[duration],
             "station": station, "set_aside": set_aside, "feeds": feeds,
-            "candidates": {"fresh": len(fresh), "updates": len(updates)}}
+            "candidates": {"fresh": len(fresh), "updates": len(updates),
+                           "reruns": len(reruns)},
+            "reuse_after_h": float(reuse_after_h or 0)}
     roundup_pool = [(st, a) for st, a in fresh if a["eligible"]]
-    if len(roundup_pool) + len(updates) >= MIN_STORIES:
-        return {**base, **_roundup(roundup_pool, updates, views, now, duration, station)}
+    rerun_pool = [(st, a) for st, a in reruns if a["eligible"]]
+    if len(roundup_pool) + len(updates) + len(rerun_pool) >= MIN_STORIES:
+        return {**base, **_roundup(roundup_pool, updates, views, now, duration, station,
+                                   reruns=rerun_pool)}
     feat = [(st, a) for st, a in fresh
             if a["feature_ok"] and views[a["source_id"]]["licence"] in FEATURE_CREDIT]
     if feat:
@@ -580,9 +605,13 @@ def plan(res: R.Reservoir, sources: dict[str, dict[str, Any]], now: datetime,
             "reason": "nothing genuinely new since the last bulletin", "picks": [], "checks": []}
 
 
-def _roundup(pool, updates, sources, now, duration, station) -> dict[str, Any]:
+def _roundup(pool, updates, sources, now, duration, station, reruns=()) -> dict[str, Any]:
     target = DURATIONS[duration]
     items = [_item(a, now, st["story"]) for st, a in pool]
+    for st, a in reruns:
+        it = _item(a, now, st["story"])
+        it["rerun"] = True
+        items.append(it)
     classify(items, now)
     upd_paras, upd_words = [], 0
     upd_items = {}
@@ -626,7 +655,9 @@ def _roundup(pool, updates, sources, now, duration, station) -> dict[str, Any]:
     if credits:
         paras.insert(len(paras) - 1, {"role": "credit", "text": " ".join(dict.fromkeys(credits)),
                                       "sources": []})
-    by_aid = {a["aid"]: (st["story"], a) for st, a in pool} | {a["aid"]: (st["story"], a) for st, a in updates}
+    by_aid = ({a["aid"]: (st["story"], a) for st, a in pool}
+              | {a["aid"]: (st["story"], a) for st, a in reruns}
+              | {a["aid"]: (st["story"], a) for st, a in updates})
     cluster_of = {i["id"]: c for grp in ("leads", "headlines", "tech") for c in rd[grp] for i in c}
     picks, seen = [], set()
     for p in paras:
@@ -641,7 +672,8 @@ def _roundup(pool, updates, sources, now, duration, station) -> dict[str, Any]:
                     picks.append((by_aid[mid][0], mid, role if mid == aid else "covered"))
     total = sum(words(p["text"]) for p in paras)
     return {"kind": "roundup", "reason_code": "roundup",
-            "reason": f"{len(pool)} new stories, {len(updates)} updates",
+            "reason": f"{len(pool)} new stories, {len(updates)} updates"
+                      + (f", {len(reruns)} aired before" if reruns else ""),
             "script": {"paras": paras, "air_time": sc["air_time"], "valid_until": sc["valid_until"]},
             "words": total, "underfilled": max(0, target - total) if total < 0.85 * target else 0,
             "picks": picks,

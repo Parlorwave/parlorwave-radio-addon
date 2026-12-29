@@ -398,7 +398,7 @@ def screen(sentence: str, prev: list[str], subj: Subject, ref_year: int | None =
     known) rejects sentences about years that have not happened yet."""
     s, why = sentence, []
     masked = _QUOTE.sub(" ", s)
-    for name in (subj.name, subj.artist):     # "I and Love and You" is a title, not review voice
+    for name in (subj.name, subj.artist):     # "You and I and Them" is a title, not review voice
         if name:
             masked = re.sub(re.escape(name), " ", masked, flags=re.I)
     if _MOJIBAKE.search(s): why.append("mojibake")

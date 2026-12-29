@@ -50,6 +50,7 @@ logger = logging.getLogger("musicbrain")
 # generated at startup); an EMPTY key fails closed. MUSICBRAIN_AUTH_DISABLED=1
 # is the explicit, loud development/test escape -- never the default.
 import config as _config
+import api_contract
 
 _CFG = _config.current()
 API_KEY = _CFG.api_key
@@ -144,6 +145,15 @@ async def lifespan(app: FastAPI):
         announce_now.startup()
     except Exception:
         logger.exception("ANNOUNCE NOW start-up recovery failed")
+    # Programming Calendar (off unless MUSICBRAIN_PROGRAMMING_CALENDAR=1): a
+    # one-shot whose whole window passed while this service was down is
+    # recorded as missed_while_down now -- never placed late (PC-ACC-38).
+    try:
+        import mix_api
+        import service_clock
+        mix_api.calendar_startup(service_clock.now())
+    except Exception:
+        logger.exception("programming calendar start-up housekeeping failed")
     # In-process lifecycle reaper (expire > max-age, abandon > idle,
     # purge > TTL). First pass runs at boot -- deploy retires zombies itself.
     reaper = asyncio.create_task(playback_lifecycle.run_reaper())
@@ -221,6 +231,10 @@ def instance():
     version = (os.environ.get("MUSICBRAIN_VERSION") or "").strip()
     if version:
         out["version"] = version
+    # The contract level, which is what the integration judges compatibility
+    # by (api_contract.py); the release above is support detail.
+    out["api"] = api_contract.API_LEVEL
+    out["api_min"] = api_contract.INTEGRATION_API_MIN
     return out
 
 
@@ -276,15 +290,7 @@ def station(req: StationRequest):
 
 @app.post("/feedback", dependencies=[Depends(require_api_key)])
 def feedback_endpoint(req: FeedbackRequest):
-    try:
-        changed = feedback(
-            path=req.path,
-            artist=req.artist,
-            title=req.title,
-            action=req.action
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+    changed, rated = _feedback_write(req)
     # Best-effort session mirror: an explicit skip/thumb during an active
     # session becomes a session event (and an explicit skip resolves the current
     # track). Never alters this endpoint's response or raises.
@@ -293,11 +299,90 @@ def feedback_endpoint(req: FeedbackRequest):
                                  title=req.title)
     except Exception:
         logger.exception("session feedback mirror failed")
-    return {
+    out = {
         "ok": True,
         "action": req.action,
         "updated_rows": changed
     }
+    # the shape is pinned for skips; a thumb adds what it became
+    out.update(rated)
+    return out
+
+
+def _feedback_write(req) -> tuple[int, dict[str, Any]]:
+    """A skip or a play goes to the catalog as ever. A THUMB is a rating
+    (track_ratings, the same backend as the panel and the Request Line):
+    the song playing on the DJ's speaker when it is the one named (its URI
+    is the identity; a service song goes to its service), else the named
+    song by path or by artist + title. Returns (catalog rows, the extra
+    answer keys: `rated`, and `sent_to` when a service takes it)."""
+    import track_ratings as TR
+    value = TR.value_of(req.action) if req.action in ("thumbs_up", "thumbs_down") else None
+    if value is None:
+        try:
+            return feedback(path=req.path, artist=req.artist, title=req.title,
+                            action=req.action), {}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+    if not (req.path or "").strip() and not ((req.artist or "").strip() and (req.title or "").strip()):
+        raise HTTPException(status_code=422, detail="path or artist+title required")
+    res = None
+    try:
+        import listener_actions
+        res = listener_actions.mirror_thumb(req.action, req.artist, req.title)
+    except Exception:  # noqa: BLE001
+        res = None
+    if not res:
+        res = TR.set_rating({"uri": (req.path or "").strip(), "artist": req.artist or "",
+                             "title": req.title or ""}, value)
+    if not res.get("ok"):
+        return 0, {}
+    extra = {"rated": res["rating"]}
+    if res.get("service"):
+        extra["sent_to"] = res["service"]
+    return int(res.get("catalog_rows") or 0), extra
+
+
+@app.get("/ratings/current", dependencies=[Depends(require_api_key)])
+def ratings_current(queue_id: str = ""):
+    """The song playing on `queue_id` (default: the DJ's speaker) and its
+    rating, for the panel's thumbs."""
+    import track_ratings as TR
+    qid = _rating_queue(queue_id)
+    if not qid:
+        return {"ok": True, "queue_id": None, "rateable": False, "rating": "none"}
+    import ma_queue
+    return TR.current(qid, state=ma_queue.queue_state(qid) or {})
+
+
+class RatingRequest(BaseModel):
+    rating: Literal["up", "down", "clear"]
+    queue_id: str = ""
+    title: str = ""
+
+
+@app.post("/ratings/current", dependencies=[Depends(require_api_key)])
+def ratings_set(req: RatingRequest):
+    """Rate the song playing on `queue_id` (up, down, clear). `title` is
+    the one the panel showed: a rating never lands on the next song."""
+    import track_ratings as TR
+    qid = _rating_queue(req.queue_id)
+    if not qid:
+        return {"ok": False, "reason": "nothing_playing"}
+    import ma_queue
+    return TR.rate_current(qid, TR.value_of(req.rating), state=ma_queue.queue_state(qid) or {},
+                           expect_title=req.title or None)
+
+
+def _rating_queue(queue_id: str) -> str | None:
+    if queue_id:
+        return queue_id
+    try:
+        import output_target
+        tgt = output_target.resolve(None, require_playing=False)
+        return tgt.get("queue_id") if tgt.get("ok") else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 @app.get("/lidarr/status", dependencies=[Depends(require_api_key)])
@@ -506,6 +591,19 @@ class MixRequestBody(BaseModel):
     # DJ is on now (output_target), never a guess.
     text: str = ""
     player: str = ""
+    # Who is asking, as the integration established it (OD-A6-01, E6):
+    # the panel's signed-in user, or Assist's user -- an unattributed room
+    # voice is never an administrator. An older integration sends neither:
+    # a listener, exactly as before.
+    caller_is_admin: bool = False
+    caller_source: str = ""
+
+
+#: The conversational door's callers (OD-A6-01). Only a person Home Assistant
+#: resolved -- the panel's user, Assist's user -- can carry administrator
+#: rights here; any other or unknown source is a listener (fails closed).
+MIX_CALLERS = {"panel", "assist_user", "assist_unattributed", "assist_unknown_user"}
+MIX_ADMIN_CALLERS = {"panel", "assist_user"}
 
 
 @app.post("/mix", dependencies=[Depends(require_api_key)])
@@ -515,7 +613,11 @@ def mix_request(req: MixRequestBody):
     "back to normal". `handled: False` means the words are not about the
     mix and the caller carries on with its own flow."""
     import mix_api
-    return mix_api.handle(req.text, player=req.player or None)
+    source = req.caller_source if req.caller_source in MIX_CALLERS else "request_line"
+    return mix_api.handle(req.text, player=req.player or None,
+                          caller_is_admin=bool(req.caller_is_admin)
+                          and source in MIX_ADMIN_CALLERS,
+                          caller_source=source)
 
 
 @app.get("/mix/status", dependencies=[Depends(require_api_key)])
@@ -532,13 +634,194 @@ def mix_status(queue_id: str = ""):
             "program": mix_api.program_view(qid) if qid else None}
 
 
+# --- Universal Voice Control V1 (2026-12-07) -------------------------------------------
+# Home Assistant's Assist hands ordinary playback here ("Play Mara Quill",
+# "Play some relaxing music", "Play more like this") after the Request Line
+# (POST /mix) said "not mine", or first when voice_play.is_play_now reads it as
+# a request to hear something NOW. Refusals answer 200 {ok: false, reply}.
+
+class VoicePlayBody(BaseModel):
+    text: str = Field(..., max_length=400)
+    queue_id: str = ""
+    strict: bool = False
+
+
+def _voice_queue(queue_id: str) -> tuple[str, str]:
+    import output_target
+    tgt = output_target.resolve(queue_id or None, require_playing=False)
+    return (str(tgt.get("queue_id") or ""), "") if tgt.get("ok") else ("", str(tgt.get("reason")))
+
+
+@app.post("/voice/play", dependencies=[Depends(require_api_key)])
+def voice_play_now(req: VoicePlayBody):
+    """Play what the words name, NOW, on the speaker (the listener's, else
+    ParlorWave's own). strict: only when the words read as play-now --
+    otherwise {handled: false} and the caller asks the Request Line."""
+    import voice_play
+    if req.strict and not voice_play.is_play_now(req.text):
+        return {"handled": False, "ok": False, "reason": "not_play_now", "reply": ""}
+    if req.strict:
+        # "Play <a saved station>": the Request Line starts that station
+        #; a library block of the same artist is not it
+        import listener_actions
+        if listener_actions.names_saved_station(req.text):
+            return {"handled": False, "ok": False, "reason": "saved_station", "reply": ""}
+    qid, why = _voice_queue(req.queue_id)
+    if not qid:
+        return {"handled": True, "ok": False, "reason": why or "no_target",
+                "reply": "Choose a speaker for ParlorWave first, then ask again."}
+    res = voice_play.play(req.text, qid)
+    # `defer`: a song several artists have -- the Request Line asks which
+    # (the caller's next step), so nothing is played or said here
+    return dict(res, handled=not res.get("defer"), queue_id=qid)
+
+
+class VoiceQueueBody(BaseModel):
+    queue_id: str = ""
+
+
+@app.post("/voice/normal", dependencies=[Depends(require_api_key)])
+def voice_back_to_normal(req: VoiceQueueBody):
+    """"Go back to my normal radio": the rest of a voice block is skipped,
+    or the queue a service station replaced is put back."""
+    import voice_play
+    qid, why = _voice_queue(req.queue_id)
+    if not qid:
+        return {"ok": False, "reason": why or "no_target",
+                "reply": "Choose a speaker for ParlorWave first, then ask again."}
+    return dict(voice_play.back_to_normal(qid), queue_id=qid)
+
+
+@app.get("/voice/stations", dependencies=[Depends(require_api_key)])
+def voice_stations():
+    """"What Pandora stations do I have?" (READ ONLY)."""
+    import voice_play
+    return voice_play.stations_reply()
+
+
+# --- Programming Calendar: the administrator's doors (E6, OD-A6-01) -------------------
+# Home Assistant's admin services parlorwave_radio.programming_save_policy /
+# _cancel / _suspend, registered only when GET /programming/admin says the
+# calendar is on (programming_admin). caller_source is "ha_admin" (an
+# administrator) or "ha_automation" (no user: an automation); anything else is
+# refused admin_required, and with the feature off every door refuses
+# programming_calendar_off. Refusals answer 200 {ok: false, reason}.
+
+class ProgrammingPolicyBody(BaseModel):
+    subject: str = ""
+    mode: str = ""
+    every_n: int | None = None
+    level: str | None = None
+    date_start: str | None = None
+    date_end: str | None = None
+    weekdays: list[int | str] | None = None
+    time_start: str | None = None
+    time_end: str | None = None
+    policy_id: str = ""
+    player: str = ""
+    all_stations: bool = False
+    confirm: bool = False
+    caller_source: str = ""
+
+
+class ProgrammingCancelBody(BaseModel):
+    policy_id: str = ""
+    confirm: bool = False
+    caller_source: str = ""
+
+
+class ProgrammingSuspendBody(BaseModel):
+    target: str = ""
+    until: str | None = None
+    hours: float | None = None
+    confirm: bool = False
+    caller_source: str = ""
+
+
+@app.get("/programming/admin", dependencies=[Depends(require_api_key)])
+def programming_admin_status():
+    """Whether this backend has the Programming Calendar's admin doors."""
+    import programming_admin
+    return programming_admin.status()
+
+
+@app.get("/programming", dependencies=[Depends(require_api_key)])
+def programming_agenda_view():
+    """Everything the station has planned, in one shape (programming_agenda):
+    calendar announcements, scheduled songs, standing and seasonal
+    programming, rests, and each queue's temporary mix. READ ONLY: a join
+    over the stores that own them. Announcement text is in the response for
+    the same reason it is in /announcements/status; it is never logged."""
+    import programming_agenda
+    return programming_agenda.gather()
+
+
+class ProgrammingActBody(BaseModel):
+    entry_id: str = ""
+    action: str = ""
+    confirm: bool = False
+    caller_is_admin: bool = False
+    caller_source: str = ""
+    #: an announcement edit's new words
+    text: str | None = None
+    #: the integration has made the calendar change this route answered with
+    calendar_written: bool = False
+
+
+@app.post("/programming/act", dependencies=[Depends(require_api_key)])
+def programming_act(req: ProgrammingActBody):
+    """Rest, Resume or Cancel ONE agenda entry by its id, or
+    back_to_normal for everything (programming_actions): each is the owning
+    store's own function on its own id. Who is asking is carried exactly as
+    on the mix door: only the panel's or Assist's resolved user can be an
+    administrator; any other source is a listener. Refusals answer 200
+    {ok: false, reason, message} and change nothing."""
+    import mix_api
+    import programming_actions
+    source = req.caller_source if req.caller_source in MIX_CALLERS else "request_line"
+    store = mix_api.store()
+    return programming_actions.act(
+        req.entry_id, req.action, now=mix_api.policy_clock(),
+        caller_is_admin=bool(req.caller_is_admin) and source in MIX_ADMIN_CALLERS,
+        caller_source=source, confirm=bool(req.confirm), calendar_store=mix_api.calendar(),
+        mix_store=store,
+        withdraw_fn=lambda led: mix_api.calendar_withdraw(led, store_obj=store),
+        text=req.text, calendar_written=bool(req.calendar_written))
+
+
+@app.post("/programming/policy", dependencies=[Depends(require_api_key)])
+def programming_save_policy(req: ProgrammingPolicyBody):
+    import mix_api
+    import programming_admin
+    fields = req.model_dump() if hasattr(req, "model_dump") else req.dict()
+    return programming_admin.save_policy(
+        mix_api.calendar(), fields, now=mix_api.policy_clock(), catalog_fn=mix_api._catalog,
+        caller_source=req.caller_source, confirm=bool(req.confirm),
+        station_fn=mix_api.station_for_policy)
+
+
+@app.post("/programming/policy/cancel", dependencies=[Depends(require_api_key)])
+def programming_cancel_policy(req: ProgrammingCancelBody):
+    import mix_api
+    import programming_admin
+    return programming_admin.cancel_policy(
+        mix_api.calendar(), req.policy_id, now=mix_api.policy_clock(),
+        caller_source=req.caller_source, confirm=bool(req.confirm))
+
+
+@app.post("/programming/suspend", dependencies=[Depends(require_api_key)])
+def programming_suspend(req: ProgrammingSuspendBody):
+    import mix_api
+    import programming_admin
+    return programming_admin.suspend(
+        mix_api.calendar(), req.target, now=mix_api.policy_clock(),
+        caller_source=req.caller_source, until=req.until, hours=req.hours,
+        confirm=bool(req.confirm))
+
+
 @app.post("/playback/session/{session_id}/feedback", dependencies=[Depends(require_api_key)])
 def playback_session_feedback(session_id: str, req: FeedbackRequest):
-    try:
-        changed = feedback(path=req.path, artist=req.artist, title=req.title,
-                           action=req.action)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+    changed, _rated = _feedback_write(req)
     mirrored = playback.mirror_feedback(req.action, path=req.path, artist=req.artist,
                                         title=req.title, session_id=session_id)
     return {"ok": True, "action": req.action, "updated_rows": changed,
@@ -577,19 +860,17 @@ def playback_event_by_player(entity_id: str, req: PlaybackEventRequest):
 @app.post("/playback/session/by-player/{entity_id}/feedback",
           dependencies=[Depends(require_api_key)])
 def playback_feedback_by_player(entity_id: str, req: FeedbackRequest):
-    try:
-        changed = feedback(path=req.path, artist=req.artist, title=req.title,
-                           action=req.action)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+    changed, rated = _feedback_write(req)
     session = playback_lifecycle.get_active_for_player(entity_id)
     mirrored = []
     if session is not None:
         mirrored = playback.mirror_feedback(req.action, path=req.path,
                                             artist=req.artist, title=req.title,
                                             session_id=session["session_id"])
-    return {"ok": True, "action": req.action, "updated_rows": changed,
-            "session": mirrored[0] if mirrored else None}
+    out = {"ok": True, "action": req.action, "updated_rows": changed,
+           "session": mirrored[0] if mirrored else None}
+    out.update(rated)
+    return out
 
 
 # --- Settings (product configuration) ----------------------------------------
@@ -708,6 +989,14 @@ def put_services_settings(patch: dict):
             provider = cfg.get("provider") or optional_services.resolve(kind).get("provider")
             patch[kind] = {**cfg, "base_url": optional_services.complete_saved_address(
                 kind, cfg["base_url"], provider)}
+    # The fallback writer's address is completed by the same rule (it is an
+    # Ollama: the only provider it can be).
+    wcfg = patch.get(optional_services.WRITER)
+    fb = wcfg.get("fallback") if isinstance(wcfg, dict) else None
+    if isinstance(fb, dict) and "base_url" in fb:
+        patch[optional_services.WRITER] = {**wcfg, "fallback": {
+            **fb, "base_url": optional_services.complete_saved_address(
+                optional_services.WRITER, fb["base_url"], "ollama")}}
     return _put_settings_section("services", patch)
 
 
@@ -1478,6 +1767,34 @@ def now_queue(recent: int = 5, upcoming: int = 10):
                 "complete": False, "error": str(exc)[:200]}
 
 
+@app.get("/dj/breaks/{ref}/audio", dependencies=[Depends(require_api_key)])
+def dj_break_replay(ref: str):
+    """LISTEN AGAIN: the original recording of an aired DJ break, by its
+    public ref, for the person looking at the panel.
+
+    Read-only, and deliberately not the route Music Assistant fetches: no
+    delivery is recorded, no break state moves, nothing is regenerated and
+    nothing is put on a speaker or a queue. 410 once the recording is no
+    longer kept; 404 for a ref nothing here knows."""
+    import dj_engine
+    verdict, path = dj_engine.replay_audio(ref)
+    if verdict == dj_engine.REPLAY_OK and path is not None:
+        try:
+            body = path.read_bytes()
+        except OSError:
+            verdict = dj_engine.REPLAY_EXPIRED
+        else:
+            return Response(content=body, media_type="audio/mpeg",
+                            headers={"Cache-Control": "no-store"})
+    if verdict == dj_engine.REPLAY_EXPIRED:
+        return JSONResponse(status_code=410, content={
+            "ok": False, "code": "expired",
+            "message": "That recording is no longer kept."})
+    return JSONResponse(status_code=404, content={
+        "ok": False, "code": "unknown",
+        "message": "That break is not known here."})
+
+
 @app.get("/program/history", dependencies=[Depends(require_api_key)])
 def program_history(limit: int = 10):
     """The last N AIRED ParlorWave program elements, newest first. Listener
@@ -2063,18 +2380,28 @@ def announcements_now(req: AnnounceNowRequest):
     speaker return a request of their own, already closed as not_repeated
     (reason already_announced, repeat_of the one that aired, D7-1)."""
     import announce_now
+    import output_target
     queue_id = req.queue_id
+    check = None
     if not queue_id:
+        # A REMEMBERED speaker -- the active station's, else the one the
+        # observer follows (which a paused session keeps for its pause
+        # grace). It must still be selected and playing now; it is never
+        # swapped for another speaker (output_target.announcement_problem).
         try:
             import station_store
             queue_id = (station_store.get_active_station() or {}).get("queue_id")
-        except Exception:  # noqa: BLE001 - announce_now falls back to the observer
+        except Exception:  # noqa: BLE001 - fall back to the observer
             queue_id = None
+        queue_id = queue_id or announce_now._active_queue()
+        check = output_target.announcement_problem
     try:
         return announce_now.submit(req.text, voice_id=req.voice, request_id=req.request_id,
-                                   queue_id=queue_id, source="api", priority=req.priority)
+                                   queue_id=queue_id, source="api", priority=req.priority,
+                                   target_check=check)
     except announce_now.Refused as exc:
-        code = 409 if exc.reason == announce_now.REFUSED_BUSY else \
+        code = 409 if exc.reason in (announce_now.REFUSED_BUSY, output_target.ANNOUNCE_NOT_PLAYING,
+                                     output_target.ANNOUNCE_NOT_SELECTED) else \
             422 if exc.reason == announce_now.REFUSED_NO_TARGET else \
             403 if exc.reason == announce_now.REFUSED_DISABLED else 400
         raise HTTPException(status_code=code, detail={"refused": exc.reason})
@@ -2090,6 +2417,9 @@ def announcements_now(req: AnnounceNowRequest):
 class AnnounceRequestBody(BaseModel):
     text: str
     request_id: str
+    #: "now" interrupts (ANNOUNCE NOW); "next" airs at the next song boundary
+    #: (a plain ANNOUNCE). Absent: "now", what every older integration meant.
+    delivery: str = "now"
 
 
 @app.post("/announcements/request", status_code=202, dependencies=[Depends(require_api_key)])
@@ -2104,20 +2434,40 @@ def announcements_request(req: AnnounceRequestBody):
     import playback
     tgt = output_target.resolve(None, require_playing=True)
     queue_id = tgt.get("queue_id") if tgt.get("ok") else None
-    session_id = None
-    if queue_id:
-        session_id = (playback.get_active_for_queue(queue_id) or {}).get("session_id")
+    session = (playback.get_active_for_queue(queue_id) or {}) if queue_id else {}
+    session_id = session.get("session_id")
     try:
-        return announcements.submit_request(req.text, request_id=req.request_id,
-                                            queue_id=queue_id, session_id=session_id)
+        # The speaker is REMEMBERED here, never named: it must still be
+        # selected and playing (output_target.announcement_problem).
+        view = announcements.submit_request(req.text, request_id=req.request_id,
+                                            queue_id=queue_id, session_id=session_id,
+                                            delivery=req.delivery,
+                                            target_check=output_target.announcement_problem)
     except announcements.RequestRefused as exc:
-        code = 409 if exc.reason == announce_now.REFUSED_BUSY else \
+        code = 409 if exc.reason in (announce_now.REFUSED_BUSY, output_target.ANNOUNCE_NOT_PLAYING,
+                                     output_target.ANNOUNCE_NOT_SELECTED) else \
             422 if exc.reason == announce_now.REFUSED_NO_TARGET else \
             403 if exc.reason in (announce_now.REFUSED_DISABLED, "announcements_disabled") else \
             503 if exc.reason in ("config_unavailable", "station_clock_unknown") else 400
         raise HTTPException(status_code=code, detail={"refused": exc.reason})
     except announcements.StoreUnavailable:
         raise HTTPException(status_code=503, detail={"refused": "store_unavailable"})
+    if view.get("phase") == "queued" and (
+            view.get("plan") == announcements.PLAN_AFTER_SPEECH
+            or (view.get("delivery") == announcements.DELIVERY_NEXT
+                and announcements._news_on_its_way(queue_id))):
+        # Alpha 7: behind speech on the air, or a "next" line while News is
+        # on its way, one announcement pass now -- not at the next position
+        # tick, which a short DJ break may never see -- so the line follows
+        # the speech (or the bulletin) or renders while it airs
+        try:
+            import dj_engine
+            import service_clock
+            dj_engine._announcements_pass(session, queue_id, service_clock.legacy_now(),
+                                          None, None)
+        except Exception:  # noqa: BLE001 - the next pass still comes
+            logger.warning("announcement pass at intake failed", exc_info=True)
+    return view
 
 
 @app.get("/announcements/request/{oid}", dependencies=[Depends(require_api_key)])
@@ -2493,6 +2843,11 @@ def outputs():
         return {"ok": False, "reason": "ma_unreachable",
                 "error": str(exc)[:200]}
     outs = _settings.load()["dj"]["outputs"]
+    try:  # PI-1: report what the observer follows, ids as MA lists them
+        import player_identity
+        outs = player_identity.listed_outputs(outs)
+    except Exception:  # noqa: BLE001
+        pass
     enabled = [o for o in (outs.get("enabled") or []) if o]
     selected = outs.get("default_request_output") or None
     if selected not in enabled:
@@ -2504,6 +2859,20 @@ def outputs():
               if p.get("provider") in OUTPUT_PROVIDERS
               or p.get("player_id") in keep_ids]
     return {"ok": True, "selected": selected, "outputs": usable}
+
+
+@app.get("/providers/status", dependencies=[Depends(require_api_key)])
+def providers_status():
+    """The music services Music Assistant connects (Pandora): each with its
+    disclosure, what this account was seen to allow (on-demand songs and
+    albums) and its stream quality. READ ONLY: no MA configuration is
+    written and no provider is reloaded."""
+    import provider_music
+    try:
+        return provider_music.status()
+    except Exception as exc:  # noqa: BLE001 - MA down = an honest empty answer
+        return {"ok": False, "reason": "ma_unreachable", "services": [],
+                "error": str(exc)[:200]}
 
 
 @app.put("/settings/bulletins", dependencies=[Depends(require_api_key)])

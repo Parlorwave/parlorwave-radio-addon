@@ -191,6 +191,19 @@ class BreakPacket:
     current_weather: str = ""
     high_state: str = ""
     weather_changed: bool = False
+    # Weather Intelligence V1: the forecast opportunity service_presence
+    # chose for this break against what already aired (empty = none).
+    # `weather_outlook` is the canonical clause; `_tail` the same item as a
+    # tail on the weather sentence ("but rain is on the way tonight");
+    # `_variants` other plain phrasings; `_kind` concise / full_morning /
+    # full_evening; `weather_remark` an optional grounded lifestyle line.
+    current_weather_now: str = ""
+    weather_outlook: str = ""
+    weather_outlook_tail: str = ""
+    weather_outlook_variants: tuple[str, ...] = ()
+    weather_outlook_kind: str = ""
+    weather_remark: str = ""
+    forecast_changed: bool = False
     daylight_line: str = ""
     daylight_phase: str = ""
     daylight_salient: bool = False
@@ -217,6 +230,22 @@ class BreakPacket:
     calendar_event: dict[str, Any] | None = None
     # request liner facts (purpose == station_request only)
     request: dict[str, Any] = field(default_factory=dict)
+    #: Seasonal Awareness: the one calendar moment service_presence kept for
+    #: this break (seasonal_context.resolve), or None -- optional colour the
+    #: deterministic host may open with when there is room.
+    seasonal_moment: dict[str, Any] | None = None
+    #: Request-aware hosting: the accepted music-programming request this
+    #: break acknowledges (request_hosting.due), or None. Presence IS
+    #: due-ness; the deterministic host says it when no model does.
+    request_ack: dict[str, Any] | None = None
+    #: Station Sign-On: the welcome-back record of a break after the
+    #: listener came back (station_sign_on.bind) -- {n, opened_at, and on the
+    #: first break line, greeting, daypart, weekday, station; on either the
+    #: calendar entries named after the lead (calendar_more) and the count of
+    #: the rest (calendar_rest)} -- or None. Presence of `line` IS the
+    #: welcome's due-ness; the deterministic host says it, and introduces the
+    #: next song last.
+    sign_on: dict[str, Any] | None = None
 
     @property
     def has_track_facts(self) -> bool:
@@ -305,6 +334,14 @@ def build_packet(session: dict[str, Any] | None,
         current_weather=_s(ctx.get("current_weather")),
         high_state=_s(ctx.get("high_state")),
         weather_changed=bool(ctx.get("weather_changed")),
+        current_weather_now=_s(ctx.get("current_weather_now")),
+        weather_outlook=_s(ctx.get("weather_outlook")),
+        weather_outlook_tail=_s(ctx.get("weather_outlook_tail")),
+        weather_outlook_variants=tuple(
+            str(v) for v in (ctx.get("weather_outlook_variants") or ()) if v),
+        weather_outlook_kind=_s(ctx.get("weather_outlook_kind")),
+        weather_remark=_s(ctx.get("weather_remark")),
+        forecast_changed=bool(ctx.get("forecast_changed")),
         daylight_line=_s(ctx.get("daylight_line")),
         daylight_phase=_s(ctx.get("daylight_phase")),
         daylight_salient=bool(ctx.get("daylight_salient")),
@@ -317,6 +354,13 @@ def build_packet(session: dict[str, Any] | None,
         calendar_event=(dict(ctx["calendar_event"])
                         if isinstance(ctx.get("calendar_event"), dict)
                         else None),
+        seasonal_moment=(dict(ctx["seasonal_moment"])
+                         if isinstance(ctx.get("seasonal_moment"), dict) else None),
+        request_ack=(dict(ctx["request_ack"])
+                     if isinstance(ctx.get("request_ack"), dict)
+                     and ctx["request_ack"].get("what") else None),
+        sign_on=(dict(ctx["sign_on"]) if isinstance(ctx.get("sign_on"), dict)
+                 and ctx["sign_on"].get("n") else None),
     )
 
 
@@ -443,6 +487,10 @@ def render_prompt(p: BreakPacket) -> str:
     if p.current_weather:
         lines.append("current_weather (fresh service weather at the "
                      f"listener's home): {p.current_weather}")
+        if p.weather_outlook:
+            lines.append("weather_outlook (what the weather is going to do, "
+                         "chosen for this break; optional, with the weather): "
+                         f"{p.weather_outlook}")
     if p.daylight_line:
         lines.append("daylight (resolved from sun position, authoritative; "
                      "context for your phrasing, never a line to recite): "
@@ -464,6 +512,14 @@ def render_prompt(p: BreakPacket) -> str:
         lines.append("news_headline (one recent real headline from the "
                      f"listener's news source): {p.news_headline}")
     recent_texts = p.recent_break_texts or []
+    # hybrid review C1 (12-01): the free-text writer's memory of recent breaks
+    # loses its seasonal sentences (smart_dj.drop_seasonal_sentences), so an
+    # aired station reminder never reaches a model through it. Nothing else
+    # changes: a text with no seasonal sentence is passed exactly as before.
+    import smart_dj as _sdj
+    recent_texts = [t for t in ((x if not _sdj.seasonal_wording(x)
+                                 else _sdj.drop_seasonal_sentences(x)) for x in recent_texts)
+                    if t.strip()]
     if recent_texts:
         joined = " || ".join(recent_texts)
         lines.append("recently_aired (your last few breaks, about OTHER "
@@ -607,6 +663,11 @@ def render_prompt(p: BreakPacket) -> str:
             "phrasing already says whether the high is still ahead "
             "('expected'), happening ('right around'), or over ('topped "
             "out'), and whether the low is tonight's. ")
+        if p.weather_outlook:
+            service_rule += (
+                "weather_outlook may ride once beside the weather, keeping "
+                "its timing, its numbers and any 'chance' exactly; it is the "
+                "only later weather you may mention. ")
         if p.high_state == "passed":
             service_rule += (
                 "Today's high already happened: never present it as "
@@ -676,6 +737,7 @@ def render_prompt(p: BreakPacket) -> str:
         "speaking briefly between songs mid-shift. Write ONE short spoken "
         f"break, maximum {max_words} words, plain spoken prose only, no "
         "lists, no markdown.\n"
+        + dj_persona.card_line(profile) +
         "Timing: your words play exactly when ending_track finishes. Refer "
         "to ending_track only in the past tense ('that was ...'); NEVER "
         "call it 'now playing' or currently on. Mention next_track only if "

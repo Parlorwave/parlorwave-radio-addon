@@ -17,9 +17,10 @@ present *in the published image*, which is why the notices exist.
 
 ## 1. ParlorWave source
 
-Apache License 2.0. Every file here is original ParlorWave work: no
-third-party source code is vendored, copied or embedded, and no GPL library
-is imported by anything that ships. The one third-party work inside a
+Apache License 2.0. Every file here is original ParlorWave work except one
+module that adapts MIT-licensed rules (section 8); no other third-party
+source code is vendored, copied or embedded, and no GPL library is imported
+by anything that ships. The one third-party work inside a
 ParlorWave file is typographic, not code: the Home Assistant panel embeds a
 subset of the Jost typeface for its badge and draws its wordmark from
 outlines derived from Mr Dafoe, both under the SIL Open Font License 1.1
@@ -284,3 +285,40 @@ used to promote a derived work. The panel meets all four: the Jost subset is
 not sold and carries its licence; Jost declares no Reserved Font Name, so the
 subset may keep its name; no Mr Dafoe font exists to rename; and neither
 author is named anywhere but in these notices and the licence text.
+
+---
+
+## 8. Adapted source: SUB/WAVE speech-text rules (MIT)
+
+`backend/music_brain/speech_numbers.py` (the speech-only readings of years,
+decades, year ranges, money, temperatures and percentages) is a Python
+adaptation of rules and test cases from SUB/WAVE
+(https://github.com/perminder-klair/subwave): `controller/src/audio/speech-text.ts`
+at revision `6bd74445`, with its tests `controller/scripts/speech-years.test.ts`
+and `speech-text.test.ts`. The edge-fade idea in `speech_edges.py` follows
+SUB/WAVE's `controller/src/audio/wav-edges.ts` (revision `e70e8a31`); that
+module's code is ParlorWave's own.
+
+```
+MIT License
+
+Copyright (c) 2026 Parminder Klair
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

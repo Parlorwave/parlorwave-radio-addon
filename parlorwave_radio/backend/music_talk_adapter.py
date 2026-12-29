@@ -51,6 +51,10 @@ TEMPLATE_PREFIX = "music_talk:"
 SUPPRESS_NOT_SYNCED = "cache_not_ready"
 SUPPRESS_CALENDAR = "break_owes_calendar"
 SUPPRESS_STORY = "story_break"
+#: request-aware hosting: this break owes the listener's request
+#: acknowledgment, which Talk sentences never carry; Smart DJ or the floor
+#: hosts it (Talk stays eligible for the next break)
+SUPPRESS_REQUEST = "break_owes_request_ack"
 REFUSE_NO_FACTS = "no_facts"
 REFUSE_CHECK = "talk_check"
 REFUSE_GUARD = "guard"
@@ -361,6 +365,11 @@ def status(now: float | None = None) -> dict[str, Any]:
         out["memory"] = {"available": False, "why": "no_dj_memory"}
     except Exception as exc:  # noqa: BLE001
         out["memory"] = {"available": False, "why": f"error:{type(exc).__name__}"}
+    try:
+        import music_discovery
+        out["discovery"] = music_discovery.status()
+    except Exception as exc:  # noqa: BLE001
+        out["discovery"] = {"error": type(exc).__name__}
     return out
 
 
@@ -537,6 +546,9 @@ def talk_context(token: str, context: dict[str, Any], sides: dict[str, tuple]) -
         if item and album and album == context.get(f"{pre}_album_name"):
             side["album_item"] = str(item)
         if pre:
+            dom = provider_domain(context.get(f"{pre}_uri"))
+            if dom:
+                side["provider_domain"] = dom
             # Who the main artist is comes from the side's own album: MA's
             # album credit on the queue item (identities) when it carried
             # one, else the album's artist as the cache holds it (a name).
@@ -558,6 +570,17 @@ def talk_context(token: str, context: dict[str, Any], sides: dict[str, tuple]) -
 
 
 COMPILATION = "compilation"
+
+
+def provider_domain(uri: Any) -> str | None:
+    """The music service a track uri plays from ('pandora--abc://track/1' ->
+    'pandora'), or None for a library uri, a local file or no uri. Only a
+    streaming service's own album link counts as album evidence beyond a
+    file tag; a library item's provider is never guessed."""
+    head, sep, _ = str(uri or "").partition("://")
+    if not sep or head in ("library", "file", "http", "https") or head.startswith(("filesystem", "builtin")):
+        return None
+    return head.split("--", 1)[0] or None
 
 
 def _album_artist(album_item: str | None) -> str | None:
@@ -766,6 +789,8 @@ def _resolve(token: str, context: dict[str, Any], sides: dict[str, tuple], now_d
             return None, {**decision, "suppression_reason": SUPPRESS_STORY}      # a Featured Story owns it
         if isinstance(context.get("calendar_event"), dict) and context["calendar_event"].get("title"):
             return None, {**decision, "suppression_reason": SUPPRESS_CALENDAR}
+        if isinstance(context.get("request_ack"), dict) and context["request_ack"].get("what"):
+            return None, {**decision, "suppression_reason": SUPPRESS_REQUEST}
         c = cache()
         ensure_cache_async()
         ok, why = c.is_usable(time.time())
@@ -921,30 +946,332 @@ def contract(plan: dict[str, Any], context: dict[str, Any] | None, max_words: in
             "words": brk.n_words, "spoken_s": round(brk.n_words / (wpm / 60.0) + 0.3 * brk.text.count(". "), 1)}
 
 
+def _memory_row(f) -> dict[str, Any]:
+    return {"rest_key": f.rest_key, "fact_key": f.source.get("fact_key"),
+            "artist": f.source.get("artist"), "item_key": f.source.get("item_key"),
+            "scope": f.scope, "category": f.category}
+
+
+def _commit_rows(token: str, rows: list[dict[str, Any]], now_dt: datetime | None) -> None:
+    """The nugget-ledger rest and the PENDING talk_memory airing for `rows`
+    (each a _memory_row). Fenced: neither failure ever costs the break."""
+    if not rows:
+        return
+    try:
+        import dj_context
+        dj_context.commit_marks({"nuggets": [{"id": f"{LEDGER_PREFIX}{r['rest_key']}",
+                                              "artist": r.get("artist") or "",
+                                              "category": f"talk_{r.get('category')}"} for r in rows],
+                                 "talk_horizon_h": TALK_LEDGER_HORIZON_H}, now_dt)
+    except Exception:  # noqa: BLE001
+        logger.warning("music_talk ledger commit failed", exc_info=True)
+    try:
+        now = now_dt.timestamp() if now_dt is not None else time.time()
+        talk_memory.pending(token, rows, now)
+        talk_memory.prune(now)
+    except talk_memory.MemoryMissing:
+        logger.info("music_talk: no DJ memory file; this break's facts are not remembered beyond 24 h")
+    except Exception:  # noqa: BLE001
+        logger.warning("music_talk: fact memory commit failed", exc_info=True)
+
+
 def commit(plan: dict[str, Any] | None, now_dt: datetime | None = None) -> None:
     """On READY only: one `mt:` row per fact in the nugget ledger (the hard
     rest), and the same facts PENDING in talk_memory -- heard only once the
     break completes. Fenced: neither failure ever costs the break."""
     if not plan:
         return
+    _commit_rows(str((plan.get("tctx") or {}).get("break_id") or ""),
+                 [_memory_row(f) for f in plan["brk"].facts], now_dt)
+
+
+# --- Music Talk as the LLM planner's editorial material (Owner 12-06) ---------
+# With a model writer, a break Talk could host is no longer read out as
+# Music Assistant's sentences one after another (more than half of the
+# breaks in one afternoon's review). The planner is offered the sentences Talk chose, as
+# ordinary citable facts, and writes the break; Talk's own composition stays
+# the fallback when the planner declines or is refused. Weak material is not
+# offered: a sentence that only makes sense inside the article it came from
+# ("the set went over well that night", "the guys were signed"),
+# release chronology, and the encyclopedia's identity line. Skipped, never
+# forced: with nothing worth saying the planner writes without it.
+TALK_FACT_ID_PREFIX = "mt:"
+#: the classifier's catalogue-scaffolding class ("is an American musician,
+#: singer, songwriter", "their sixth album, released in 2013")
+_WEAK_CATEGORIES = frozenset({"identity"})
+_DANGLING_RE = re.compile(
+    r"\bthe\s+(?:festival|show|concert|gig|event|performance|project|tour|session|"
+    r"sessions|deal|incident|move|decision|guys|latter|former|"
+    r"following\s+(?:year|month|week|day|album|record|spring|summer|fall|autumn|winter)|"
+    r"same\s+(?:year|month|time|day)|next\s+(?:year|day|month|week))\b"
+    r"|\bthat\s+(?:year|time|point|summer|winter|spring|fall|autumn|month)\b"
+    r"|\b(?:had\s+begun|continued|soon|by\s+then|at\s+the\s+time|meanwhile|"
+    r"eventually|subsequently|afterwards|once\s+again|ended\s+up)\b", re.IGNORECASE)
+_OPENER_RE = re.compile(
+    r"^\W*(?:this|these|those|it|they|he|she|his|her|their|however|meanwhile|later|"
+    r"soon|eventually|afterwards|subsequently|also|additionally|then|after\s+that|"
+    r"following\s+(?:this|that)|despite\s+this|although|though|but|and|so|"
+    r"in\s+addition)\b", re.IGNORECASE)
+#: the same, for the article's sentence -- less the plain subject pronouns
+#: Talk resolves ("They were inducted..." -> "The Lantern Keepers were inducted...",
+#: standalone and often the best material there is)
+_SOURCE_OPENER_RE = re.compile(
+    r"^\W*(?:this|these|those|however|meanwhile|later|soon|eventually|afterwards|"
+    r"subsequently|also|additionally|then|after\s+that|following\s+(?:this|that)|"
+    r"despite\s+this|although|though|but|and|so|in\s+addition)\b", re.IGNORECASE)
+_MONTHS = (r"january|february|march|april|may|june|july|august|september|october|"
+           r"november|december")
+_CHRONOLOGY_RE = re.compile(
+    r"\b(?:released|issued|put\s+out|came\s+out)\b[^.]*\b(?:" + _MONTHS
+    + r"|over\s+the\s+course\s+of)\b", re.IGNORECASE)
+#: a release verb with a dated YEAR ("in 2013", "mid-2013", "by 1997"), on
+#: either side. Only a SHORT sentence is catalogue and nothing else ("In
+#: mid-2013, Ines Marlo released her debut single "Paper Moons"." was
+#: offered, cited and never said); a longer one carries the story the date
+#: belongs to ("...both released in 2006, a quarter-century into her career").
+_YEAR = r"(?:in|by|during|of|mid|early|late)[\s-]+(?:the\s+)?(?:1[89]|20)\d\ds?"
+_RELEASE = r"(?:released|issued|put\s+out|came\s+out)"
+_DATED_RELEASE_RE = re.compile(
+    r"\b" + _RELEASE + r"\b[^.]*\b" + _YEAR + r"\b|\b" + _YEAR + r"\b[^.]*\b"
+    + _RELEASE + r"\b", re.IGNORECASE)
+_DATED_RELEASE_MAX_WORDS = 14
+_SCHOOLING_RE = re.compile(
+    r"\battended\b[^.]*\b(?:high\s+school|school|college|academy)\b", re.IGNORECASE)
+#: longer sentences carry more than one break should take from one source
+_TALK_FACT_MAX_WORDS = 40
+
+
+def weak_reason(text: str, category: str | None = None,
+                source_sentence: str | None = None) -> str | None:
+    """Why a Music Talk sentence is not worth offering to the planner, or
+    None when it stands on its own as something a host would say.
+    `source_sentence` is the article's own sentence: Talk rewrites a
+    leading "They" into the band's name, so "The Lantern Keepers ended up picking..."
+    reads as standalone while the article's "They ended up picking..." is
+    the end of a story the listener was never told."""
+    t = str(text or "").strip()
+    if not t:
+        return "empty"
+    if category in _WEAK_CATEGORIES:
+        return "identity"
+    if len(t.split()) > _TALK_FACT_MAX_WORDS:
+        return "too_long"
+    if _OPENER_RE.search(t) or _SOURCE_OPENER_RE.search(str(source_sentence or "")):
+        return "continues_a_story"
+    if _DANGLING_RE.search(t):
+        return "needs_its_article"
+    if _CHRONOLOGY_RE.search(t) or (
+            len(t.split()) <= _DATED_RELEASE_MAX_WORDS and _DATED_RELEASE_RE.search(t)):
+        return "release_chronology"
+    if _SCHOOLING_RE.search(t):
+        return "schooling"
+    return None
+
+
+#: words that say nothing about WHICH fact this is: function words, and
+#: the catalogue vocabulary every music sentence shares. A value term is
+#: never one of these.
+_GENERIC = frozenset("""
+a about above after again against all almost along already also although always among an and another any
+are around as at away back be became because become been before being below between both but by came can
+could did does doing down during each early even ever every few first for from further had has have having
+he her here hers him his how however into its itself just last late later like made make many more most much
+must near never next none nor not now off often once one only onto other our out over own same she should
+since some still such than that the their them then there these they this those though through thus till
+to too toward under until upon very was were what when where whether which while who whom whose why will
+with within without would yet you your
+album albums band bands song songs single singles track tracks record records recorded recording release
+released releases music musical musician group groups year years time times called named known name title
+titled studio debut second third fourth fifth sixth seventh eighth ninth tenth new old later initially
+artist artists member members
+originally including included various several number radio station tonight today night listen listening
+""".split())
+#: a title in quotes, straight or curly
+_QUOTED_RE = re.compile(r"[\"“”]([^\"“”]{2,60})[\"“”]")
+_VALUE_TERMS_MAX = 12
+
+
+def _value_terms(text: str, names: list[str]) -> list[str]:
+    """The words that make this sentence THIS fact, for the planner's
+    realization policy (`realize.object`): numbers, quoted titles, and the
+    distinctive words, with the fact's subject, its artist and the break's
+    own song names taken out first -- naming the band is not stating the
+    fact. A copy that cites the fact has to say at least one of them
+    (smart_dj.fact_realized), and a copy that says none of them has cited
+    it for nothing (smart_dj.citation_unsaid). Words are cut to a stem when
+    the stem stays distinctive (>= 5 letters), so "picked at random"
+    realizes "picking ... randomly"."""
+    import smart_dj
+    low = " " + smart_dj._norm(smart_dj.expand_apostrophe_years(text or "")) + " "
+    masked = low
+    for name in sorted({smart_dj._norm(n) for n in names if n}, key=len, reverse=True):
+        if name:
+            masked = masked.replace(" " + name + " ", " | ")
+    out: list[str] = []
+
+    def add(term: str) -> None:
+        if term and term not in out and len(out) < _VALUE_TERMS_MAX:
+            out.append(term)
+    for q in _QUOTED_RE.findall(text or ""):
+        nq = smart_dj._norm(q)
+        if nq and (" " + nq + " ") in masked and nq not in _GENERIC:
+            add(nq)
+    words = [w for w in masked.split() if w != "|"]
+    for w in words:
+        if w.isdigit() and len(w) >= 2:
+            add(w)
+    # A term is matched as a SUBSTRING of the copy (stems), so a short
+    # word is no evidence at all: "mid" (mid-2013) is inside "middle of
+    # the night". Five letters, or four for a proper name ("York", "Brit").
+    proper = {w.lower() for w in re.findall(r"\b[A-Z][A-Za-z]{3}\b", text or "")}
+    # a word of a name is not the fact either: "Hollis's band members..."
+    # left "hollis" behind the masked "Wren Hollis", so naming the
+    # artist "said" the fact
+    name_words = {w for n in names if n for w in smart_dj._norm(n).split()}
+    for w in words:
+        if w.isdigit() or w in _GENERIC or w in name_words or len(w) < 4 \
+                or (len(w) == 4 and w not in proper):
+            continue
+        stem = re.sub(r"(?:ingly|edly|ing|ed|ly|es|s)$", "", w)
+        add(stem if len(stem) >= 5 else w)
+    return out
+
+
+def _claim_grounds(text: str) -> list[str]:
+    """The fact-shaped fragments a sentence states, so citing it licenses
+    exactly its own claims (smart_dj's claim scanner masks a cited fact's
+    grounds) and nothing beyond them."""
+    import smart_dj
+    low = smart_dj.expand_apostrophe_years(text or "").lower()
+    out: list[str] = []
+    for _label, rx in smart_dj._CLAIM_RE:
+        for m in rx.finditer(low):
+            g = m.group(0).strip()
+            if g and g not in out:
+                out.append(g)
+    return out
+
+
+def packet_id(rest_key: str) -> str:
+    """The id a Talk sentence carries in the planner's packet (`mt:` + the
+    rest key's hash): what a citation, the aired record and diagnostics
+    name it by."""
+    import hashlib
+    return TALK_FACT_ID_PREFIX + hashlib.sha256(str(rest_key).encode()).hexdigest()[:12]
+
+
+def editorial_facts(plan: dict[str, Any] | None) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """(knowledge-fact entries for the planner, {rest_key: why skipped}).
+    Entries take the scheduler's `knowledge_facts` shape; `talk` carries
+    what commit_aired needs. Never raises."""
+    out: list[dict[str, Any]] = []
+    skipped: dict[str, str] = {}
     try:
-        import dj_context
-        rows = [{"id": f"{LEDGER_PREFIX}{f.rest_key}", "artist": f.source.get("artist") or "",
-                 "category": f"talk_{f.category}"} for f in plan["brk"].facts]
-        dj_context.commit_marks({"nuggets": rows, "talk_horizon_h": TALK_LEDGER_HORIZON_H}, now_dt)
+        tctx = (plan or {}).get("tctx") or {}
+        songs = [str((tctx.get(side) or {}).get(k) or "")
+                 for side in ("ending", "next") for k in ("artist", "title", "album")]
+        for f in (plan or {}).get("brk").facts if plan and plan.get("brk") else []:
+            why = weak_reason(f.text, f.category, (f.source or {}).get("source_sentence"))
+            if why:
+                skipped[f.rest_key] = why
+                continue
+            values = _value_terms(f.text, [f.subject or "", str((f.source or {}).get("artist") or "")]
+                                  + songs)
+            if not values:
+                # nothing in it but names: no fact a listener could be told
+                skipped[f.rest_key] = "names_only"
+                continue
+            out.append({
+                "id": packet_id(f.rest_key),
+                "about": f.side, "text": f.text, "kind": "talk",
+                "anchor": f.subject or "", "grounds": _claim_grounds(f.text),
+                "realize": {"object": values}, "fact_id": "",
+                "talk": _memory_row(f)})
     except Exception:  # noqa: BLE001
-        logger.warning("music_talk ledger commit failed", exc_info=True)
+        logger.warning("music_talk: editorial facts unavailable", exc_info=True)
+        return [], skipped
+    return out, skipped
+
+
+def commit_aired(token: str, entries: list[dict[str, Any]] | None, cited_ids: list[str] | None,
+                 text: str, now_dt: datetime | None = None) -> list[str]:
+    """Rest and remember the talk facts the planner's AIRED copy cited AND
+    actually said -- what commit() does for a Talk break, for exactly the
+    facts the listener heard. Said means the planner's own realization
+    test passes: the subject audible and at least one of the fact's value
+    terms (smart_dj.fact_realized). Naming the artist is not saying the
+    fact (12-06: three cited facts were rested with nothing of them on
+    air). Offered-but-unsaid facts stay eligible. Returns the packet ids
+    committed."""
     try:
-        now = now_dt.timestamp() if now_dt is not None else time.time()
-        token = str((plan.get("tctx") or {}).get("break_id") or "")
-        talk_memory.pending(token, [{"rest_key": f.rest_key, "fact_key": f.source.get("fact_key"),
-                                     "artist": f.source.get("artist"), "item_key": f.source.get("item_key"),
-                                     "scope": f.scope, "category": f.category} for f in plan["brk"].facts], now)
-        talk_memory.prune(now)
-    except talk_memory.MemoryMissing:
-        logger.info("music_talk: no DJ memory file; this break's facts are not remembered beyond 24 h")
+        hit = _said(entries, cited_ids, text)
+        _commit_rows(token, [e["talk"] for e in hit], now_dt)
+        return [e["id"] for e in hit]
     except Exception:  # noqa: BLE001
-        logger.warning("music_talk: fact memory commit failed", exc_info=True)
+        logger.warning("music_talk: aired talk facts not committed", exc_info=True)
+        return []
+
+
+def _distinctive(entry: dict[str, Any]) -> list[str]:
+    """The value terms only this fact would put on air: numbers and the
+    fact's own proper names (not the subject's or the songs')."""
+    import smart_dj
+    proper = {smart_dj._norm(w) for w in re.findall(r"\b[A-Z][A-Za-z']+",
+                                                    str(entry.get("text") or ""))}
+    return [t for t in (entry.get("realize") or {}).get("object") or []
+            if t.isdigit() or t in proper]
+
+
+def _carried(entry: dict[str, Any], text: str) -> bool:
+    """Consumption is stricter than the planner's realization test: one
+    ordinary word is not the fact. "quietly steered the band" was "said"
+    by "a quiet weight" about the other song. When the
+    fact has distinctive terms, one of them must be heard, or two of its
+    ordinary terms."""
+    strong = _distinctive(entry)
+    if not strong:
+        return True
+    import smart_dj
+    low = smart_dj._norm(smart_dj.expand_apostrophe_years(text or ""))
+    if any(t in low for t in strong):
+        return True
+    terms = (entry.get("realize") or {}).get("object") or []
+    return sum(1 for t in terms if t not in strong and t in low) >= 2
+
+
+def _said(entries: list[dict[str, Any]] | None, cited_ids: list[str] | None,
+          text: str) -> list[dict[str, Any]]:
+    import smart_dj
+    cited = set(cited_ids or ())
+    return [e for e in entries or [] if e.get("id") in cited and e.get("talk")
+            and smart_dj.fact_realized({"_anchor": e.get("anchor") or "",
+                                        "_realize": dict(e.get("realize") or {})},
+                                       text or "") is None
+            and _carried(e, text)]
+
+
+def said_ids(entries: list[dict[str, Any]] | None, cited_ids: list[str] | None,
+             text: str) -> list[str]:
+    """The packet ids commit_aired WILL rest for this copy -- the same test,
+    nothing written. For the forensic record (render time): what the
+    accepted copy carries, so a reader of the record sees Talk consumption
+    beside the knowledge pack's (Talk facts were rested and remembered but
+    were invisible in the aired record and the diagnostics export).
+    Never raises."""
+    try:
+        return [e["id"] for e in _said(entries, cited_ids, text)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def plan_fact_ids(plan: dict[str, Any] | None) -> list[str]:
+    """The packet ids of a Talk break's own facts (the template path, which
+    commit() rests): the same id editorial_facts gives the sentence.
+    Never raises."""
+    try:
+        return [packet_id(f.rest_key) for f in (plan or {})["brk"].facts if getattr(f, "rest_key", None)]
+    except Exception:  # noqa: BLE001
+        return []
 
 
 # --- catalog sync ------------------------------------------------------------

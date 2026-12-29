@@ -59,10 +59,12 @@ import json
 import logging
 import re
 import socket
+import unicodedata
 from datetime import datetime
 from typing import Any, Callable
 
 import dj_persona
+import sentence_split
 
 logger = logging.getLogger("musicbrain")
 
@@ -100,9 +102,29 @@ MAX_KNOWLEDGE_FACTS = 4
 MAX_REFERENCE_FACTS = 4
 MAX_RECENT = 4               # recent DJ utterances / topic keys
 NAME_MAX = 64                # artist / title / album characters
+#: Station Sign-On: calendar entries a welcome-back packet names after its
+#: lead entry (station_sign_on.SIGN_ON_CAL_NAMED, less the lead)
+CAL_ALSO_MAX = 2
 ANNOUNCEMENT_MAX = 500       # announce_copy.MAX_PAYLOAD_CHARS
 FACT_TEXT_MAX = 100
-RECENT_TEXT_MAX = 100
+#: a Music Talk sentence offered as material (music_talk_adapter
+#: .editorial_facts caps it at 40 words)
+TALK_FACT_TEXT_MAX = 260
+#: A recent break's words as the writer is shown them: WHOLE sentences
+#: only, up to this many characters (`_whole_sentences`). Until 12-06 the
+#: text was cut at 100 characters with a trailing "…", and the writer
+#: copied the cut: an image such as "a lighthouse with the lamp switched
+#: off, just…" came back in the next break, ending on the "just…".
+RECENT_TEXT_MAX = 180
+#: How much of a break's words the store keeps (dj_engine records
+#: `text[:600]`): a recent text this long may end mid-sentence.
+RECENT_STORE_MAX = 600
+#: Consecutive words a draft may share with a recent break before it is
+#: refused as `repeated_recent_phrasing` (names and numbers masked first).
+#: Eight words is a phrase, not a handoff formula: "coming up next" or
+#: "here's" never reach it, and "a record built like a lighthouse with the
+#: lamp switched off" does.
+REPEAT_RUN_WORDS = 8
 LINE_MAX = 120               # weather / daylight lines
 ANGLE_MAX = 110              # the editorial premise, one clause. Every
                              # built-in angle fits well inside it: a
@@ -133,7 +155,12 @@ RECENT_MAX_AGE_H = 6.0       # older utterances no longer count as "recent"
 # held, and that margin is the whole defence against a runtime that
 # truncates the FRONT, where the grounding rules live.
 PLANNER_NUM_CTX = 6144
-PLANNER_NUM_PREDICT_BASE = 64        # JSON scaffolding and punctuation
+#: JSON scaffolding, the kind, up to two fact ids and punctuation. 64 until
+#: 12-06; a 90-word answer measured ~160 tokens against 244, so nothing was
+#: being cut, but the margin for a quote-heavy line citing two facts was
+#: thin. A cap is only a ceiling: a larger one costs nothing unless used,
+#: and a reply that does reach it is refused (TruncatedGeneration).
+PLANNER_NUM_PREDICT_BASE = 96
 PLANNER_NUM_PREDICT_PER_WORD = 2     # generous: ~1.3 tokens per word
 
 # --- why a decision became SAY_NOTHING (bounded vocabulary, never prose) --------
@@ -195,6 +222,37 @@ FAIL_HOSTING_SHORTFALL = "hosting_shortfall"
 #: packet carries today's reading and never a history, so none of it is
 #: supplied. The prompt already forbids it; this enforces it.
 FAIL_WEATHER_TREND = "weather_trend_claim"
+#: A draft that ENDS unfinished -- on an ellipsis. Never a delivery choice
+#: on air: it is a cut-off thought ("...just before the world, just…"),
+#: usually copied from a clipped memory or a cut generation, and a
+#: required-hosting completion appended after it only hides the cut.
+FAIL_UNFINISHED = "unfinished_draft"
+#: A draft that reuses a run of REPEAT_RUN_WORDS words from a recent break
+#: (the same eight-word image aired in two breaks a few minutes apart).
+#: The prompt already forbids reusing recent
+#: phrasing; this enforces it, and the floor hosts the slot.
+FAIL_REPEATED = "repeated_recent_phrasing"
+#: A sentence such as "Now that's a lot of 唐辛子." -- a joke in a language
+#: the listener does not speak, in the middle of an English break.
+#: Only when EVERY sentence is in another language is the draft refused;
+#: a sentence that switches is otherwise dropped (language_repair).
+FAIL_OFF_LANGUAGE = "off_language"
+#: A minute count said as a countdown to an event the packet did not time
+#: with that number ("another 40 minutes until the next song").
+#: Only when EVERY sentence holds one is the draft refused; otherwise the
+#: sentence is dropped (countdown_repair).
+FAIL_UNSUPPLIED_COUNTDOWN = "unsupplied_countdown"
+
+#: The language the station speaks. One today (every station voice is an
+#: English voice); a packet may carry another as `broadcast_language`.
+BROADCAST_LANGUAGE = "English"
+#: Languages written in the Latin alphabet: for these, a word in another
+#: SCRIPT that the packet did not supply is a language switch. (Accented
+#: Latin letters -- Beyoncé, Mötley Crüe, España -- are Latin script and
+#: never one.) Other broadcast languages get the instruction only.
+_LATIN_SCRIPT_LANGUAGES = frozenset({
+    "english", "spanish", "german", "french", "italian", "portuguese", "dutch",
+    "swedish", "norwegian", "danish", "finnish", "polish", "czech", "irish", "welsh"})
 
 #: Spoken markup: WARN ONLY.
 #: Markdown emphasis in the raw answer is a PRESENTATION fault, not a
@@ -221,7 +279,9 @@ FAILURES = (FAIL_METADATA, FAIL_FACT_SUBJECT, FAIL_FACT_VALUE,
             FAIL_NOT_CANDIDATE, FAIL_EMPTY, FAIL_FACT_REF, FAIL_UNGROUNDED,
             FAIL_GUARD, FAIL_SELF_REF, FAIL_CLAIM, FAIL_NO_ANCHOR,
             FAIL_NO_PAYLOAD, FAIL_DANGLING, FAIL_THIN_FACT,
-            FAIL_UNSUPPLIED_CLOCK, FAIL_HOSTING_SHORTFALL, FAIL_WEATHER_TREND)
+            FAIL_UNSUPPLIED_CLOCK, FAIL_HOSTING_SHORTFALL, FAIL_WEATHER_TREND,
+            FAIL_UNFINISHED, FAIL_REPEATED, FAIL_OFF_LANGUAGE,
+            FAIL_UNSUPPLIED_COUNTDOWN)
 
 # Daylight phases worth a remark on their own (near a sun event). Ordinary
 # full daylight or settled dark is only offered when it just CHANGED.
@@ -437,7 +497,8 @@ _VAGUE_CLOCK_RE = re.compile(
     r"(?:\s+bit)?|shortly|just|right|nearly|almost|coming\s+up\s+on)"
     r"\s+)(past|after|before|to|till|until|on)?\s*"
     r"(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|eleven|"
-    r"twelve)\b(\s*o'?\s?clock)?(?:\s*([ap])\.?\s?m\b\.?)?", re.IGNORECASE)
+    # never the hour of an exact "H:MM" ("just after 2:09 PM", 12-10)
+    r"twelve)\b(?!:\d)(\s*o'?\s?clock)?(?:\s*([ap])\.?\s?m\b\.?)?", re.IGNORECASE)
 
 
 def _minute_value(word: str) -> int:
@@ -584,6 +645,148 @@ def _supplied_clock_values(packet: dict[str, Any]
     return out
 
 
+# --- NATURAL PARAPHRASE OF THE STATION TIME -------------------------------------
+# "It's 4:04 PM ... Just after 4, and the light is already leaving" was refused
+# as an unsupplied clock: the hedge read as 4:01, a value
+# no supplied clock carries. A paraphrase that AGREES with the station time is
+# how hosts talk; one that disagrees ("a bit after six" at 6:52, "half past
+# four" at 4:04, a different hour) is still a second, wrong time check.
+#: minutes after the hour "just after / a bit past H" may still describe
+_APPROX_AFTER_MIN = 20
+#: minutes before the hour "nearly / almost / coming up on / just before H"
+_APPROX_BEFORE_MIN = 20
+#: "H o'clock", "H PM", "half past H", "a quarter to H": this close
+_APPROX_EXACTISH_MIN = 5
+#: "around / about H(:MM)"
+_APPROX_AROUND_MIN = 10
+_HOUR_WORD = (r"(\d{1,2}|one|two|three|four|five|six|seven|eight|nine|ten|"
+              r"eleven|twelve)")
+_MER = r"(?:\s*([ap])\.?\s?m\b\.?)?"
+_APPROX_RES = (
+    # hedged hour: "just after four", "nearly five o'clock", "a bit past 6 PM"
+    ("hedge", re.compile(
+        r"\b(?:(just\s+)?(?:a\s+(?:little|bit|touch|tad|few\s+minutes)"
+        r"(?:\s+bit)?|shortly|just|right|nearly|almost|coming\s+up\s+on)\s+)"
+        r"(past|after|before|to|till|until|on)?\s*" + _HOUR_WORD
+        # never the hour of an exact "H:MM": "just after 2:09 PM" is the
+        # supplied clock with a hedge in front (the prompt allows it), and
+        # blanking "just after 2" left ":09 PM" to be read as 9 PM (12-10:
+        # every one of 16 unsupplied_clock refusals in a day)
+        + r"\b(?!:\d)(\s*o'?\s?clock)?" + _MER, re.IGNORECASE)),
+    # "around four", "about 4:30", "roughly five o'clock"
+    ("around", re.compile(
+        r"\b(?:around|about|roughly|approximately)\s+" + _HOUR_WORD
+        + r"(?::(\d{2}))?\b(\s*o'?\s?clock)?" + _MER, re.IGNORECASE)),
+    # "half past four", "a quarter to five"
+    ("fraction", re.compile(
+        r"\b(?:a\s+)?(quarter|half)\s+(past|after|to|till|til|before)\s+"
+        + _HOUR_WORD + r"\b(?!:\d)(\s*o'?\s?clock)?" + _MER, re.IGNORECASE)),
+    # the hour alone, said as a clock: "four o'clock", "4 PM"
+    ("hour", re.compile(
+        r"(?<![:\d])\b" + _HOUR_WORD + r"(?:(\s*o'?\s?clock)" + _MER
+        + r"|\s*([ap])\.?\s?m\b\.?)", re.IGNORECASE)),
+)
+
+
+def _station_dial(packet: dict[str, Any]) -> tuple[int, str | None] | None:
+    """The supplied station time as (minutes on a 12-hour dial, meridiem),
+    from the moment's exact time only; None when there is none."""
+    t = (packet.get("moment") or {}).get("time")
+    if not t:
+        return None
+    for h, mi, mer in clock_tokens(str(t)):
+        return (h % 12) * 60 + mi, mer
+    return None
+
+
+def _hour_of(word: str) -> int | None:
+    h = int(word) if word.isdigit() else _NUM_WORDS.get(word.lower())
+    return h if h is not None and 1 <= h <= 12 else None
+
+
+def _dial_gap(said: int, station: int) -> int:
+    """station - said on a 12-hour dial, in -360..359 minutes."""
+    return (station - said + 360) % 720 - 360
+
+
+def _agrees(said: int, mer: str | None, low: int, high: int,
+            station: tuple[int, str | None]) -> bool:
+    smin, smer = station
+    if mer and smer and mer.lower() != smer and said // 60 not in (0, 11):
+        return False
+    return low <= _dial_gap(said, smin) <= high
+
+
+def _agreeing_paraphrases(text: str, packet: dict[str, Any]
+                          ) -> list[tuple[int, int]]:
+    """Spans of `text` that paraphrase the station time and agree with it."""
+    station = _station_dial(packet)
+    if station is None:
+        return []
+    spans: list[tuple[int, int]] = []
+
+    def taken(m) -> bool:
+        return any(a < m.end() and m.start() < b for a, b in spans)
+
+    for kind, rx in _APPROX_RES:
+        for m in rx.finditer(text or ""):
+            if taken(m):
+                continue
+            g = m.groups()
+            ok = False
+            if kind == "hedge":
+                rel, hour_s, oclock, mer = g[1], g[2], g[3], g[4]
+                hour = _hour_of(hour_s)
+                if hour is None:
+                    continue
+                lead = m.group(0).lower()
+                if not (oclock or mer or _BARE_TO_END_RE.match(text, m.end())):
+                    continue          # "nearly ten songs": a count
+                said = (hour % 12) * 60
+                r = (rel or "").lower()
+                if r in ("past", "after"):
+                    ok = _agrees(said, mer, 0, _APPROX_AFTER_MIN, station)
+                elif r in _TO_WORDS or any(w in lead for w in (
+                        "nearly", "almost", "coming up on")):
+                    ok = _agrees(said, mer, -_APPROX_BEFORE_MIN, 0, station)
+                elif r == "on" or oclock or mer:
+                    ok = _agrees(said, mer, -_APPROX_EXACTISH_MIN,
+                                 _APPROX_EXACTISH_MIN, station)
+            elif kind == "around":
+                hour_s, mins, oclock, mer = g
+                hour = _hour_of(hour_s)
+                if hour is None or (mins and int(mins) > 59):
+                    continue
+                if not (mins or oclock or mer
+                        or _BARE_TO_END_RE.match(text, m.end())):
+                    continue          # "about four songs"
+                said = (hour % 12) * 60 + int(mins or 0)
+                ok = _agrees(said, mer, -_APPROX_AROUND_MIN,
+                             _APPROX_AROUND_MIN, station)
+            elif kind == "fraction":
+                frac, rel, hour_s, _oc, mer = g
+                hour = _hour_of(hour_s)
+                if hour is None or (frac.lower() == "half"
+                                    and rel.lower() in _TO_WORDS):
+                    continue
+                minute = 15 if frac.lower() == "quarter" else 30
+                said = (hour % 12) * 60 + (
+                    -minute if rel.lower() in _TO_WORDS else minute)
+                ok = _agrees(said % 720, mer, -_APPROX_EXACTISH_MIN,
+                             _APPROX_EXACTISH_MIN, station)
+            else:  # hour
+                hour_s, oclock, mer1, mer2 = g
+                hour = _hour_of(hour_s)
+                if hour is None:
+                    continue
+                ok = _agrees((hour % 12) * 60, mer1 or mer2,
+                             -_APPROX_EXACTISH_MIN, _APPROX_EXACTISH_MIN,
+                             station)
+            if ok:
+                spans.append(m.span())
+    return spans
+
+
 def unsupplied_clock(text: str, packet: dict[str, Any]) -> str | None:
     """The first clock the copy states that the packet did not supply, as
     'H:MM' for the record, else None. Song, artist and album names are
@@ -595,6 +798,9 @@ def unsupplied_clock(text: str, packet: dict[str, Any]) -> str | None:
             if m.get(k):
                 low = re.sub(re.escape(str(m[k])), " ", low,
                              flags=re.IGNORECASE)
+    # a paraphrase that agrees with the station time is not a second clock
+    for a, b in reversed(_agreeing_paraphrases(low, packet)):
+        low = low[:a] + " " * (b - a) + low[b:]
     supplied = _supplied_clock_values(packet)
     bare = {(h, mi) for h, mi, _ in supplied}
     for hour, minute, mer in clock_tokens(low):
@@ -611,9 +817,289 @@ def unsupplied_clock(text: str, packet: dict[str, Any]) -> str | None:
 _RECENT_TEMP_RE = re.compile(
     r"\b\d{1,3}\s*(?:°|degrees?\b)|\bdegrees\b"
     r"|\b(?:high|low)s?\b[^.!?]{0,40}?\b\d{2,3}\b", re.IGNORECASE)
-#: Sentence ends, including one closed by a quote: "...'Slow Ferry.' Next".
-_SENTENCE_SPLIT_RE = re.compile(
-    r"(?:(?<=[.!?…])|(?<=[.!?…]['\"’”]))\s+")
+#: Sentence ends, including one closed by a quote ("...'Slow Ferry.' Next"),
+#: never inside a punctuated name ("R.E.M.", "Dr. Dre"): sentence_split.
+_SENTENCE_SPLIT_RE = sentence_split.SENTENCE_SPLIT_RE
+
+
+def broadcast_language(packet: dict[str, Any] | None = None) -> str:
+    lang = (packet or {}).get("broadcast_language") if isinstance(packet, dict) else None
+    return str(lang).strip() if isinstance(lang, str) and lang.strip() else BROADCAST_LANGUAGE
+
+
+def language_rule(language: str) -> str:
+    """The writer's instruction: the commentary in the station's language;
+    every supplied name as it is."""
+    return (f"LANGUAGE. Speak {language} only. Song titles, album titles, "
+            "artist names and other names stay exactly as supplied, in "
+            "whatever language or alphabet they are written -- never "
+            "translate or transliterate them. Your own words stay in "
+            f"{language}: no switching languages, no foreign-word swaps, no "
+            "joke that only works in another language.\n")
+
+
+def _other_script(ch: str) -> bool:
+    return ch.isalpha() and not unicodedata.name(ch, "").startswith("LATIN")
+
+
+def _other_script_runs(text: str) -> list[str]:
+    out, run = [], []
+    for ch in text:
+        if _other_script(ch):
+            run.append(ch)
+        elif run:
+            out.append("".join(run))
+            run = []
+    if run:
+        out.append("".join(run))
+    return out
+
+
+def language_repair(text: str, packet: dict[str, Any]) -> tuple[str, list[str]]:
+    """(the text without its language switches, the sentences dropped).
+
+    A word in another alphabet is the writer's own only when the packet
+    did not supply it: a Japanese title, a Cyrillic band name or a Spanish
+    album the packet carries is said as it is written. A sentence holding
+    one the packet did not supply is dropped and the rest of the break is
+    kept (Owner: repair before rejecting); with nothing left the text is
+    returned unchanged and the caller refuses. Same-alphabet words are the
+    instruction's to prevent, not a dictionary's."""
+    if not isinstance(text, str) or not text.strip():
+        return text, []
+    if broadcast_language(packet).lower() not in _LATIN_SCRIPT_LANGUAGES:
+        return text, []
+    if not any(_other_script(ch) for ch in text):
+        return text, []
+    try:
+        supplied = unicodedata.normalize(
+            "NFKC", json.dumps(packet, ensure_ascii=False, default=str))
+    except (TypeError, ValueError):
+        supplied = ""
+    keep, dropped = [], []
+    for sent in _SENTENCE_SPLIT_RE.split(text.strip()):
+        runs = [unicodedata.normalize("NFKC", r) for r in _other_script_runs(sent)]
+        if any(r not in supplied for r in runs):
+            dropped.append(sent)
+        else:
+            keep.append(sent)
+    if not dropped:
+        return text, []
+    if not keep:
+        return text, dropped
+    return " ".join(keep), dropped
+
+
+# --- Countdowns: a minute count is true only of the event it was supplied for.
+#
+# "You've got another 40 minutes until the next song" -- a
+# number nothing supplied, tied to an event the station never times. The
+# station supplies exactly three countdowns: sunset or sunrise (the daylight
+# line's "(sunset in about N minutes)"), the listener's calendar entry
+# (`minutes_until`) and whatever an announcement's own words say. A minute
+# count said AS A COUNTDOWN ("N minutes until/before/to X", "X in N minutes",
+# "X is N minutes away", "N minutes left") is kept only when its event is
+# the supplied one and its number is that event's. A supplied 40 minutes to
+# sunset therefore does not license "the next song starts in 40 minutes".
+# A duration with no countdown ("four minutes of pure joy", "a seven-minute
+# epic", "says more in four minutes than most bands do in an album") is not
+# a countdown and is left alone, as are vague counts ("a few minutes").
+_CD_UNIT = (r"one|two|three|four|five|six|seven|eight|nine")
+_CD_WORD_NUMS = dict(_NUM_WORDS)
+_CD_WORD_NUMS.update({"sixty": 60, "seventy": 70, "eighty": 80,
+                      "ninety": 90})
+_CD_COUNT_RE = re.compile(
+    r"\b(?:(?P<d>\d{1,3})"
+    r"|(?P<tens>twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+    r"(?:[\s-]+(?P<unit>" + _CD_UNIT + r"))?"
+    r"|(?P<w>one|two|three|four|five|six|seven|eight|nine|ten|eleven|"
+    r"twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|"
+    r"nineteen))[\s-]*(?:min(?:ute)?s?)\b['’]?"
+    r"|\b(?P<half>half\s+an?\s+hour|half[\s-]hour)\b"
+    r"|\b(?P<quarter>(?:a\s+)?quarter(?:\s+of\s+an|[\s-])\s*hour)\b",
+    re.IGNORECASE)
+#: Words that may sit between the count and its relation: "13 minutes
+#: LEFT before lunch", "a 28-minute WAIT until", "20 minutes OR SO till".
+_CD_FILLER = (r"(?:(?:left|remaining|more|still|or|so|give|take|tops|wait|"
+              r"countdown|now|exactly|just|only|about|roughly|to\s+go)\s+){0,3}")
+#: "N minutes until/before/to X": the event follows.
+_CD_TARGET_AFTER_RE = re.compile(
+    r"^\s*" + _CD_FILLER +
+    r"(?:until|till|['’]?til|before|to(?=\s+(?:the|sunset|sundown|sunrise|"
+    r"dawn|daybreak|nightfall|dusk|dark|first\s+light|showtime|kick-?off)\b))"
+    r"\s+(?P<t>.*)$", re.IGNORECASE)
+#: "X is N minutes away / N minutes to go / N minutes left": the event is
+#: what comes before (or the "of X" in "N minutes of daylight left").
+_CD_STATE_AFTER_RE = re.compile(
+    r"^\s*(?:of\s+(?P<of>[a-z'’]+(?:\s+[a-z'’]+)?)\s+)?" + _CD_FILLER +
+    r"(?:left|remaining|to\s+go|away|from\s+now|out(?!\s+of\b)|"
+    r"(?:['’]\s*)?time)\b", re.IGNORECASE)
+#: "X in (about) N minutes": the event comes before.
+_CD_IN_BEFORE_RE = re.compile(
+    r"\b(?:in|within)\s+(?:(?:about|around|roughly|just|only|another|under|"
+    r"less\s+than|maybe|approximately|exactly|precisely|some|like)\s+){0,2}$",
+    re.IGNORECASE)
+_CD_NOT_COUNTDOWN_AFTER_RE = re.compile(r"^\s*(?:than|flat|of)\b",
+                                        re.IGNORECASE)
+#: "wrote it in ten minutes": a duration in the past is not a countdown.
+_CD_PAST_RE = re.compile(
+    r"\b(?:wrote|written|recorded|cut|made|did|done|took|taken|sang|sung|"
+    r"played|ran|built|knocked|tracked|nailed|banged|whipped|dashed|"
+    r"[a-z]{3,}ed)\b", re.IGNORECASE)
+_CD_CLAUSE_SPLIT_RE = re.compile(
+    r"[,;()\[\]—–]|(?<!\d):|:(?!\d)|[.!?…](?=\s|$)|\s-\s"
+    r"|\b(?:and|but|so|while|because)\b", re.IGNORECASE)
+_CD_EVENTS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("sunset", re.compile(
+        r"\bsun\s*sets?\b|\bsunset|\bsun-?down|\bnightfall|\bdusk|"
+        r"\bdark(?:ness)?\b|\bsun\b.{0,24}?\b(?:sets?|setting|goes|going|"
+        r"go|dips?|dipping|sinks?|sinking|drops?)\b|\bgolden\s+hour|"
+        r"\blast\s+light|\bdaylight\b|\blight\b", re.IGNORECASE)),
+    ("sunrise", re.compile(
+        r"\bsunrise|\bsun-?up\b|\bdawn|\bdaybreak|\bfirst\s+light|"
+        r"\bsun\b.{0,24}?\b(?:comes?|coming|rises?|rising|is\s+up|peeks?|"
+        r"climbs?)\b|\bdaylight\b|\blight\b", re.IGNORECASE)),
+    ("calendar", re.compile(r"\bcalendar\b|\bappointment|\bmeeting\b|"
+                            r"\breminder\b|\bschedule\b", re.IGNORECASE)),
+)
+_CD_STOP = frozenset((
+    "the a an and or of to in on at for with your you you've youve our we "
+    "it its it's is are be was were next this that just only about around "
+    "roughly another got have has more left still now minute minutes than "
+    "then from away until till before there here all some will going gonna "
+    "get gets start starts starting begin begins coming up back right "
+    "exactly give take or so wait time".split()))
+#: A countdown said "about ninety minutes" for a supplied 83 is the same
+#: countdown rounded (11-12 and 12-01 calendar breaks); 45 for 28 is not.
+_CD_TOLERANCE = 2
+_CD_TOLERANCE_SHARE = 0.1
+#: A target that is only a pronoun ("ten minutes before IT'S over")
+#: or nothing at all ("..., about two hours from now") names its
+#: event in the clause before.
+_CD_PRONOUN_RE = re.compile(
+    r"^\s*(?:it|it['’]s|its|that|that['’]s|this|they|they['’]re|them|"
+    r"everything|all)\b", re.IGNORECASE)
+
+
+def _cd_count(m: re.Match[str]) -> int:
+    if m.group("d"):
+        return int(m.group("d"))
+    if m.group("tens"):
+        return _CD_WORD_NUMS[m.group("tens").lower()] + (
+            _CD_WORD_NUMS[m.group("unit").lower()] if m.group("unit") else 0)
+    if m.group("w"):
+        return _CD_WORD_NUMS[m.group("w").lower()]
+    return 30 if m.group("half") else 15
+
+
+def _cd_event(target: str) -> tuple[frozenset[str], frozenset[str]]:
+    """(event classes, content words) of a countdown's target."""
+    classes = frozenset(name for name, rx in _CD_EVENTS if rx.search(target))
+    words = frozenset(
+        w for w in re.findall(r"[a-z0-9]+(?:['’][a-z]+)?", target.lower())
+        if len(w) >= 3 and w not in _CD_STOP)
+    return classes, words
+
+
+def countdown_claims(text: str) -> list[tuple[int, frozenset[str],
+                                               frozenset[str], str]]:
+    """Every minute count said as a countdown: (minutes, event classes,
+    event words, the clause). A count with no countdown relation -- a
+    duration, a comparison, a past span -- is not one."""
+    out = []
+    clauses = [c for c in _CD_CLAUSE_SPLIT_RE.split(text or "")
+               if c and c.strip()]
+    for i, clause in enumerate(clauses):
+        for m in _CD_COUNT_RE.finditer(clause):
+            before, after = clause[:m.start()], clause[m.end():]
+            target = None
+            hit = _CD_TARGET_AFTER_RE.match(after)
+            if hit:
+                # the event is what the count runs UNTIL -- only the noun
+                # phrase right after it ("the next song at sunset" is a
+                # countdown to the song)
+                target = re.split(
+                    r"\b(?:at|on|in|with|for|when|while|as|or|by|during|"
+                    r"around|after|if|then)\b", hit.group("t"),
+                    maxsplit=1, flags=re.IGNORECASE)[0]
+            else:
+                state = _CD_STATE_AFTER_RE.match(after)
+                inrel = _CD_IN_BEFORE_RE.search(before)
+                if state:
+                    target = before + " " + (state.group("of") or "")
+                elif inrel and not _CD_NOT_COUNTDOWN_AFTER_RE.match(after):
+                    subject = before[:inrel.start()]
+                    classes, _ = _cd_event(subject)
+                    if _CD_PAST_RE.search(subject) and not classes:
+                        continue          # "recorded it in forty minutes"
+                    target = subject
+            if target is None:
+                continue
+            classes, words = _cd_event(target)
+            if i and ((not classes and not words)
+                      or _CD_PRONOUN_RE.match(target.strip()
+                                              or "it")):
+                classes, words = _cd_event(clauses[i - 1] + " " + target)
+            out.append((_cd_count(m), classes, words, clause.strip()))
+    return out
+
+
+def _supplied_countdowns(packet: dict[str, Any]) -> list[tuple[int,
+                                                              frozenset[str],
+                                                              frozenset[str]]]:
+    """The countdowns the packet supplies, each with ITS event."""
+    allowed = []
+    moment = packet.get("moment") or {}
+    ann = packet.get("announcement") or {}
+    for s in (moment.get("daylight_line"), ann.get("message")):
+        if isinstance(s, str) and s:
+            allowed.extend((n, c, w) for n, c, w, _ in countdown_claims(s))
+    cal = packet.get("calendar") or {}
+    if isinstance(cal.get("minutes_until"), (int, float)):
+        _, words = _cd_event(str(cal.get("title") or ""))
+        allowed.append((int(cal["minutes_until"]),
+                        frozenset({"calendar"}), words))
+    return allowed
+
+
+def unsupplied_countdown(text: str, packet: dict[str, Any]) -> str | None:
+    """The first countdown in `text` the packet did not supply FOR THAT
+    EVENT, or None. The number alone is never enough: a supplied 40 minutes
+    to sunset does not make "40 minutes until the next song" true."""
+    claims = countdown_claims(text)
+    if not claims:
+        return None
+    allowed = _supplied_countdowns(packet)
+    for n, classes, words, clause in claims:
+        ok = any(abs(n - an) <= max(_CD_TOLERANCE, _CD_TOLERANCE_SHARE * an)
+                 and ((classes & acls) or (words & awords))
+                 for an, acls, awords in allowed)
+        if not ok:
+            return clause[:120]
+    return None
+
+
+def countdown_repair(text: str, packet: dict[str, Any]) -> tuple[str, list[str]]:
+    """(the text without its unsupplied countdowns, the sentences dropped).
+    Same shape as `language_repair`: the sentence goes, the rest of the
+    break -- and its humour -- stays; owed clock and songs it carried are
+    completed by the station. With nothing left the text is returned
+    unchanged and the caller refuses."""
+    if not isinstance(text, str) or not text.strip():
+        return text, []
+    if not _CD_COUNT_RE.search(text):
+        return text, []
+    keep, dropped = [], []
+    for sent in _SENTENCE_SPLIT_RE.split(text.strip()):
+        if unsupplied_countdown(sent, packet):
+            dropped.append(sent)
+        else:
+            keep.append(sent)
+    if not dropped:
+        return text, []
+    if not keep:
+        return text, dropped
+    return " ".join(keep), dropped
 
 
 def scrub_recent_text(text: str) -> str:
@@ -630,8 +1116,174 @@ def scrub_recent_text(text: str) -> str:
     a placeholder: a placeholder is one more thing to copy. The repetition
     detector (`repeated_style`) still reads the ORIGINAL text."""
     keep = [s for s in _SENTENCE_SPLIT_RE.split((text or "").strip())
-            if s and not clock_tokens(s) and not _RECENT_TEMP_RE.search(s)]
+            if s and not clock_tokens(s) and not _RECENT_TEMP_RE.search(s)
+            and not seasonal_wording(s)]
     return " ".join(keep).strip()
+
+
+#: A sentence that is FINISHED: closing punctuation other than an
+#: ellipsis, optionally inside a closing quote or bracket.
+_FINISHED_RE = re.compile(r"(?<!\.)[.!?]['\"’”)\]]*$")
+#: A draft ending on an ellipsis (either spelling), closing quotes aside.
+_UNFINISHED_RE = re.compile(r"(?:…|\.\.\.)['\"’”)\]]*\s*$")
+
+
+def _whole_sentences(text: str, limit: int) -> str:
+    """`text` as whole sentences totalling at most `limit` characters --
+    never a cut sentence and never a trailing "…", because the writer
+    imitates what it is shown. A sentence that does not fit is left out
+    rather than shortened. A sentence ending on an ellipsis is always left
+    out. A sentence with no closing punctuation is kept unless it is the
+    last one of a text that reached the store's bound (RECENT_STORE_MAX),
+    the only case where it may have been cut: stored lines that simply end
+    without a full stop are whole and stay."""
+    raw = (text or "").strip()
+    parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(raw)]
+    parts = [p for p in parts if p]
+    out: list[str] = []
+    used = 0
+    for i, sent in enumerate(parts):
+        if _UNFINISHED_RE.search(sent):
+            continue
+        if (not _FINISHED_RE.search(sent) and i == len(parts) - 1
+                and len(raw) >= RECENT_STORE_MAX):
+            continue
+        cost = len(sent) + (1 if out else 0)
+        if used + cost > limit:
+            continue
+        out.append(sent)
+        used += cost
+    return " ".join(out)
+
+
+def unfinished_draft(text: str) -> bool:
+    """True when the copy ends on an ellipsis: a thought cut off."""
+    return bool(_UNFINISHED_RE.search((text or "").strip()))
+
+
+#: A supplied name inside a phrase run (see _phrase_words).
+_NAME_TOKEN = "\x01"
+
+
+def _phrase_words(text: str, names: list[str]) -> list[str]:
+    """`text` as lower-case words with every number replaced by a
+    run-breaker (an owed reading is never repetition) and every supplied
+    name by ONE name token.
+
+    The name token used to be a run-breaker too, so two breaks sharing a
+    title never counted as shared phrasing -- and that hid exactly the copy
+    the writer makes most: a joke built around the title (two
+    breaks minutes apart built the same daypart joke around the next
+    title, and the break before had copied a clause built around its
+    predecessor's title). The title cut each run below
+    REPEAT_RUN_WORDS. A name now stands in the run as itself, and
+    repeated_recent_phrasing allows at most one per run, so a handoff
+    formula around two names ("with X, and up next it's Y") still never
+    counts."""
+    low = " " + _norm(text) + " "
+    for name in sorted({n for n in names if n}, key=len, reverse=True):
+        low = low.replace(" " + name + " ", f" {_NAME_TOKEN} ")
+    return ["\x00" if re.fullmatch(r"\d+", w) else w
+            for w in low.split()]
+
+
+def _phrase_run(gram: tuple[str, ...]) -> bool:
+    """May this run of words count as shared phrasing? No reading in it,
+    and at most one supplied name: the rest is the writer's own words."""
+    return "\x00" not in gram and gram.count(_NAME_TOKEN) <= 1
+
+
+def repeated_recent_phrasing(text: str, packet: dict[str, Any]
+                             ) -> str | None:
+    """The first run of REPEAT_RUN_WORDS consecutive words this draft
+    shares with a recent break (`_recent_said`, the unclipped recent
+    texts), or None. Names the packet supplies -- the songs, artists and
+    albums, the listener's calendar titles -- and numbers break a run, so
+    an owed reading, a named handoff or a riding announcement is never
+    "repetition"."""
+    recent = [str(t) for t in (packet.get("_recent_said") or []) if t]
+    if not recent:
+        return None
+    names: list[str] = []
+    for m in packet.get("music") or []:
+        for k in ("artist", "title", "album"):
+            names.append(_norm(m.get(k) or ""))
+    cal = packet.get("calendar") or {}
+    for c in [cal] + list(cal.get("also") or ()):
+        if isinstance(c, dict):
+            names.append(_norm(c.get("title") or ""))
+    names.append(_norm((packet.get("station") or {}).get("name") or ""))
+    # an announcement riding again is owed in its own words, not repeated
+    names.append(_norm((packet.get("announcement") or {}).get("message")
+                       or ""))
+    n = REPEAT_RUN_WORDS
+    seen: set[tuple[str, ...]] = set()
+    for old in recent:
+        words = _phrase_words(old, names)
+        for i in range(len(words) - n + 1):
+            gram = tuple(words[i:i + n])
+            if _phrase_run(gram):
+                seen.add(gram)
+    words = _phrase_words(text, names)
+    for i in range(len(words) - n + 1):
+        gram = tuple(words[i:i + n])
+        if gram in seen:
+            return " ".join(w if w != _NAME_TOKEN else "<name>" for w in gram)
+    return None
+
+
+def drop_seasonal_sentences(text: str) -> str:
+    """A recent break's words without the sentences carrying seasonal
+    wording -- and nothing else changed (the free-text writer's memory, hybrid
+    review C1: its clocks and temperatures stay as they always were)."""
+    keep = [s for s in _SENTENCE_SPLIT_RE.split((text or "").strip())
+            if s and not seasonal_wording(s)]
+    return " ".join(keep).strip()
+
+
+#: Clock-change wording beyond the clock-change moments' own anchors
+#: (seasonal_context, S6): what a writer might say about it in its own words
+#: (hybrid review m3, 12-01).
+CLOCK_CHANGE_WORDING: tuple[str, ...] = (
+    "time change", "lose an hour", "lost an hour", "losing an hour", "gain an hour",
+    "turn back the clock", "turn back the clocks", "turn the clocks",
+    "set your clocks", "turn your clocks", "set the clocks", "set your watches",
+    "spring forward", "fall back", "hour of sleep", "extra hour")
+
+
+def _said_any(text: str, phrases, masks=()) -> str | None:
+    import seasonal_context
+    low = seasonal_context._norm(seasonal_context._masked(text, masks))
+    for phrase in phrases:
+        p = seasonal_context._norm(phrase).strip()
+        if p and f" {p} " in low:
+            return phrase
+    return None
+
+
+def clock_change_said(text: str, masks=()) -> str | None:
+    """The clock-change wording `text` uses (names in `masks` masked first,
+    whole-word), or None: either clock-change moment's anchors and
+    CLOCK_CHANGE_WORDING. On the reminder's evening a Smart DJ draft that
+    says any of it is refused and the built-in host takes the break
+    (dj_engine._smart_dj_stage); the reminder is the station's to say."""
+    import seasonal_context
+    phrases = sorted({a for k in seasonal_context.DST_KEYS
+                      for a in seasonal_context.BY_KEY[k].anchors}
+                     | set(CLOCK_CHANGE_WORDING))
+    return _said_any(text, phrases, masks)
+
+
+def seasonal_wording(text: str) -> str | None:
+    """Seasonal wording in `text` -- any occasion's anchors (the words every
+    station seasonal line carries), clock-change wording, the words holiday
+    and holidays -- or None. Recent breaks are shown to the Smart DJ writer
+    without such sentences (scrub_recent_text): the model is never given a
+    Seasonal moment, its recent-air memory included (hybrid review M1)."""
+    import seasonal_context
+    phrases = sorted({a for o in seasonal_context.OBSERVANCES for a in o.anchors}
+                     | set(CLOCK_CHANGE_WORDING) | {"holiday", "holidays"})
+    return _said_any(text, phrases)
 
 
 # Fact-SHAPED assertions about music that no packet can ground. The
@@ -653,7 +1305,10 @@ _CLAIM_SHAPES = (
                r"eighties|nineties|noughties)\b"),
     ("band_history", r"\b(?:formed|founded|disbanded|broke up|split up|"
                      r"reunited|reunion)\b"),
-    ("recording", r"\b(?:recorded|tracked|laid down)\b|\b(?:studio|"
+    # "just laid down" is DJ talk for the song that just PLAYED ("Wren
+    # Hollis just laid down 'Salt Road'"); "laid down" anywhere else
+    # is still a session claim.
+    ("recording", r"\b(?:recorded|tracked)\b|\b(?<!just )laid down\b|\b(?:studio|"
                   r"studios|sessions)\b"),
     ("credit", r"\b(?:produced|engineered|mixed|mastered|written|penned|"
                r"composed|arranged)\s+by\b|\b(?:producer|producers|"
@@ -679,7 +1334,9 @@ _CLAIM_SHAPES = (
                   r"native of|moved to|raised in|passed away|died)\b"),
     ("business", r"\b(?:signed to|signed with|record deal|record label|"
                  r"toured|on tour|world tour)\b"),
-    ("meaning", r"\b(?:inspired by|(?:is|was|it's) about (?!to\b)|written "
+    # "is about as dramatic as" is a comparison, not what a song is about
+    # (refusals of this idiom were seen, none of them a meaning claim).
+    ("meaning", r"\b(?:inspired by|(?:is|was|it's) about (?!to\b|as\b)|written "
                 r"about|song about|tribute to|dedicated to)\b"),
     ("era", r"\b(?:years? ago|years old|anniversary|decades? ago|era)\b"),
     # an invented WHY hung on a true fact: "produced by Ines Marlo, which
@@ -692,6 +1349,22 @@ _CLAIM_SHAPES = (
                   r"|\bI (?:have to|can't help but) wonder (?:if|whether)\b"),
 )
 _CLAIM_RE = [(label, re.compile(pat, re.IGNORECASE)) for label, pat in _CLAIM_SHAPES]
+
+# Writing words that credit NO ONE, so they cannot be an invented credit:
+#   - an indefinite writer: "whoever wrote this was having a very good
+#     week";
+#   - a writer inside a simile: "like a postcard written by a lighthouse
+#     keeper" -- "like a(n) ..." and an indefinite "by a(n)";
+#   - "composed" as an adjective: "restless and oddly composed", never
+#     followed by "by".
+# Only the matched words are blanked; a real credit elsewhere in the same
+# draft ("written by Bernie Taupin", "she wrote it in a night") is still read.
+_FIGURATIVE_CREDIT = re.compile(
+    r"\b(?:anyone|anybody|nobody|no one|someone|somebody|everyone|everybody)"
+    r"\s+(?:(?:ever|else|never)\s+)?(?:wrote|penned|composed)\b"
+    r"|\blike an?\s+(?:[a-z'-]+\s+){0,3}(?:written|penned|composed)\s+by\s+an?\b"
+    r"|\b(?:perfectly|beautifully|carefully|neatly|tightly|well)[- ]composed\b(?!\s+by\b)",
+    re.IGNORECASE)
 
 
 def _supplied_strings(packet: dict[str, Any],
@@ -723,7 +1396,8 @@ def _supplied_strings(packet: dict[str, Any],
                 if g:
                     out.add(str(g))
     moment = packet.get("moment") or {}
-    for k in ("weather", "daylight_line", "time", "daypart", "weekday"):
+    for k in ("weather", "forecast", "daylight_line", "time", "daypart",
+              "weekday"):
         if moment.get(k):
             out.add(str(moment[k]))
     for c in moment.get("colour") or []:
@@ -746,6 +1420,17 @@ def _supplied_strings(packet: dict[str, Any],
     ann = packet.get("announcement") or {}
     if ann.get("message"):
         out.add(str(ann["message"]))
+    rq = packet.get("request") or {}
+    if rq.get("what"):
+        out.add(str(rq["what"]))
+    for also in cal.get("also") or ():
+        for k in ("title", "start_time"):
+            if isinstance(also, dict) and also.get(k):
+                out.add(str(also[k]))
+    so = packet.get("sign_on") or {}
+    for k in ("greeting", "weekday"):
+        if so.get(k):
+            out.add(str(so[k]))
     st = packet.get("station")
     if isinstance(st, dict) and st.get("name"):
         out.add(str(st["name"]))
@@ -773,11 +1458,72 @@ def ungrounded_claim(text: str, packet: dict[str, Any],
     # no name behind it are claims as before.
     low = re.sub(r"\b(?:their|his|her)\s+album\b[\s,:]*(?:called|titled|"
                  r"named)?\s*(?=\u00a7)", " ", low)
+    low = _FIGURATIVE_CREDIT.sub(" ", low)
+    subject_words = _subject_words(packet, fact_ids)
     for label, rx in _CLAIM_RE:
-        m = rx.search(low)
-        if m:
+        for m in rx.finditer(low):
+            if label == "meaning" and _subject_supported(
+                    low[m.end():], subject_words):
+                continue
             return f"{label}:{m.group(0).strip()[:24]}"
     return None
+
+
+# --- what a song is ABOUT ----------------------------------------------------
+# "A song about an old sailor" for "The Old Sailor's Lament"
+# was refused as an invented meaning. A subject the title itself names is the
+# writer reading its input, not an invention: the claim is grounded when the
+# words after "about" use a content word of an ADJACENT title (ending, next, or
+# the same artist's previous song) or of a fact the writer cited. "A song
+# about money" for "Pony Up" names nothing either supplies and stays refused.
+_SUBJECT_STOP = frozenset(
+    "the and you your for with from this that all are was not but its it's "
+    "she's he's i'm one our out off who what when where how why his her him "
+    "they them their there here now just only some more less song songs "
+    "track tune record".split())
+#: How far the subject runs: to the clause's end, at most this many words.
+_SUBJECT_MAX_WORDS = 8
+
+
+def _content_words(text: str) -> set[str]:
+    out = set()
+    for w in re.findall(r"[a-z']+", (text or "").lower().replace("\u2019", "'")):
+        w = w.strip("'")
+        if w.endswith("'s"):
+            w = w[:-2]
+        if len(w) >= 3 and w not in _SUBJECT_STOP:
+            out.add(w)
+    return out
+
+
+def _subject_words(packet: dict[str, Any],
+                   fact_ids: list[str] | None) -> set[str]:
+    words: set[str] = set()
+    for m in packet.get("music") or []:
+        # not "previous": its title describing the next song is the
+        # cross-song mix-up ("a song about money" for "Pony Up" after
+        # "No Money")
+        if m.get("role") in ("ending", "next"):
+            words |= _content_words(str(m.get("title") or ""))
+    cited = set(fact_ids or [])
+    for f in packet.get("facts") or []:
+        if f.get("id") in cited:
+            words |= _content_words(str(f.get("text") or ""))
+    return words
+
+
+def _subject_supported(after: str, words: set[str]) -> bool:
+    """Do the words after a meaning claim ("song about ...") name a subject
+    the supplied titles or cited facts carry?"""
+    clause = re.split(r"[.,;:!?\u2014\u2013(]|\s-\s|\u00a7", after, maxsplit=1)[0]
+    said = re.findall(r"[a-z']+", clause)[:_SUBJECT_MAX_WORDS]
+    for w in said:
+        w = w.strip("'")
+        if w.endswith("'s"):
+            w = w[:-2]
+        if w in words or (w.endswith("s") and w[:-1] in words):
+            return True
+    return False
 
 
 # --- elapsed spans of years ------------------------------------------------------
@@ -848,7 +1594,10 @@ _WX_TREND_RE = re.compile(
     r"\b(?:last\s+(?:week|night|few\s+days|couple\s+of\s+days)|yesterday|"
     r"earlier\s+this\s+week|the\s+(?:past|last)\s+(?:few|couple\s+of)\s+(?:days|weeks)|"
     r"a\s+(?:bit\s+of\s+a\s+)?(?:change|shift)\s+from|we(?:'ve|\u2019ve|\s+have)\s+been\s+having|"
-    r"(?:has\s+|have\s+|'s\s+|\u2019s\s+)(?:dropped|fallen|risen|climbed|warmed\s+up|"
+    # "has dropped OUT (of the forecast)" withdraws an item, it is not a
+    # temperature trend (R17's grounded withdrawal, WXA-G20); "dropped off"
+    # still is one
+    r"(?:has\s+|have\s+|'s\s+|\u2019s\s+)(?:dropped(?!\s+out\b)|fallen|risen|climbed|warmed\s+up|"
     r"cooled\s+(?:off|down))\b(?!\s+to\s+(?:a\s+|the\s+)?(?:low|high)\b)|"
     r"(?:cooler|warmer|colder|hotter|wetter|drier|milder|nicer)\s+than\s+"
     r"(?!(?:the|today(?:'|\u2019)?s)\s+(?:high|low)\b)|"
@@ -868,6 +1617,226 @@ def weather_trend_claim(text: str, packet: dict[str, Any]) -> str | None:
         m = _WX_TREND_RE.search(sentence)
         if m and _WX_WORDS_RE.search(sentence):
             return m.group(0).strip()
+    return None
+
+
+# --- Weather Intelligence V1: later weather nothing supplied --------------------
+#: Precipitation words, and the family each one claims.
+_FX_PRECIP_RE = re.compile(
+    r"\b(rain(?:y|ing|s|fall)?|showers?|drizzl\w*|downpours?|pouring|"
+    r"snow(?:y|ing|fall|s)?|flurr(?:y|ies)|sleet|hail|wintry|"
+    r"storm(?:s|y)?|thunder\w*|lightning)\b", re.IGNORECASE)
+_FX_FAMILIES = (("rain", ("rain", "shower", "drizzl", "downpour", "pouring")),
+                ("snow", ("snow", "flurr")), ("mix", ("sleet", "wintry")),
+                ("hail", ("hail",)), ("storm", ("storm", "thunder", "lightning")))
+#: A sentence is ABOUT the weather (and judged) only beside one of these:
+#: a supplied title such as "Slow Rain Ferry" is masked first, and "a stormy groove" with
+#: no environmental or time anchor is music talk.
+_FX_ENV_RE = re.compile(
+    r"\b(?:outside|out\s+there|outdoors|degrees?|temperatures?|temps?|"
+    r"forecast|weather|skies|sky|tonight|overnight|tomorrow|"
+    r"this\s+(?:morning|afternoon|evening)|later\s+(?:today|tonight|on)|"
+    r"on\s+the\s+way|moving\s+in|moves\s+in|expected|chance\s+of|"
+    r"look\s+for|headed|umbrella)\b|°", re.IGNORECASE)
+_FX_TOMORROW_MET_RE = re.compile(
+    r"\b(?:rain\w*|snow\w*|sunny|sunshine|clear|cloud\w*|storm\w*|fog\w*|"
+    r"wind\w*|high|low|degrees?|warm\w*|cool\w*|cold\w*|chill\w*|hot|"
+    r"weather|forecast|showers?)\b", re.IGNORECASE)
+#: A CHANCE STAYS A CHANCE (Lab 11-28, guard Change 1). When the forecast
+#: supplied only a chance, a sentence that names that precipitation -- or
+#: implies it ("you'll need an umbrella") -- must carry one of these. The
+#: product's own LIKELY wordings ("rain is on the way", "expect rain", "the
+#: rain starts at six") restated for a chance are certainty the station
+#: never supplied; a certainty adverb list caught only seven of them.
+_FX_HEDGE_RE = re.compile(
+    r"\b(?:chances?|might|may|maybe|could|possibl[ey]|perhaps|potential(?:ly)?|"
+    r"hints?|hinting|in\s+case|uncertain|not\s+(?:certain|sure|guaranteed)|"
+    r"far\s+from\s+certain|no\s+promises|odds)\b|\d+\s*(?:%|percent\b)",
+    re.IGNORECASE)
+_FX_IMPLIED_WET_RE = re.compile(r"\bumbrellas?\b", re.IGNORECASE)
+#: For the chance rule only, a time of day also anchors a sentence to the
+#: forecast ("A rainy evening is guaranteed."). The general unlicensed-
+#: weather rule keeps its narrower anchors, so music talk stays music talk.
+_FX_DAYPART_RE = re.compile(
+    r"\b(?:evening|night|morning|afternoon|later|today|tonight)\b", re.IGNORECASE)
+#: R17 (Owner 11-28): wording that leans on something the station already
+#: said. A weather sentence that uses it about an identifiable item (a
+#: precipitation family, a high, a low, a drop, tomorrow) is accepted only
+#: when moment._forecast_record shows that item reached the air on this
+#: station in a completed, uncut break. The bare time "earlier today" (the
+#: supplied passed-high form) is not a reference to a broadcast.
+_FX_EARLIER_RE = re.compile(
+    r"\b(?:as\s+(?:we|I)\s+(?:said|mentioned|told\s+you|warned(?:\s+you)?|promised|flagged)|"
+    r"as\s+mentioned|as\s+promised|"
+    r"(?:we|I)(?:'ve|’ve|\s+have|\s+had)?\s+(?:mentioned|said|told\s+you|talked\s+about|"
+    r"warned(?:\s+you)?|promised|flagged)|"
+    r"(?:mentioned|said|talked\s+about|flagged)\s+(?:it\s+)?(?:earlier|before)|"
+    r"(?:an?\s+)?update\s+on|scratch\s+that|after\s+all|no\s+longer|"
+    r"(?:that|the)\s+(?:\w+\s+){1,2}from\s+(?:earlier|before))\b",
+    re.IGNORECASE)
+#: The items a reference can name besides a precipitation family.
+_FX_REF_KINDS = (("high", re.compile(r"\bhighs?\b", re.I)),
+                 ("low", re.compile(r"\blows?\b", re.I)),
+                 ("drop", re.compile(r"\b(?:drop(?:s|ping)?|cold\s+snap|cool(?:s|ing)?\s+off)\b", re.I)),
+                 ("tomorrow", re.compile(r"\btomorrow\b", re.I)))
+#: ... and the forms that say an item is WITHDRAWN: a grounded reference of
+#: this kind licenses naming the withdrawn precipitation (G20), provided the
+#: current forecast and reading no longer hold it.
+_FX_WITHDRAWN_RE = re.compile(
+    r"\b(?:off\s+the\s+table|dropped\s+(?:out|off)|out\s+of\s+the\s+(?:forecast|picture)|"
+    r"no\s+longer|not\s+(?:coming|happening|expected|in\s+the\s+forecast)|"
+    r"(?:isn't|isn’t|is\s+not|won't|won’t|will\s+not)\s+(?:coming|happening|expected|"
+    r"come|happen|show(?:\s+up)?|materiali[sz]e)|called\s+off|cancell?ed|"
+    r"gone\s+from\s+the\s+forecast|scratch\s+that|after\s+all)\b",
+    re.IGNORECASE)
+#: R16 (Owner 11-28): a cessation -- the precipitation ending, a dry spell --
+#: is said only when the supplied forecast shows it: a clearing candidate in
+#: moment._forecast_record, or the supplied forecast's own clearing words.
+_FX_CESSATION_RE = re.compile(
+    r"\b(?:dr(?:y|ies|ying)\s+(?:out|up|off)|clear(?:s|ing|ed)?\s+(?:up|out|off|away)|"
+    r"let(?:s|ting)?\s+up|eas(?:e|es|ing)\s+off|taper(?:s|ing)?\s+off|"
+    r"(?:mov|push|blow)(?:e|es|ing|s)?\s+(?:out|off|away|through|over)|"
+    r"wrap(?:s|ping)?\s+up|wind(?:s|ing)?\s+down|"
+    r"(?:will|should|'ll|’ll|going\s+to|expected\s+to|set\s+to|due\s+to)\s+"
+    r"(?:\w+\s+)?(?:stop|end|ease|clear|dry)|"
+    r"(?:break|let-?up)\s+in\s+the\s+(?:rain|snow|showers|weather)|"
+    r"dry\s+(?:spell|stretch|window))\b",
+    re.IGNORECASE)
+
+
+def _fx_untitled(sentence: str) -> str:
+    """The sentence with every capitalised word that is not sentence-initial
+    replaced by a mask: in DJ copy those are names -- "a Slow Rain
+    Ferry-style solo", "Tomorrow Lanterns" -- the same reading dj_context._in_a_title
+    gives the airing detector. A word after a full stop, colon or semicolon,
+    and "I", are kept."""
+    out: list[str] = []
+    start = True
+    for m in re.finditer(r"\S+", sentence):
+        word = m.group(0)
+        core = word.lstrip("\"'(\u201c\u2018")
+        if core[:1].isupper() and not start and core not in ("I", "I'm", "I'll"):
+            out.append("\u00a7")
+        else:
+            out.append(word)
+        start = bool(re.search(r"[.!?:;]['\"\u201d\u2019)]*$", word))
+    return " ".join(out)
+
+
+def _fx_family(word: str) -> str:
+    low = word.lower()
+    for fam, stems in _FX_FAMILIES:
+        if any(low.startswith(st) for st in stems):
+            return fam
+    return "rain"
+
+
+def weather_forecast_problem(text: str, packet: dict[str, Any]) -> str | None:
+    """'unlicensed_weather:<word>' / 'unlicensed_weather:tomorrow' /
+    'certainty_escalation:<word>' when a weather sentence claims later or
+    other weather than the packet supplied; 'unsupported_earlier_reference:
+    <item>' / 'withdrawal_contradicts_forecast:<family>' when it leans on an
+    earlier broadcast the station's record does not show, or withdraws what
+    the forecast still holds (R17); 'unsupported_cessation:<family>' when it
+    says precipitation ends where nothing supplied shows it (R16); else None.
+
+    Licensed = the words of moment.weather, moment.forecast, the daylight
+    line and any colour line: rain is licensed when the reading or the
+    forecast says rain, tomorrow when the forecast speaks of tomorrow. A
+    `forecast_certainty` of 'chance' requires a hedge in every sentence that
+    names (or implies) that precipitation: a chance stays a chance. Supplied names (songs, artists, albums, the station,
+    the calendar title, the announcement, fact sentences) are masked
+    first, whole-word, so a song called 'Slow Rain Ferry' or 'Tomorrow Lanterns' is never
+    weather; a sentence with no environmental or time anchor is not judged."""
+    moment = packet.get("moment") or {}
+    licensed_text = " ".join(str(moment.get(k) or "") for k in (
+        "weather", "forecast", "daylight_line")) + " " + " ".join(
+        str(c) for c in (moment.get("colour") or []))
+    licensed = {_fx_family(m.group(1)) for m in
+                _FX_PRECIP_RE.finditer(licensed_text)}
+    if "heavy rain" in licensed_text.lower() or "pouring" in licensed_text.lower():
+        licensed.add("rain")
+    tomorrow_ok = "tomorrow" in licensed_text.lower()
+    masks: list[str] = []
+    for m in packet.get("music") or []:
+        masks += [str(m.get(k)) for k in ("artist", "title", "album") if m.get(k)]
+    for f in packet.get("facts") or []:
+        masks += [str(f.get(k)) for k in ("text", "_anchor") if f.get(k)]
+    st = packet.get("station")
+    if isinstance(st, dict) and st.get("name"):
+        masks.append(str(st["name"]))
+    cal = packet.get("calendar") or {}
+    if cal.get("title"):
+        masks.append(str(cal["title"]))
+    ann = packet.get("announcement") or {}
+    if ann.get("message"):
+        masks.append(str(ann["message"]))
+    masked = str(text or "")
+    for mask in sorted((x for x in masks if len(x.strip()) >= 2), key=len,
+                       reverse=True):
+        masked = re.sub(r"(?<![\w])" + re.escape(mask) + r"(?![\w])",
+                        " \u00a7 ", masked, flags=re.I)
+    chance = moment.get("forecast_certainty") == "chance"
+    # Only the precipitation the CHANCE is about must stay hedged: rain in
+    # the current reading ("51 and rainy") is a fact, not a forecast.
+    chance_fams = ({_fx_family(m.group(1)) for m in
+                    _FX_PRECIP_RE.finditer(str(moment.get("forecast") or ""))}
+                   - {_fx_family(m.group(1)) for m in
+                      _FX_PRECIP_RE.finditer(str(moment.get("weather") or ""))}
+                   ) if chance else set()
+    # The station's own record (R16, R17); absent = nothing aired, nothing
+    # ending: a reference or a cessation it would have to support is refused.
+    rec = moment.get("_forecast_record")
+    rec = rec if isinstance(rec, dict) else {}
+    aired_fams = set(rec.get("aired_families") or ())
+    aired_kinds = set(rec.get("aired_kinds") or ())
+    held_fams = set(rec.get("forecast_families") or ()) | {
+        _fx_family(m.group(1)) for m in
+        _FX_PRECIP_RE.finditer(str(moment.get("weather") or ""))}
+    clearing_fams = set(rec.get("clearing") or ())
+    clearing_said = bool(_FX_CESSATION_RE.search(licensed_text))
+    for raw in _SENTENCE_SPLIT_RE.split(masked.strip()):
+        sentence = _fx_untitled(raw)
+        fams_here = {_fx_family(m.group(1)) for m in _FX_PRECIP_RE.finditer(sentence)}
+        withdrawn: set[str] = set()
+        if fams_here or _WX_WORDS_RE.search(sentence) or _FX_ENV_RE.search(sentence):
+            # R17: an earlier broadcast is referred to only where the record
+            # shows THAT item aired -- not merely that weather was said.
+            if _FX_EARLIER_RE.search(sentence):
+                kinds_here = {k for k, rx in _FX_REF_KINDS if rx.search(sentence)}
+                missing = sorted(fams_here - aired_fams) + sorted(kinds_here - aired_kinds)
+                if missing:
+                    return f"unsupported_earlier_reference:{missing[0]}"
+                if fams_here and _FX_WITHDRAWN_RE.search(sentence):
+                    still = sorted(fams_here & held_fams)
+                    if still:
+                        return f"withdrawal_contradicts_forecast:{still[0]}"
+                    withdrawn = fams_here
+            # R16: the precipitation ending is said only where it is supplied.
+            if fams_here and not withdrawn and _FX_CESSATION_RE.search(sentence):
+                if not (fams_here <= clearing_fams or clearing_said):
+                    return f"unsupported_cessation:{sorted(fams_here)[0]}"
+        anchored = bool(_FX_ENV_RE.search(sentence))
+        if not anchored and not (chance_fams and _FX_DAYPART_RE.search(sentence)):
+            continue
+        if anchored:
+            for m in _FX_PRECIP_RE.finditer(sentence):
+                word = m.group(1)
+                if _fx_family(word) not in licensed and _fx_family(word) not in withdrawn:
+                    return f"unlicensed_weather:{word.lower()}"
+            if re.search(r"\btomorrow\b", sentence, re.I) and not tomorrow_ok:
+                rest = re.sub(r"\btomorrow\b", " ", sentence, flags=re.I)
+                if _FX_TOMORROW_MET_RE.search(rest):
+                    return "unlicensed_weather:tomorrow"
+        if chance_fams and not raw.rstrip().rstrip("\"'”’)").endswith("?"):
+            # a question asserts nothing ("Rain this evening? Maybe.")
+            claim = next((m.group(1) for m in _FX_PRECIP_RE.finditer(sentence)
+                          if _fx_family(m.group(1)) in chance_fams), None)
+            if claim is None and "rain" in chance_fams:
+                w = _FX_IMPLIED_WET_RE.search(sentence)
+                claim = w.group(0) if w else None
+            if claim and not _FX_HEDGE_RE.search(sentence):
+                return f"certainty_escalation:{claim.lower()}"
     return None
 
 
@@ -1025,7 +1994,8 @@ def candidates(packet: dict[str, Any], recent_topics: set[str],
     moment = packet.get("moment") or {}
     if moment.get("weather"):
         key = topic_key(WEATHER, packet)
-        if moment.get("weather_changed") or key not in recent_topics:
+        if (moment.get("weather_changed") or moment.get("forecast_changed")
+                or key not in recent_topics):
             out.append(WEATHER)
     if moment.get("daylight_line"):
         phase = moment.get("daylight")
@@ -1122,6 +2092,31 @@ _STYLE_SHAPES = (
     # one, I suppose", "quite the evening, for sure")
     ("hedged_aside",
      r"\b(?:i suppose|i guess|for sure|quite the|understandable|brisk)\b"),
+    # the part of the day made the point of the break rather than said with
+    # the clock ("nothing says <daypart> like ...", "keep that <daypart>
+    # feeling going", "the <daypart> is only getting started", "the
+    # <daypart> was made for a little <genre>"). A
+    # greeting or "this afternoon" beside the time is none of these.
+    ("made_the_daypart_the_point",
+     r"\bnothing says\b[^.!?]{0,40}\b(?:morning|afternoon|evening|night|"
+     r"weekend|day)\b"
+     r"|\b(?:morning|afternoon|evening|night|day|weekend)(?:'s)?\s+"
+     r"(?:vibes?|mood|groove|energy|soundtrack)\b"
+     r"|\bkeep(?:s|ing)?\s+(?:that|the|this|our|your)\s+(?:\w+\s+){0,2}"
+     r"(?:morning|afternoon|evening|night|day|vibes?|mood|groove|energy)\s+"
+     r"(?:going|rolling|moving|alive|flowing)\b"
+     r"|\b(?:morning|afternoon|evening|night|day)\s+is\s+(?:just\s+)?"
+     r"getting\s+(?:started|going)\b"
+     r"|\b(?:morning|afternoon|evening|night)(?:'s|\s+is)\s+(?:the\s+)?"
+     r"(?:perfect|right|best)\s+time\b"
+     r"|\b(?:perfect|right)\s+(?:\w+\s+){0,2}for\s+(?:a|an|the|this|your)\s+"
+     r"(?:\w+\s+)?(?:morning|afternoon|evening|night)\b"),
+    # a link manufactured between the two songs by formula rather than by
+    # anything they share
+    ("forced_link",
+     r"\b(?:and\s+)?speaking of\b"
+     r"|\bif (?:that|this|it) (?:doesn'?t|does not|isn'?t|wasn'?t|is not)\b"
+     r"[^.!?]{0,80}\bi don'?t know what\b"),
 )
 _STYLE_RE = [(k, re.compile(v, re.IGNORECASE)) for k, v in _STYLE_SHAPES]
 #: Below this, a break is a one-liner rather than a built sentence.
@@ -1162,6 +2157,7 @@ def style_flags(row: dict[str, Any]) -> set[str]:
 #: what decides which tic gets named -- alphabetical would have dropped the
 #: house sentence itself in favour of "asked a question".
 _AVOID_SEVERITY = ("song_then_context_then_song", "opened_with_the_time",
+                   "made_the_daypart_the_point", "forced_link",
                    "hedged_aside", "looked_back_first",
                    "signposted_the_next_song", "assistant_scaffolding",
                    "used_the_weather", "used_the_calendar", "one_short_line",
@@ -1212,8 +2208,20 @@ def repeated_style(rows: list[dict[str, Any]] | None,
 
 TONES = ("casual", "energized", "understated", "warm", "conversational",
          "dry")
-_NO_OCCASION = ("nothing is going on -- only speak if a genuinely good "
-                "line is already there", "dry")
+#: Nothing in particular is going on. This used to read "only speak if a
+#: genuinely good line is already there", and in practice never aired: the
+#: day-part branch below took every quiet break first and handed the writer
+#: "it is afternoon -- let that set the pace" as the PREMISE, and the
+#: writer made the afternoon the subject ("nothing says <daypart> like
+#: a little <title>", "keep that <daypart> feeling going").
+#: The day-part is the clock's business (and stays in `moment`). A quiet
+#: break gets NO premise: whatever words a premise carries, the writer
+#: reads them as material -- a natural-handoff wording tried in replay
+#: came back as "just left us with a
+#: quiet stretch" in four breaks of fifteen. The prompt's own rules (WORTH
+#: SAYING, and THE MOVE's "a plain handoff is a complete break") say what a
+#: quiet break is; render_prompt prints only the host's Tone without one.
+_NO_OCCASION = ("", "dry")
 
 
 def editorial(packet: dict[str, Any]) -> dict[str, str]:
@@ -1251,9 +2259,6 @@ def editorial(packet: dict[str, Any]) -> dict[str, str]:
     elif feel.get("tone"):
         angle, tone = (f"lean into the {_clip(feel['tone'], 24)} of what "
                        "just played", "warm")
-    elif moment.get("daypart"):
-        angle, tone = (f"it is {_clip(moment['daypart'], 16)} -- let that "
-                       "set the pace, not the subject", "conversational")
     else:
         occasion = False
     # The host has the last word on HOW it sounds (dj_persona.tone_for):
@@ -1262,8 +2267,10 @@ def editorial(packet: dict[str, Any]) -> dict[str, str]:
     if persona.get("profile"):
         tone = dj_persona.tone_for(dj_persona.get_profile(persona["profile"]),
                                    tone, occasion)
-    return {"angle": _clip(angle, ANGLE_MAX),
-            "tone": tone if tone in TONES else "dry"}
+    out = {"tone": tone if tone in TONES else "dry"}
+    if angle:   # a quiet break carries no angle key at all (no "" in the packet)
+        out = {"angle": _clip(angle, ANGLE_MAX), **out}
+    return out
 
 
 # --- HOST FIRST, FLAIR SECOND: the hosting payload rule ----------------------
@@ -1675,7 +2682,10 @@ def fact_realized(fact: dict[str, Any], text: str) -> str | None:
     on the air with nothing behind it. The novelty ledger refuses to
     credit such a line -- which is correct, and is exactly why the gap
     would be invisible from the outside. A citation is a claim whatever
-    box it is filed under.
+    box it is filed under. (One that put NONE of the fact on the air --
+    no value word, no relationship word -- is dropped before this runs,
+    outside `fact`, and its words judged as uncited: `citation_unsaid`.
+    Anything partial is judged here.)
 
     Three questions, in the order that makes the failure legible:
 
@@ -1768,6 +2778,74 @@ def infer_citations(text: str, packet: dict[str, Any],
     return out
 
 
+def citation_unsaid(fact: dict[str, Any], text: str,
+                    packet: dict[str, Any]) -> bool:
+    """Is this citation PURE BOOKKEEPING -- the copy says nothing at all of
+    the fact it names? The mirror of `infer_citations`, and as narrow.
+
+    The live case (12-06): the writer cited a hall-of-fame row and spoke
+    the career-span bridge beside it ("<band> formed in <year>, and now
+    their latest..."). Not one word of an induction was said; the
+    listener heard no claim about it, true or drifted. Refusing that as
+    `fact_relationship_drift` threw away a correct line over a wrong id.
+
+    True only when the fact HAS a realization policy, fails it, and NONE
+    of its own content is audible: no object token as a whole word and
+    no relationship word. The fact's subject and the packet's music names
+    are masked first -- naming the band is naming the subject, not the
+    value, and a title is a name, not a claim. Anything more than that --
+    the value said with the relationship broadened, a relationship word
+    with the wrong value -- is genuine drift and stays refused. A fact
+    with no policy never qualifies (nothing to measure against)."""
+    policy = fact.get("_realize") or {}
+    obj = [_norm(str(o)) for o in (policy.get("object") or []) if o]
+    obj = [o for o in obj if o]
+    need = [_norm(str(r)) for r in (policy.get("require") or []) if r]
+    need = [r for r in need if r]
+    if not (obj or need):
+        return False
+    if fact_realized(fact, text) is None:
+        return False
+    low = _norm(expand_apostrophe_years(text or ""))
+    names = [fact.get("_anchor")]
+    names += [a for g in (policy.get("subjects") or []) for a in (g or [])]
+    for m in packet.get("music") or []:
+        names += [m.get(k) for k in ("artist", "title", "album")]
+    for name in sorted({_norm(str(n)) for n in names if n}, key=len,
+                       reverse=True):
+        if name:
+            low = re.sub(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])",
+                         " ", low)
+    if any(_whole(o, low) for o in obj):
+        return False
+    return not any(r in low for r in need)
+
+
+def unsaid_citations(result: dict[str, Any], packet: dict[str, Any],
+                     clean_fn: Callable[[str], str]) -> list[str]:
+    """The cited ids `citation_unsaid` would drop from this answer, judged
+    on the cleaned copy exactly as `_validate` will see it. Never for
+    `fact` (the kind IS the citation), never while any cited id is
+    unsupplied (that refusal is judged first and keeps its evidence).
+    Never raises: a fault drops nothing."""
+    try:
+        action = result.get("action")
+        if action in (FACT, SAY_NOTHING):
+            return []
+        supplied = {f.get("id"): f for f in (packet.get("facts") or [])}
+        readings = set(moment_refs(result, packet))
+        ids = [str(i).strip() for i in result.get("fact_ids") or []
+               if str(i).strip() and str(i).strip() not in readings]
+        if not ids or any(i not in supplied for i in ids):
+            return []
+        text = clean_fn(result.get("text") or "")
+        if not text:
+            return []
+        return [i for i in ids if citation_unsaid(supplied[i], text, packet)]
+    except Exception:  # noqa: BLE001 - a fault keeps every citation
+        return []
+
+
 def calendar_spoken(text: str, packet: dict[str, Any]) -> bool:
     """Did this text actually put the supplied event on air? The same
     anchor test a cited fact gets, and the ONLY thing that may spend the
@@ -1828,7 +2906,28 @@ def build_packet(context: dict[str, Any] | None,
     if colour:
         moment["colour"] = [_clip(c, LINE_MAX) for c in colour[:2]]
     if ctx.get("current_weather"):
-        moment["weather"] = _clip(ctx["current_weather"], LINE_MAX)
+        # Weather Intelligence V1: with a current-only reading supplied, the
+        # packet carries the reading alone and the forecast service_presence
+        # CHOSE (moment.forecast) -- today's high and tonight's low arrive as
+        # forecast items when they are worth saying, not on every reading.
+        # Without one (an older caller) the full fact line is kept as before.
+        now_line = str(ctx.get("current_weather_now") or "")
+        fx = ctx.get("weather_forecast") if isinstance(
+            ctx.get("weather_forecast"), dict) else {}
+        moment["weather"] = _clip(now_line or ctx["current_weather"], LINE_MAX)
+        # What this station's record shows aired, and what the forecast
+        # still holds (service_presence.forecast_record): validator-only
+        # (the leading underscore keeps it out of the prompt, `_public`).
+        # weather_forecast_problem refuses a reference to an earlier
+        # broadcast, or a cessation, that it does not support (R16, R17).
+        if isinstance(ctx.get("weather_forecast_record"), dict):
+            moment["_forecast_record"] = dict(ctx["weather_forecast_record"])
+        if fx.get("say"):
+            moment["forecast"] = _clip(fx["say"], LINE_MAX)
+            if fx.get("certainty") == "chance":
+                moment["forecast_certainty"] = "chance"
+            if ctx.get("forecast_changed"):
+                moment["forecast_changed"] = True
         cond = _condition_of(weather_sig, str(ctx["current_weather"]))
         if cond:
             moment["weather_condition"] = _clip(cond, 24)
@@ -1846,7 +2945,9 @@ def build_packet(context: dict[str, Any] | None,
                 moment["weather_due"] = True
         except Exception:  # noqa: BLE001 - a flag, never a break
             pass
-        if ctx.get("high_state"):
+        fx_kinds = {str(i.get("kind")) for i in (fx.get("items") or [])
+                    if isinstance(i, dict)}
+        if ctx.get("high_state") and (not now_line or "high" in fx_kinds):
             moment["high_state"] = _clip(ctx["high_state"], 16)
             # WHAT THAT TOKEN MEANS, spelled out. With a bare
             # `high_state` and a weather line whose current reading equals
@@ -1870,6 +2971,19 @@ def build_packet(context: dict[str, Any] | None,
         # the obligation stated INSIDE the packet too, ahead of the moment
         # it refers to: `required` is the first thing the model reads there
         packet["required"] = required
+    # Seasonal Awareness: the one calendar moment service_presence kept for
+    # this break -- optional colour; omitted entirely otherwise
+    sz = ctx.get("seasonal_moment")
+    if isinstance(sz, dict) and sz.get("occasion"):
+        seasonal = {"occasion": _clip(sz["occasion"], NAME_MAX),
+                    "stage": str(sz.get("stage") or ""),
+                    "daypart": str(sz.get("daypart") or ""),
+                    "note": _clip(sz.get("note"), LINE_MAX)}
+        if sz.get("days_until") is not None:
+            seasonal["days_until"] = int(sz["days_until"])
+        if sz.get("conditional"):
+            seasonal["conditional"] = True
+        moment["seasonal"] = seasonal
     if moment:
         packet["moment"] = moment
     packet["station"] = {"name": st_name}
@@ -1964,6 +3078,24 @@ def build_packet(context: dict[str, Any] | None,
             cal["start_time"] = _clip(cal_in["start_time"], 16)
         if cal_in.get("minutes_until") is not None:
             cal["minutes_until"] = int(cal_in["minutes_until"])
+        so_cal = ctx.get("sign_on")
+        if isinstance(so_cal, dict):
+            # Station Sign-On (Owner 12-04): the entries named after this
+            # one, each with its own supplied time, and how many others are
+            # left today -- all of them before the next song's introduction
+            also = []
+            for e in list(so_cal.get("calendar_more") or ())[:CAL_ALSO_MAX]:
+                if isinstance(e, dict) and e.get("title"):
+                    a: dict[str, Any] = {"title": _clip(e["title"], NAME_MAX),
+                                         "all_day": bool(e.get("all_day"))}
+                    if e.get("start_time") and not e.get("all_day"):
+                        a["start_time"] = _clip(e["start_time"], 16)
+                    also.append(a)
+            if also:
+                cal["also"] = also
+            if int(so_cal.get("calendar_rest") or 0) > 0:
+                cal["more_today"] = int(so_cal["calendar_rest"])
+            cal["before_next_song"] = True
         packet["calendar"] = cal
         # OWED, SO STATED AS OWED. required_hosting.obligations owes a
         # supplied entry and draft_shortfall judges it, but the writer was
@@ -1979,12 +3111,38 @@ def build_packet(context: dict[str, Any] | None,
     if isinstance(ann_in, dict) and str(ann_in.get("message") or "").strip():
         packet["announcement"] = {
             "message": _clip(ann_in["message"], ANNOUNCEMENT_MAX)}
+        if ann_in.get("verbatim"):
+            # exact words (Alpha 7): said word for word, never reworded
+            packet["announcement"]["verbatim"] = True
         # stated with the other obligations, FIRST: a rule placed last
         # among the instructions is the one the model drops (the planner
         # writes a plain transition without it, the same failure as a
         # weather obligation stated last)
         packet["required"] = ["announcement"] + list(
             packet.get("required") or [])
+
+    # Station Sign-On: the listener is back after a while away. REQUIRED
+    # and SUPPLIED: the greeting for the daypart, the station and the day
+    # (required_hosting.SIGN_ON); a draft without it is completed with the
+    # station's own sentence, or the floor opens with it.
+    so_in = ctx.get("sign_on")
+    if isinstance(so_in, dict) and str(so_in.get("line") or "").strip():
+        packet["sign_on"] = {"greeting": _clip(so_in.get("greeting"), 24),
+                             "station": _clip(so_in.get("station"), NAME_MAX)}
+        if so_in.get("weekday"):
+            packet["sign_on"]["weekday"] = _clip(so_in["weekday"], 12)
+        packet["required"] = ["sign_on"] + list(packet.get("required") or [])
+
+    # an accepted listener request this break answers (request_hosting) ------
+    # REQUIRED and SUPPLIED, like the announcement: the request's own words
+    # and which song answers it. Nothing about who asked is ever known.
+    rq_in = ctx.get("request_ack")
+    if isinstance(rq_in, dict) and str(rq_in.get("what") or "").strip():
+        packet["request"] = {"what": _clip(rq_in["what"], NAME_MAX),
+                             "song": "ending" if rq_in.get("form") == "back" else "next"}
+        if rq_in.get("origin_kind") == "scheduled_request":
+            packet["request"]["scheduled"] = True
+        packet["required"] = list(packet.get("required") or []) + ["request"]
 
     # verified facts -----------------------------------------------------------
     # THE CATALOG ALBUM IS ORIENTATION, NOT A CITEABLE FACT. When each
@@ -2013,7 +3171,10 @@ def build_packet(context: dict[str, Any] | None,
         if _norm(str(kf["text"])) in said:
             continue
         entry = {"id": str(kf["id"]), "about": kf.get("about") or "ending",
-                 "text": _clip(kf["text"], FACT_TEXT_MAX),
+                 # a Music Talk sentence travels whole: clipped mid-clause it
+                 # is the dangling fragment its filter exists to keep out
+                 "text": _clip(kf["text"], TALK_FACT_TEXT_MAX
+                               if kf.get("kind") == "talk" else FACT_TEXT_MAX),
                  "_anchor": str(kf.get("anchor") or ""),
                  "_grounds": [str(g) for g in (kf.get("grounds") or [])],
                  "_realize": dict(kf.get("realize") or {}),
@@ -2061,12 +3222,17 @@ def build_packet(context: dict[str, Any] | None,
             entry["kind"] = _clip(r["kind"], 24)
         if r.get("topic"):
             entry["topic"] = _clip(r["topic"], 48)
-        said = scrub_recent_text(r.get("text") or "")
+        said = _whole_sentences(scrub_recent_text(r.get("text") or ""),
+                                RECENT_TEXT_MAX)
         if said:
-            entry["text"] = _clip(said, RECENT_TEXT_MAX)
+            entry["text"] = said
         if entry:
             recent_out.append(entry)
     packet["recent"] = recent_out
+    # the UNCLIPPED recent words, for the repetition check only (private:
+    # never serialized, never shown to the writer)
+    packet["_recent_said"] = [str(r.get("text"))[:1000] for r in recent_rows
+                              if r.get("text")]
 
     # delivery ---------------------------------------------------------------
     owed = set(packet.get("required") or ())
@@ -2159,7 +3325,7 @@ _KIND_GLOSS = {
                 "whenever that is the better line. One is the floor, not "
                 "the limit. Name them and hand off; the move between "
                 "them is not yours to describe.",
-    QUIP: "a dry, playful line about music you name -- title, artist, or "
+    QUIP: "a playful line about music you name -- title, artist, or "
           "both; no facts.",
     OBSERVATION: "a remark on the supplied music -- name the song or the "
                  "artist it is about (or both), so the listener knows "
@@ -2195,6 +3361,13 @@ _AVOID_GLOSS = {
     "one_short_line": "a single short line -- give this one some shape",
     "opened_with_the_time": "opening with the time (put it later)",
     "hedged_aside": "hedges like 'I suppose', 'for sure', 'brisk'",
+    "made_the_daypart_the_point": "making the time of day the point of the "
+                                  "break ('nothing says afternoon like', "
+                                  "'that afternoon vibe') -- the clock says "
+                                  "the time; say something about the music "
+                                  "or keep it plain",
+    "forced_link": "manufactured links between the songs ('speaking of', "
+                    "'if that doesn't ..., I don't know what does')",
     "used_the_weather": "reaching for the weather",
     "used_the_calendar": "reaching for the calendar",
 }
@@ -2210,13 +3383,21 @@ _DELIVERY_RULES = (
     "in a room.\n"
     "Vary the shape of the break every time: change where you start, sentence "
     "length, and how you get out. Fragments are fine. Enthusiasm is fine "
-    "when real, dry when not. Break length is set by the talk budget below, "
+    "when real. Break length is set by the talk budget below, "
     "not habit.\n"
-    "You do NOT have to mention the song that ended, the song that is "
-    "coming, or the weather -- unless a REQUIRED line below says this "
-    "break owes one of them. Mention what the angle below actually needs "
-    "and leave the rest alone. When something IS worth mentioning, weave "
-    "it into a sentence rather than giving it a sentence of its own.\n"
+    # ED-004 (Owner 2026-12-05). This used to say "You do NOT have to
+    # mention the song that ended, the song that is coming, or the weather
+    # -- unless a REQUIRED line below ...", while HOST FIRST (further down)
+    # said "and still name a song", no REQUIRED line ever named a track,
+    # and those lines sit ABOVE this one. The duty is now said once, as the
+    # checks apply it: one named song; both songs and the weather are the
+    # host's choice; what a REQUIRED line states is never optional.
+    "Name at least ONE of the two songs in every break, by title or "
+    "artist. You do NOT have to mention both, or the weather -- except "
+    "what a REQUIRED line above says is owed. "
+    "Mention what the angle below actually needs and leave the rest alone. "
+    "When something IS worth mentioning, weave it into a sentence rather "
+    "than giving it a sentence of its own.\n"
     "Do not lean on 'Here's', 'Up next', 'Currently', 'The weather is' or "
     "'That was' as a way into a break. They are ordinary English and may "
     "be used when they are genuinely the best words; they may not be the "
@@ -2230,7 +3411,7 @@ _DELIVERY_RULES = (
     # model gets to choose from. VOICE stays free -- dry, warm,
     # late-night, wry -- and so does reacting to the radio MOMENT; what
     # narrowed is claiming how a SONG sounds.
-    "Your VOICE is yours: dry or warm, wry or sincere, and the radio moment "
+    "Your VOICE is the persona above, and the radio moment "
     "is yours to react to. How a song sounds is not voice: it is a fact, "
     "governed by the character rule below. Taste is not a fact, and is "
     "not a licence to state one.\n"
@@ -2340,12 +3521,15 @@ def render_prompt(packet: dict[str, Any]) -> str:
                         if k in _KIND_GLOSS)
     ed = packet.get("editorial") or {}
     angle_line = ""
+    tone = ed.get("tone") or dj_persona.tone_for(dj_persona.get_profile(
+        (packet.get("persona") or {}).get("profile")), None, False)
     if ed.get("angle"):
-        tone = ed.get("tone") or dj_persona.tone_for(dj_persona.get_profile(
-            (packet.get("persona") or {}).get("profile")), None, False)
         angle_line = (f"ANGLE for this break: {ed['angle']}. Tone: "
                       f"{tone}. The angle is the "
                       "premise, not a line to read out.\n")
+    elif ed:
+        # a quiet break: the host's register, and no premise to quote
+        angle_line = f"Tone: {tone}.\n"
     avoid = [_AVOID_GLOSS.get(a, a) for a in (packet.get("avoid") or [])]
     avoid_line = ""
     if avoid:
@@ -2368,12 +3552,17 @@ def render_prompt(packet: dict[str, Any]) -> str:
             "Never move a name, year or credit onto another subject, never "
             "drop a qualifier, never add what the fact does not say. Say "
             "that subject out loud or the listener is lost. Put every fact "
-            "you use in `fact_ids`; "
+            "you use in `fact_ids` -- and only a fact your words actually "
+            "STATE: naming its artist or song is not stating it, and a "
+            "cited fact you never said counts for nothing; "
             + ("two at the very most, and only if the line is truly better "
                "for the second."
                if chattiness == "high" else
                "ONE at most -- a break is a remark, not a quiz round.")
-            + " Using none is always fine. A fact is a starting point: "
+            + " Using none is always fine. But a genuinely interesting fact "
+            "is the best material this break has -- better than describing "
+            "how a song feels: build the break on it, with your own take. "
+            "A fact is a starting point: "
             "either say what makes it worth knowing, or state it plainly and stop.\n"
             "A RELEASE YEAR OR A RECORD LABEL ON ITS OWN IS NOT A BREAK. "
             "When the only thing you have is when something came out or "
@@ -2424,18 +3613,22 @@ def render_prompt(packet: dict[str, Any]) -> str:
             "You may say so plainly, and otherwise stay out of its way. Do "
             "not characterise how the two tracks compare.\n")
     else:
+        # Owner 12-08: the host's own take on the turn is personality, not
+        # a claim -- only a FACT about how two things connect needs a
+        # source (writer_guard._creative_transition enforces the same line).
         relation_line = (
-            "THE MOVE BETWEEN THE SONGS IS NOT YOURS TO DESCRIBE. Name "
-            "either song, name both, hand off, and say what one of them is "
-            "like on its own -- all fine. What you may not do is RELATE "
-            "THE TWO TO EACH OTHER: how they compare, how one sounds "
-            "beside the other, what the passage between them is like, or "
-            "that one prepares, answers, suits or works against the next. "
-            "You were told what played, not how it fits together. Say the "
-            "songs; leave the join between them alone. That includes the "
-            "handoff verb: do not call it a shift, a change, a pivot, a "
-            "transition or a move -- 'next, X' or 'here's X' is the whole "
-            "move.\n")
+            "THE MOVE BETWEEN THE SONGS IS YOURS AS COMMENTARY, NOT AS "
+            "FACT. Your own take on the turn -- a taste call, a joke, a "
+            "metaphor, a play on a title, an unexpected connection you "
+            "offer as your own -- is welcome when you have a good one. Most "
+            "turns need no link at all: a plain handoff is a complete break, "
+            "and a link forced between two songs is worse than none. What "
+            "you may not do is STATE "
+            "A FACT ABOUT HOW THE TWO CONNECT (an influence, shared members "
+            "or history, where a name came from, a career turn, a date) "
+            "unless a supplied fact says it; and a fact about one thing is "
+            "never told about another -- a band's story is not its "
+            "song's.\n")
     # The weather RENDERING clarification (not a new rule): the packet
     # already carries the tense inside `moment.weather`, and now carries
     # `moment.high_note` saying what today's high is doing. Stating where
@@ -2444,6 +3637,15 @@ def render_prompt(packet: dict[str, Any]) -> str:
     # supplies a trend of its own.
     weather_line = ""
     _moment = packet.get("moment") or {}
+    seasonal_line = ""
+    if (_moment.get("seasonal") or {}).get("occasion"):
+        seasonal_line = (
+            "SEASON (optional: one brief nod, or none): only `moment.seasonal`'s "
+            "occasion and day count. No assumed plans -- family, meals, travel, "
+            "gifts, parties, worship"
+            + ("; keep a greeting conditional ('if you're celebrating')"
+               if _moment["seasonal"].get("conditional") else "")
+            + ".\n")
     if _moment.get("weather"):
         weather_line = (
             "WEATHER, EXACTLY AS GIVEN: `moment.weather` already carries "
@@ -2459,6 +3661,19 @@ def render_prompt(packet: dict[str, Any]) -> str:
             " Add no trend of your own -- not cooler, warmer, dropping, "
             "climbing, 'a change from', 'finally' -- and no comparison "
             "the packet does not make. A reading is not a story.\n")
+        if _moment.get("forecast"):
+            weather_line += (
+                "FORECAST: `moment.forecast` is what is coming, chosen for "
+                "this break. Say it once with the weather, in your own "
+                "words, keeping its timing and its numbers exactly"
+                + (" and keeping it a CHANCE ('a chance of', 'might', "
+                   "'possible') -- never a certainty"
+                   if _moment.get("forecast_certainty") == "chance" else "")
+                + ". It is the ONLY later weather you may mention: no other "
+                "rain, snow, storms, temperatures or tomorrow. A short, "
+                "grounded reaction to it is welcome (an umbrella, a good "
+                "night to stay in with the records); nothing it does not "
+                "say.\n")
     colour_line = ""
     if _moment.get("colour"):
         colour_line = (
@@ -2476,7 +3691,31 @@ def render_prompt(packet: dict[str, Any]) -> str:
     # appear.
     required_line = ""
     _required = packet.get("required") or []
-    if "announcement" in _required and packet.get("announcement"):
+    if "sign_on" in _required and packet.get("sign_on"):
+        required_line += (
+            "WELCOME BACK, REQUIRED THIS BREAK: the listener has just come "
+            "back to the station after a while away. Early on, one short "
+            "line that greets them (`sign_on.greeting` or a warm welcome "
+            "back), names the station"
+            + (" and says it is `sign_on.weekday`"
+               if packet["sign_on"].get("weekday") else "")
+            + ". Never a greeting for another part of the day. Then the "
+            "break as usual, briefly, in this order: the song that ended, "
+            "the welcome, time and weather, the calendar, and the next "
+            "song LAST.\n")
+    if "announcement" in _required and (packet.get("announcement")
+                                        or {}).get("verbatim"):
+        required_line += (
+            "STATION ANNOUNCEMENT, REQUIRED THIS BREAK, whatever kind you "
+            "choose: `announcement.message` is a message from the people "
+            "who run this station, to be read WORD FOR WORD. Say every word "
+            "of it exactly as written, in order, as its own sentence: do "
+            "not rephrase, shorten, expand, explain or comment on it, and "
+            "add nothing to it. Before it, only a short lead-in (such as "
+            "'A quick announcement:'); after it, a short transition, then "
+            "introduce the next song. A break that changes, drops or adds a "
+            "single word of the message does not air.\n")
+    elif "announcement" in _required and packet.get("announcement"):
         required_line += (
             "STATION ANNOUNCEMENT, REQUIRED THIS BREAK, whatever kind you "
             "choose: `announcement.message` is a message from the people "
@@ -2487,6 +3726,18 @@ def render_prompt(packet: dict[str, Any]) -> str:
             "nothing to it -- no reason, place, person, advice or urgency "
             "it does not state. A break without the whole message does "
             "not air.\n")
+    if "request" in _required and packet.get("request"):
+        song = "next" if packet["request"].get("song") == "next" else "ending"
+        if packet["request"].get("scheduled"):
+            required_line += (
+                "REQUIRED THIS BREAK: the " + song + " song was SCHEDULED for this time "
+                "by the household. Say it is on schedule, in your own words -- never "
+                "that someone just asked; no name, place, call, text or dedication.\n")
+        else:
+            required_line += (
+                "REQUIRED THIS BREAK: a request came in for `request.what`, and the "
+                + song + " song answers it. Say that in your own words. Who asked, and "
+                "how, is unknown: no name, place, call, text, dedication or crowd.\n")
     # (This wording gets the message carried in the planner's own words
     # more reliably than an explicit ORDER line. Every refused draft is
     # read verbatim by the floor instead.)
@@ -2503,17 +3754,22 @@ def render_prompt(packet: dict[str, Any]) -> str:
     # nothing, a vague "this morning", a clock that was not the supplied
     # one, or the prompt's own heading ("... and the time is due") read
     # back on air. The line now says what to do and never names the
-    # requirement in words the model could repeat.
+    # requirement in words the model could repeat. Its PLACE (Unified
+    # inference 2026-12-06, the Lab's cert-080 Qwen3 probe: 20 of 30 breaks
+    # opened with the bare clock): inside a sentence, never the opening
+    # words.
     if "time" in _required:
         required_line += (
             "STATION TIME, REQUIRED THIS BREAK: say the local time once, "
-            "naturally, exactly as `moment.time` is written"
+            "inside a sentence and never as your opening words, exactly as "
+            "`moment.time` is written"
             + (" or as one of `moment.time_forms`"
                if _moment.get("time_forms") else "")
             + ". Never round, approximate or hedge it -- no 'about', "
             "'around', 'close to', 'just about', 'almost' -- and never a "
             "time you worked out yourself. A part of the day ('this "
-            "morning', 'tonight') is not the time. Say it once only. It "
+            "morning', 'tonight') is not the time. Say it once only. "
+            "In digits or words; 'just after' that exact time is fine. It "
             "sits naturally next to a song name. Do not describe it as "
             "anything: never say the time or the clock is due, owed or "
             "required.\n")
@@ -2539,6 +3795,17 @@ def render_prompt(packet: dict[str, Any]) -> str:
             "that, and do not tell the listener what to do about it. An "
             "all_day entry has no time at all and is not an appointment -- "
             "mention it lightly, with no time.\n")
+        _cal = packet["calendar"]
+        if _cal.get("before_next_song"):
+            calendar_line += (
+                ("Name each `calendar.also` entry too, with its own "
+                 "`start_time` only. " if _cal.get("also") else "")
+                + ("`calendar.more_today` is how many other entries are left "
+                   "today: say only that count. " if _cal.get("more_today")
+                   else ""))
+        # every break (Owner 12-05): the next song's introduction is last
+        calendar_line += ("Say the calendar BEFORE you introduce the next "
+                          "song, never after it.\n")
     elif packet.get("calendar"):
         calendar_line = (
             "CALENDAR: `calendar` is one entry from the listener's own "
@@ -2573,7 +3840,9 @@ def render_prompt(packet: dict[str, Any]) -> str:
         "whether to say a few seconds of words between two songs. Airtime "
         "is earned: an eligible break does not mean you must talk, and "
         "choosing silence is a good result.\n"
-        "Answer with ONE JSON object and nothing else: "
+        # the persona card, read before any rule (Lab 12-10)
+        + dj_persona.card_line(profile)
+        + "Answer with ONE JSON object and nothing else: "
         '{"action": <kind>, "text": <spoken words or null>, '
         '"fact_ids": [<ids of supplied facts you stated>]}.\n'
         f"Allowed kinds for this break: {allowed}. Any other kind is invalid. "
@@ -2587,9 +3856,11 @@ def render_prompt(packet: dict[str, Any]) -> str:
         "album beyond the packet. A `previous` entry is background only: "
         "never say it played, never describe or compare it.\n"
         + _DELIVERY_RULES
+        + language_rule(broadcast_language(packet))
         + _E2_RULES + _E2_PACKET_GLOSS
         + relation_line
-        + angle_line + avoid_line + fact_line + weather_line + colour_line
+        + angle_line + avoid_line + fact_line + weather_line + seasonal_line
+        + colour_line
         + calendar_line
         + announcement_line
         + "FACTS: the packet is your entire world. Your own knowledge of "
@@ -2639,17 +3910,37 @@ def call_model(prompt: str, max_words: int = 60, timeout_s: float | None = None)
     from inference import llm_adapter
     adapter = llm_adapter.default_adapter()
     role = llm_adapter.ROLE_DJ_WRITER
-    model = adapter.model_override() or adapter.model_for(role)
-    url, key = adapter.endpoint()
     timeout = adapter.timeout_for(role)
     if timeout_s is not None:
         timeout = max(1.0, min(float(timeout), float(timeout_s)))
-    body = providers.ollama_generate(prompt, model,
-                                     timeout=timeout,
-                                     format=RESULT_SCHEMA,
-                                     url=url or None, api_key=key or None,
-                                     options=request_options(max_words))
+
+    # The configured writer's context window replaces PLANNER_NUM_CTX when
+    # one is set, and its think/keep_alive travel when set (WriterTarget);
+    # a transport failure may be retried once on the fallback writer
+    # within the SAME timeout (llm_adapter.call_writer).
+    def send(t, to):
+        return providers.ollama_generate(prompt, t.model,
+                                         timeout=to,
+                                         format=RESULT_SCHEMA,
+                                         url=t.url, api_key=t.api_key,
+                                         options=t.options(
+                                             request_options(max_words)),
+                                         **t.fields())
+
+    body, _used = llm_adapter.call_writer(send, timeout=timeout,
+                                          path=llm_adapter.PATH_PLANNER,
+                                          adapter=adapter, role=role)
+    if str((body or {}).get("done_reason") or "").lower() == "length":
+        # Cut off at num_predict. A cut JSON answer usually fails parsing
+        # anyway, but "usually" is not the contract: a cut that happens to
+        # close the object would air half a sentence. Never parsed.
+        raise TruncatedGeneration("planner reply reached num_predict")
     return str((body or {}).get("response") or "")
+
+
+class TruncatedGeneration(RuntimeError):
+    """The writer stopped at its token cap (done_reason "length"): the
+    answer is incomplete by definition and is refused, never repaired."""
 
 
 # --- P2 personality-first writer (opt-in: DJ_SMART_WRITER=p2) ---------------
@@ -2672,7 +3963,7 @@ def call_model(prompt: str, max_words: int = 60, timeout_s: float | None = None)
 WRITER_P2 = "p2"
 #: The P2 word budget (90 x 1.25): the prompt's "At most"
 #: line, the cleaner's word cap, required-hosting completion and the token
-#: budget (request_options(112) -> num_predict 288).
+#: budget (request_options(112) -> num_predict 320; 288 before the 12-06 base change).
 P2_MAX_WORDS = 112
 #: The P2 sampling. The production JSON planner sends neither key.
 P2_SAMPLING = {"temperature": 0.7, "top_p": 0.9}
@@ -2730,12 +4021,25 @@ def render_p2_prompt(context: dict[str, Any], packet: dict[str, Any],
     station = str(ctx.get("station_name") or "").strip() or "the station"
     now = local_now or datetime.now()
     items: list[tuple[str, str, bool]] = []
+    so = ctx.get("sign_on")
+    if required_hosting.SIGN_ON in owed and isinstance(so, dict):
+        items.append(("the listener is back after a while away: open by "
+                      "greeting them, naming the station and the day",
+                      str(so.get("line") or ""), True))
     if ctx.get("station_time"):
         items.append(("the station time", str(ctx["station_time"]),
                       required_hosting.STATION_TIME in owed))
     if ctx.get("current_weather"):
-        items.append(("the current weather", str(ctx["current_weather"]),
+        items.append(("the current weather",
+                      str(ctx.get("current_weather_now")
+                          or ctx["current_weather"]),
                       required_hosting.WEATHER in owed))
+        fx = ctx.get("weather_forecast")
+        if isinstance(fx, dict) and fx.get("say"):
+            items.append((("what the weather is going to do (a CHANCE, never "
+                           "a certainty)" if fx.get("certainty") == "chance"
+                           else "what the weather is going to do"),
+                          str(fx["say"]), False))
     ev = ctx.get("calendar_event")
     if isinstance(ev, dict) and ev.get("title"):
         say = (f"{ev['title']} at {ev['start_time']}" if ev.get("start_time")
@@ -2747,8 +4051,22 @@ def render_p2_prompt(context: dict[str, Any], packet: dict[str, Any],
     ann_msg = (str(ann.get("message") or "").strip()
                if isinstance(ann, dict) else "")
     if ann_msg:
-        items.append(("a message from the people who run the station",
+        items.append(("a message from the people who run the station"
+                      + (", word for word" if ann.get("verbatim") else ""),
                       ann_msg, True))
+    sz = ctx.get("seasonal_moment")
+    sz_note = str(sz.get("note") or "").strip() if isinstance(sz, dict) else ""
+    if sz_note:
+        items.append(("the time of year (optional, one brief nod at most)", sz_note, False))
+    rq = ctx.get("request_ack")
+    rq_what = (str(rq.get("what") or "").strip() if isinstance(rq, dict) else "")
+    if rq_what:
+        song = "song that just ended" if rq.get("form") == "back" else "next song"
+        if rq.get("origin_kind") == "scheduled_request":
+            items.append((f"the {song} was scheduled for this time by the household",
+                          rq_what, True))
+        else:
+            items.append((f"a listener request the {song} answers", rq_what, True))
     has_next = bool(ctx.get("post_name"))
     if has_next:
         a, _, t = str(ctx["post_name"]).partition(" - ")
@@ -2760,12 +4078,11 @@ def render_p2_prompt(context: dict[str, Any], packet: dict[str, Any],
                       f"{t} from {a}", False))
     lines = [f"You are the host of {station}, a small personal radio "
              "station, talking between two songs.",
-             f"Your personality: {prof.get('description')} "
-             f"{' '.join(prof.get('delivery') or ())}",
+             f"WHO IS TALKING: {prof.get('card') or prof.get('description')}",
              f"It is {now.strftime('%A')}, {p2_part_of_day(now.hour)}.",
              "Sound like a real person who enjoys this job: natural spoken "
-             "rhythm, warmth, a little character, an occasional understated "
-             "dry remark -- never a forced joke, never a readout.",
+             "rhythm, warmth, a little character -- never a forced joke, "
+             "never a readout.",
              "What you know (the ONLY facts you may state):"]
     for what, say, is_owed in items:
         lines.append(f"- {what}: {say}"
@@ -2779,12 +4096,29 @@ def render_p2_prompt(context: dict[str, Any], packet: dict[str, Any],
               "welcome. Never invent anything about the artists, places, "
               "the weather or daylight, the listener, the news, or your own "
               "past.",
-              "Never open with 'That was' or 'You just heard'. Name each "
-              "song at most once.",
+              "Never open with 'That was' or 'You just heard', and start "
+              "each break differently. Name each song at most once.",
+              language_rule(broadcast_language(packet)).strip(),
               "Say at most ONE music fact, and only if it fits the moment "
               "-- never stack several. A typical break is 25 to 55 words: "
               "the owed items plus one natural thought."]
-    if ann_msg:
+    if ctx.get("station_time"):
+        # The Lab's Qwen3 probe (cert-080, 2026-12-06): 20 of 30 breaks
+        # opened with the bare clock ("<time>.") although the line above
+        # already says "never a readout". Where the time goes is said
+        # here, without an example time a model could read back.
+        lines.append("Never open with the time: say it inside a sentence, "
+                     "never as a bare readout on its own.")
+    if ann_msg and ann.get("verbatim"):
+        lines.append("Read the station's message WORD FOR WORD, exactly as "
+                     "written, as its own sentence: never rephrase, shorten, "
+                     "expand or comment on it, and add nothing to it. Only a "
+                     "short lead-in before it (such as 'A quick "
+                     "announcement:') and a short transition after it. Say it "
+                     "before the next song, and introduce the next song last. "
+                     "With a message to deliver, skip the music fact and keep "
+                     "the whole break under 60 words.")
+    elif ann_msg:
         lines.append("Say the station's message in one plain sentence in "
                      "your own voice, keeping its words and every time, "
                      "number, name and 'not' exactly as written, in digits. "
@@ -2794,6 +4128,19 @@ def render_p2_prompt(context: dict[str, Any], packet: dict[str, Any],
                      "its words. Say it before the next song, and introduce "
                      "the next song last. With a message to deliver, skip the "
                      "music fact and keep the whole break under 60 words.")
+    if sz_note:
+        lines.append("About the time of year, never assume the listener's plans: no "
+                     "family, meals, travel, shopping, parties, gifts or religious "
+                     "observance"
+                     + ("; any greeting stays conditional ('if you're celebrating')"
+                        if sz.get("conditional") else "") + ".")
+    if rq_what and rq.get("origin_kind") == "scheduled_request":
+        lines.append("Say it is on schedule, in your own words -- never that someone "
+                     "just asked; never a name, place, call, text or dedication.")
+    elif rq_what:
+        lines.append("Say plainly that a request came in for it, in your own "
+                     "words. You know nothing about who asked or how: never a "
+                     "name, place, call, text, dedication or crowd.")
     recent = [str(r.get("text")) for r in (packet.get("recent") or [])
               if isinstance(r, dict) and r.get("text")]
     if recent:
@@ -2815,19 +4162,24 @@ def call_model_p2(prompt: str, max_words: int = P2_MAX_WORDS, *,
     from inference import llm_adapter
     adapter = llm_adapter.default_adapter()
     role = llm_adapter.ROLE_DJ_WRITER
-    model = adapter.model_override() or adapter.model_for(role)
-    url, key = adapter.endpoint()
     timeout = adapter.timeout_for(role)
     if timeout_s is not None:
         # a retry may only SHORTEN the configured writer timeout (to what is
         # left before the boundary), never lengthen it
         timeout = max(1.0, min(float(timeout), float(timeout_s)))
-    body = providers.ollama_generate(
-        prompt, model, timeout=timeout, format=None,
-        url=url or None, api_key=key or None,
-        options={**request_options(max_words), **P2_SAMPLING})
+
+    def send(t, to):
+        return providers.ollama_generate(
+            prompt, t.model, timeout=to, format=None,
+            url=t.url, api_key=t.api_key,
+            options={**t.options(request_options(max_words)), **P2_SAMPLING},
+            **t.fields())
+
+    body, used = llm_adapter.call_writer(send, timeout=timeout,
+                                         path=llm_adapter.PATH_P2,
+                                         adapter=adapter, role=role)
     out = dict(body or {})
-    out.setdefault("model", model)
+    out.setdefault("model", used.model)
     return out
 
 
@@ -2917,10 +4269,28 @@ FAIL_CALENDAR = "calendar_misattribution"
 #: Calendar announcement: a draft that does not carry the whole riding
 #: message, or carries it only after the next song's introduction.
 FAIL_ANNOUNCEMENT = "announcement_not_delivered"
+#: Seasonal Awareness: a holiday claim the break was not given (no
+#: moment.seasonal), a countdown that contradicts it, or the listener's
+#: plans presumed (seasonal_context.claim_problem). The floor hosts.
+FAIL_SEASONAL = "seasonal_claim_unsupported"
+#: Request-aware hosting: a draft that skipped the due acknowledgment, or
+#: claimed a request -- or anything about a requester -- the station does
+#: not have (request_hosting.invented). The floor hosts instead.
+FAIL_REQUEST = "request_not_acknowledged"
+FAIL_REQUEST_CLAIM = "request_claim_invented"
 FAIL_ANNOUNCEMENT_PLACEMENT = "announcement_after_outro"
+#: Station Sign-On: a welcome-back break that said a calendar entry only
+#: after introducing the next song (sign_on_calendar_failure). The floor
+#: hosts, the next song last.
+FAIL_SIGN_ON_CALENDAR_PLACEMENT = "sign_on_calendar_after_outro"
+#: The same on an ordinary break (Owner 12-05: the next song's introduction
+#: is the last thing said on every break that has one).
+FAIL_CALENDAR_PLACEMENT = "calendar_after_outro"
 FAIL_MUSIC_CLAIM = "unsupported_music_claim"
 FAILURES = FAILURES + (FAIL_CALENDAR, FAIL_MUSIC_CLAIM, FAIL_ANNOUNCEMENT,
-                       FAIL_ANNOUNCEMENT_PLACEMENT)
+                       FAIL_ANNOUNCEMENT_PLACEMENT,
+                       FAIL_SIGN_ON_CALENDAR_PLACEMENT,
+                       FAIL_CALENDAR_PLACEMENT)
 
 _P2_DAYWORDS = (r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
                 r"morning|afternoon|evening|night|tonight|today")
@@ -3029,13 +4399,24 @@ def _p2_prompted(context: dict[str, Any] | None) -> tuple[list[str], list[str]]:
         a, _, t = str(ctx.get(key) or "").partition(" - ")
         names += [a, t]
     other = [str(ctx.get(k) or "")
-             for k in ("station_time", "current_weather", "station_name")]
+             for k in ("station_time", "current_weather", "current_weather_now",
+                       "weather_outlook", "station_name")]
     ev = ctx.get("calendar_event")
     if isinstance(ev, dict):
         other += [str(ev.get(k) or "") for k in ("title", "start_time", "lead")]
     ann = ctx.get("announcement_required")
     if isinstance(ann, dict) and ann.get("message"):
         other.append(str(ann["message"]))
+    sz = ctx.get("seasonal_moment")
+    if isinstance(sz, dict):
+        other += [str(sz.get(k) or "") for k in ("occasion", "note")]
+    rq = ctx.get("request_ack")
+    if isinstance(rq, dict) and rq.get("what"):
+        other.append(str(rq["what"]))
+        names += [str(w) for w in rq.get("words") or ()]
+    so = ctx.get("sign_on")
+    if isinstance(so, dict) and so.get("line"):
+        other += [str(so.get(k) or "") for k in ("line", "greeting", "weekday")]
     keep = lambda xs: [x.strip() for x in xs if len(x.strip()) >= 2]  # noqa: E731
     return keep(names), keep(other)
 
@@ -3380,6 +4761,8 @@ def _p2_generation(body: dict[str, Any], wall_ms: int) -> dict[str, Any]:
 
 
 def classify_failure(exc: BaseException) -> str:
+    if isinstance(exc, TruncatedGeneration):
+        return FAIL_TRUNCATED
     if isinstance(exc, (TimeoutError, socket.timeout)):
         return FAIL_TIMEOUT
     if "timed out" in str(exc).lower() or "timeout" in str(exc).lower():
@@ -3488,15 +4871,23 @@ def announcement_failure(text: str, packet: dict[str, Any]
     only after it has introduced the next song -- the mechanical
     "...up next, X. And the library closes at nine." shape. None when it is fine."""
     import announce_copy
-    msg = str((packet.get("announcement") or {}).get("message") or "")
+    ann = packet.get("announcement") or {}
+    msg = str(ann.get("message") or "")
     if not msg:
         return None
-    problem = announce_copy.delivery_problem(msg, text)
-    if problem:
-        return FAIL_ANNOUNCEMENT, problem
+    if ann.get("verbatim"):
+        # exact words: the payload word for word, as its own sentence
+        problem = announce_copy.verbatim_problem(msg, text)
+        if problem:
+            return FAIL_ANNOUNCEMENT, problem
+        span = announce_copy.verbatim_span(msg, text)
+    else:
+        problem = announce_copy.delivery_problem(msg, text)
+        if problem:
+            return FAIL_ANNOUNCEMENT, problem
+        span = announce_copy.message_span(msg, text)
     nxt = next((m for m in packet.get("music") or []
                 if m.get("role") == "next"), None)
-    span = announce_copy.message_span(msg, text)
     if nxt and span:
         low = (text or "").lower()
         lasts = [low.rfind(str(x).lower()) for x in (nxt.get("artist"),
@@ -3507,6 +4898,116 @@ def announcement_failure(text: str, packet: dict[str, Any]
         # message ends; named only before it, the message is a tag-on
         if lasts and max(lasts) < span[1]:
             return FAIL_ANNOUNCEMENT_PLACEMENT, "message_after_next_song"
+    return None
+
+
+#: Where a sentence ends and another begins (calendar_placement_failure).
+_PLACEMENT_SENTENCE_END_RE = re.compile(r"[.!?\u2026][\"'\u201d\u2019)]*\s+(?=\S)")
+
+
+def calendar_placement_failure(text: str, packet: dict[str, Any]
+                               ) -> tuple[str, str] | None:
+    """(failure, detail) when a break says a calendar entry only after it
+    has introduced the next song -- the same shape announcement_failure
+    refuses for a riding message. None when it is fine, when there is no
+    calendar or no next song, or when the entry is not owed.
+
+    A welcome back (Station Sign-On: the calendar marked
+    `before_next_song`) is held to the letter, as it has been since 12-04:
+    no entry -- the lead or one named after it -- after the last naming of
+    the next song. Every other break that owes its entry (Owner 12-05) is
+    held to the sentence: the introduction is the last thing said, so an
+    entry in a LATER sentence than the one that last names the next song
+    ("...here's Tin Lantern. And Book club is at 3.") is the tag-on that
+    is refused; an entry woven into that same closing line ("one more
+    from Ada Venn, then Book club takes you") keeps the introduction last
+    and airs, as it always has.
+
+    Judged on the DJ's own words: a riding announcement read word for word
+    is blanked first, so neither a title nor a song name inside it
+    counts."""
+    cal = packet.get("calendar") or {}
+    welcome = bool(cal.get("before_next_song"))
+    if not cal.get("title") or not (
+            welcome or "calendar" in (packet.get("required") or [])):
+        return None
+    nxt = next((m for m in packet.get("music") or []
+                if m.get("role") == "next"), None)
+    if not nxt:
+        return None
+    import required_hosting
+    low = required_hosting.own_words(
+        text, (packet.get("announcement") or {}).get("message")).lower()
+    lasts = [low.rfind(str(x).lower()) + len(str(x))
+             for x in (nxt.get("artist"), nxt.get("title"))
+             if x and len(_norm(x)) >= ANCHOR_NAME_MIN
+             and low.rfind(str(x).lower()) >= 0]
+    if not lasts:
+        return None
+    limit = max(lasts)
+    if not welcome:
+        # the end of the sentence that last names the next song
+        closed = _PLACEMENT_SENTENCE_END_RE.search(low, limit)
+        if closed is None:
+            return None                    # that sentence is the last one
+        limit = closed.end()
+    titles = [cal.get("title")] + [a.get("title") for a in cal.get("also") or ()
+                                   if isinstance(a, dict)]
+    for t in titles:
+        t = str(t or "").rstrip("\u2026").strip()
+        if len(_norm(t)) < ANCHOR_NAME_MIN:
+            continue
+        at = low.rfind(t.lower())
+        if at >= 0 and at >= limit:
+            return ((FAIL_SIGN_ON_CALENDAR_PLACEMENT if welcome
+                     else FAIL_CALENDAR_PLACEMENT),
+                    "calendar_after_next_song")
+    return None
+
+
+#: The welcome-back name this check was introduced under.
+sign_on_calendar_failure = calendar_placement_failure
+
+
+def seasonal_failure(text: str, packet: dict[str, Any]) -> tuple[str, str] | None:
+    """(failure, detail) for a seasonal claim the packet does not ground,
+    else None. Every supplied string (songs, albums, facts, the calendar
+    entry, the station) is masked first: "Last Christmas" is a title."""
+    import seasonal_context
+    sz = (packet.get("moment") or {}).get("seasonal")
+    problem = seasonal_context.claim_problem(text, sz if isinstance(sz, dict) else None,
+                                             _supplied_strings(packet))
+    return (FAIL_SEASONAL, problem) if problem else None
+def request_failure(text: str, packet: dict[str, Any],
+                    context: dict[str, Any] | None = None) -> tuple[str, str] | None:
+    """(failure, detail) when an accepted draft claims a request the break
+    does not carry, invents something about the requester, or leaves out
+    the request this break owes. None when it is fine. With no request in
+    the packet, the only rule is: nobody asked for this song."""
+    import request_hosting
+    rec = None
+    if packet.get("request"):
+        rec = (context or {}).get("request_ack") if isinstance(
+            (context or {}).get("request_ack"), dict) else None
+        rec = rec or {"what": packet["request"].get("what"),
+                      "words": request_hosting.words_from_what(
+                          packet["request"].get("what")),
+                      "origin_kind": ("scheduled_request" if packet["request"].get("scheduled")
+                                      else "listener_request")}
+    # every string the packet grounds -- songs, albums, fact sentences, the
+    # station's name -- is masked first: "Total Request Live" in a supplied
+    # fact is no request claim, and the station is never a requester
+    supplied = _supplied_strings(packet)
+    # the DJ's own words: a riding announcement read word for word is the
+    # operator's -- its "asked for" neither claims nor pays a request
+    import required_hosting
+    text = required_hosting.own_words(
+        text, (packet.get("announcement") or {}).get("message"))
+    claim = request_hosting.invented(text, rec, supplied)
+    if claim:
+        return FAIL_REQUEST_CLAIM, claim
+    if rec is not None and not request_hosting.spoken(text, rec):
+        return FAIL_REQUEST, "not_said"
     return None
 
 
@@ -3531,12 +5032,71 @@ def validate(result: dict[str, Any], packet: dict[str, Any], *,
     OBSERVATION ONLY. Nothing computed here can change an outcome: the
     verdict is already decided when this runs, and a telemetry fault is
     swallowed.
+
+    The ONE input change, made before `_validate` runs and not part of the
+    telemetry above: a CITATION THE COPY NEVER SPOKE (`citation_unsaid`)
+    is removed from `fact_ids`, so `_validate` judges the draft exactly as
+    the same words with no citation -- every claim, span, clock, weather
+    and hosting rule, on the reduced ids. Like a reading filed as a fact
+    (`moment_refs`), an id that put nothing on the air is not a citation.
+    Recorded as `citation_dropped` whatever the verdict.
     """
+    # A sentence in another language is dropped, the rest
+    # judged as the break -- before the citation check, so a fact only that
+    # sentence stated is no longer cited
+    switched: list[str] = []
+    raw = result.get("text") if isinstance(result, dict) else None
+    if isinstance(raw, str) and raw.strip():
+        fixed, switched = language_repair(raw, packet)
+        if switched and fixed == raw:
+            out = _silence(FAIL_OFF_LANGUAGE, attempted=result.get("action"),
+                           draft=raw, detail="every sentence")
+            out["language_repaired"] = [s[:200] for s in switched[:3]]
+            return out
+        if switched:
+            result = {**result, "text": fixed}
+    # A countdown tied to an event the packet did not time with that number
+    # is dropped the same way, before the citation check
+    countdowns: list[str] = []
+    raw = result.get("text") if isinstance(result, dict) else None
+    if isinstance(raw, str) and raw.strip():
+        fixed, countdowns = countdown_repair(raw, packet)
+        if countdowns and fixed == raw:
+            out = _silence(FAIL_UNSUPPLIED_COUNTDOWN,
+                           attempted=result.get("action"), draft=raw,
+                           detail="every sentence")
+            out["countdown_repaired"] = [s[:200] for s in countdowns[:3]]
+            if switched:
+                out["language_repaired"] = [s[:200] for s in switched[:3]]
+            return out
+        if countdowns:
+            result = {**result, "text": fixed}
+    dropped = unsaid_citations(result, packet, clean_fn)
+    if dropped:
+        result = {**result, "fact_ids": [
+            i for i in (result.get("fact_ids") or [])
+            if str(i).strip() not in dropped]}
     out = _validate(result, packet, clean_fn=clean_fn, guard_fn=guard_fn,
                     spoken_fn=spoken_fn, warn_fn=warn_fn,
                     shortfall_fn=shortfall_fn)
     if out.get("action") != SAY_NOTHING and packet.get("announcement"):
         failed = announcement_failure(out.get("text") or "", packet)
+        if failed:
+            out = _silence(failed[0], attempted=out.get("action"),
+                           draft=out.get("text"), detail=failed[1])
+    for check in (seasonal_failure, request_failure,
+                  calendar_placement_failure):
+        if out.get("action") == SAY_NOTHING:
+            break
+        failed = check(out.get("text") or "", packet)
+        if failed and failed[0] == FAIL_REQUEST \
+                and "request_ack" in (out.get("shortfall") or ()):
+            # ED-004: the renderer's hosting test already found the request
+            # unsaid and found it COMPLETABLE (required_hosting): the draft
+            # is kept and the station adds the acknowledgment in its own
+            # words. An INVENTED requester (FAIL_REQUEST_CLAIM) is still
+            # refused here, and with no hosting test asked nothing changes.
+            failed = None
         if failed:
             out = _silence(failed[0], attempted=out.get("action"),
                            draft=out.get("text"), detail=failed[1])
@@ -3566,6 +5126,12 @@ def validate(result: dict[str, Any], packet: dict[str, Any], *,
     refs = moment_refs(result, packet)
     if refs:
         out["moment_refs"] = _bounded_ids(refs)
+    if dropped:
+        out["citation_dropped"] = _bounded_ids(dropped)
+    if switched:
+        out["language_repaired"] = [s[:200] for s in switched[:3]]
+    if countdowns:
+        out["countdown_repaired"] = [s[:200] for s in countdowns[:3]]
     return out
 
 
@@ -3617,6 +5183,9 @@ def _validate(result: dict[str, Any], packet: dict[str, Any], *,
         text = ""
     if not text:
         return _silence(FAIL_EMPTY, attempted=action)
+    # A thought that never finished never airs, whatever else it got right.
+    if unfinished_draft(text):
+        return _silence(FAIL_UNFINISHED, attempted=action, draft=text)
     # A SUPPLIED FACT THE WRITER SAID BUT FORGOT TO CITE. A line like
     # "Wren Hollis is coming up with Quarry Light, a 2025 release" would
     # die as `ungrounded_claim year:2025` -- the recent-release fact
@@ -3654,7 +5223,8 @@ def _validate(result: dict[str, Any], packet: dict[str, Any], *,
     span = elapsed_span_problem(text, packet, ids)
     if span:
         return _silence(FAIL_CLAIM, attempted=action, claim=span, draft=text)
-    trend = weather_trend_claim(text, packet)
+    trend = weather_trend_claim(text, packet) or weather_forecast_problem(
+        text, packet)
     if trend:
         return _silence(FAIL_WEATHER_TREND, attempted=action, claim=trend,
                         draft=text)
@@ -3662,6 +5232,15 @@ def _validate(result: dict[str, Any], packet: dict[str, Any], *,
     if clock:
         return _silence(FAIL_UNSUPPLIED_CLOCK, attempted=action, draft=text,
                         clock=clock)
+    # backstop: validate() repairs first, so only a direct caller sees this
+    countdown = unsupplied_countdown(text, packet)
+    if countdown:
+        return _silence(FAIL_UNSUPPLIED_COUNTDOWN, attempted=action,
+                        draft=text, claim=countdown)
+    repeat = repeated_recent_phrasing(text, packet)
+    if repeat:
+        return _silence(FAIL_REPEATED, attempted=action, draft=text,
+                        phrase=repeat)
     low = _norm(text)
     music = packet.get("music") or []
     # EVERY cited fact is judged, whatever kind this answer was filed
@@ -3864,7 +5443,8 @@ P2_RETRY_REASONS = frozenset({
     FAIL_FACT_VALUE, FAIL_FACT_RELATION, FAIL_FACT_REF, FAIL_METADATA,
     FAIL_UNSUPPLIED_CLOCK, FAIL_EMPTY, FAIL_TRUNCATED, FAIL_STAGE,
     FAIL_CALENDAR, FAIL_MUSIC_CLAIM, FAIL_SPECIFICS, FAIL_ANNOUNCEMENT,
-    FAIL_ANNOUNCEMENT_PLACEMENT, FAIL_HOSTING_SHORTFALL, FAIL_WEATHER_TREND})
+    FAIL_ANNOUNCEMENT_PLACEMENT, FAIL_HOSTING_SHORTFALL, FAIL_WEATHER_TREND,
+    FAIL_UNSUPPLIED_COUNTDOWN})
 #: Calendar on the P2 path. When a break owes the listener's calendar entry, P2
 #: does not write it at all: no generation, no retry. Free text hands the
 #: listener's entry to the audience or the host in ever-new phrasings

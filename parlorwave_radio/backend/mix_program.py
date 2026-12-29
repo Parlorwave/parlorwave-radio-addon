@@ -46,13 +46,16 @@ REQUESTS BELONG TO A SPEAKER AND A SESSION. A request is stored on the
 program of the queue it was asked on and carries the listening session it
 was asked in. It is delivered only there: a request from an ended session
 is dropped, never played into the next one; one not in the queue within
-REQUEST_TTL is dropped; one already in Music Assistant's queue is never
-pulled back out (nothing is ever removed), it is only no longer tracked.
+REQUEST_TTL is dropped; one already in Music Assistant's queue is not
+pulled back out when it expires, it is only no longer tracked. Only the
+listener taking it back removes it (mix_api._remove_request: its own queue
+entry, while Music Assistant has not loaded it).
 """
 
 from __future__ import annotations
 
 import hashlib
+import random
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable
@@ -84,6 +87,32 @@ SHARES = {LIGHT: 1 / 6, NORMAL: 1 / 4, HEAVY: 2 / 5}
 
 DEFAULT_TTL = MD.DEFAULT_TTL
 MAX_TTL = MD.MAX_TTL
+
+
+def rest_of_end(word: str, now: datetime, zone: Any = None) -> datetime:
+    """When "for the rest of the <word>" ends, said at `now` (Owner 12-07:
+    the rest of the day ends at the next LOCAL midnight, never after a fixed
+    12 hours). `zone` is the station's named zone when known, so a
+    daylight-saving night still ends at midnight; else `now`'s own offset.
+      day / evening / night  the next midnight (said between midnight and
+                             5 AM, "the rest of the night" ends at 5 AM)
+      afternoon              5 PM, or midnight when said after 5 PM
+    """
+    local = now.astimezone(zone) if zone is not None else now
+    tz = local.tzinfo
+    today = local.date()
+
+    def at(d, h):
+        naive = datetime(d.year, d.month, d.day, h)
+        if zone is not None:
+            return naive.replace(tzinfo=zone)
+        return naive.replace(tzinfo=tz)
+    midnight = at(today + timedelta(days=1), 0)
+    if word == "night" and local.hour < 5:
+        return at(today, 5)
+    if word == "afternoon" and local.hour < 17:
+        return at(today, 17)
+    return midnight
 SESSION_IDLE_END = MD.SESSION_IDLE_END
 #: A one-shot request not yet in the queue this long after it was asked is
 #: stale ("play Jeremy next" is about now, not about this evening).
@@ -95,7 +124,19 @@ FOCUS_TTL = timedelta(minutes=30)
 CLARIFY_TTL = timedelta(minutes=5)
 
 WAITING, INSERTING, INSERTED = "waiting", "inserting", "inserted"
+#: Who a one-shot request came from (Alpha 6, OD-A6-05): a person asking
+#: now, the household's Programming Calendar, or the DJ's own editorial pick
+#: (Holiday Surprises). Typed from the start so request-aware hosting never
+#: attributes a scheduled or editorial song to a listener's request.
+LISTENER_REQUEST, SCHEDULED_REQUEST, DJ_EDITORIAL_SURPRISE = (
+    "listener_request", "scheduled_request", "dj_editorial_surprise")
+ORIGINS = (LISTENER_REQUEST, SCHEDULED_REQUEST, DJ_EDITORIAL_SURPRISE)
 REQ_SONG, REQ_ARTIST, REQ_CATEGORY = "song", "artist", "category"
+
+
+def _ack(raw: Any) -> dict[str, Any] | None:
+    import request_hosting
+    return request_hosting.clean_ack(raw)
 
 
 def _iso(dt: datetime) -> str:
@@ -111,6 +152,8 @@ def _at(s: str | None) -> datetime | None:
 
 def clock(iso: str) -> str:
     t = datetime.fromisoformat(iso)
+    if (t.hour, t.minute) == (0, 0):
+        return "midnight"                 # "for the rest of the day" ends there
     return f"{t.hour % 12 or 12}:{t.minute:02d} {'AM' if t.hour < 12 else 'PM'}"
 
 
@@ -132,6 +175,11 @@ class Pref:
     #: how many songs it has put in ever (the window above stops at
     #: REPEAT_WINDOW; a share's variation must not stop with it)
     count: int = 0
+    #: the on-air acknowledgment of this request (request_hosting):
+    #: {"state": "due"} from the moment it was accepted, {"state": "aired",
+    #: ...} once a break that said it completed; None for a preference that
+    #: is not a new request (a legacy entry, an avoid)
+    ack: dict[str, Any] | None = None
 
     @property
     def key(self) -> str:
@@ -151,7 +199,7 @@ class Pref:
                 "created_at": self.created_at, "expires_at": self.expires_at,
                 "origin_text": self.origin_text[:200],
                 "inserted": [dict(i) for i in self.inserted][-MD.REPEAT_WINDOW:],
-                "count": self.count}
+                "count": self.count, **({"ack": dict(self.ack)} if self.ack else {})}
 
     @staticmethod
     def from_dict(d: dict[str, Any]) -> "Pref":
@@ -190,7 +238,8 @@ class Pref:
                     level=level if mode == SHARE else None,
                     created_at=d["created_at"], expires_at=d["expires_at"],
                     origin_text=str(d.get("origin_text") or "")[:200],
-                    inserted=tuple(dict(i) for i in ins[-MD.REPEAT_WINDOW:]), count=count)
+                    inserted=tuple(dict(i) for i in ins[-MD.REPEAT_WINDOW:]), count=count,
+                    ack=_ack(d.get("ack")) if mode != AVOID else None)
 
 
 def share_of(p: Pref) -> float:
@@ -250,9 +299,16 @@ class Request:
     prior_qids: tuple[str, ...] = ()
     why_waiting: str | None = None
     origin_text: str = ""
+    #: the on-air acknowledgment (request_hosting), as on Pref
+    ack: dict[str, Any] | None = None
+    #: ORIGINS; written only when not a listener's (old files round-trip)
+    origin_kind: str = LISTENER_REQUEST
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "kind": self.kind, "uri": self.uri,
+        return {**({"ack": dict(self.ack)} if self.ack else {}),
+                **({"origin_kind": self.origin_kind}
+                   if self.origin_kind != LISTENER_REQUEST else {}),
+                "id": self.id, "kind": self.kind, "uri": self.uri,
                 "title": self.title, "artist": self.artist,
                 "created_at": self.created_at, "expires_at": self.expires_at,
                 "session_id": self.session_id, "subject": self.subject,
@@ -289,7 +345,10 @@ class Request:
                        attempt_at=d.get("attempt_at"), attempts=attempts,
                        prior_qids=tuple(str(q) for q in (d.get("prior_qids") or []) if q),
                        why_waiting=d.get("why_waiting"),
-                       origin_text=str(d.get("origin_text") or "")[:200])
+                       origin_text=str(d.get("origin_text") or "")[:200],
+                       ack=_ack(d.get("ack")),
+                       origin_kind=(d.get("origin_kind") if d.get("origin_kind") in ORIGINS
+                                    else LISTENER_REQUEST))
 
 
 # --- the program -----------------------------------------------------------------
@@ -391,9 +450,15 @@ class Program:
         seq = d.get("seq") if isinstance(d.get("seq"), int) else 0
         focus = d.get("focus") if isinstance(d.get("focus"), dict) else None
         clar = d.get("clarify") if isinstance(d.get("clarify"), dict) else None
+        # MAX_REQUESTS bounds the LISTENER's own requests; a scheduled or
+        # editorial one (another owner, ORIGINS) is never counted against
+        # them, so it is never the one cut off on read (bounded on its own)
+        mine = [r for r in reqs if r.origin_kind == LISTENER_REQUEST][:MAX_REQUESTS]
+        other = [r for r in reqs if r.origin_kind != LISTENER_REQUEST][:MAX_REQUESTS]
+        reqs = [r for r in reqs if any(r is x for x in mine + other)]
         return Program(queue_id=d["queue_id"], session_id=d.get("session_id"),
                        prefs=tuple(prefs[:MAX_ADDS + MAX_AVOIDS]),
-                       requests=tuple(reqs[:MAX_REQUESTS]),
+                       requests=tuple(reqs),
                        focus=focus, clarify=clar, seq=seq)
 
 
@@ -592,30 +657,69 @@ def ranked(prog: Program, played: list[dict[str, Any]], upcoming: dict[str, Any]
     return [p for _k, p in ranked]
 
 
+def pick_seed(p: Pref) -> int:
+    """The seed of a preference's next pick. Deterministic, so a restart
+    picks what it would have picked -- and keyed on WHEN the preference was
+    made as well as its id: ids restart at p1 whenever an emptied program
+    is dropped, so an id alone gave every separately started mix of the
+    same pool the same pick order (A51-MR, 11-27)."""
+    return _h(p.id, p.created_at, p.count)
+
+
+def relaxes(p: Pref, entries: list[dict[str, Any]]) -> bool:
+    """May this preference repeat its oldest songs when the windows have
+    used its pool up (mix_directive.relaxed_pick)? Only when the listener
+    was NOT told the songs would run out (mix_conversation's own rules):
+      * "all X" from fewer than POOL_MIN_ONLY songs or POOL_MIN_ONLY_ARTISTS
+        artists was told "once they've all played, your own music fills
+        in" -- never relaxed;
+      * otherwise a theme (never warned) or a pool of at least SMALL_POOL
+        (_small_note warns below it)."""
+    if p.only:
+        artists = {str(e.get("artist") or "").lower() for e in entries}
+        if len(entries) < MD.POOL_MIN_ONLY or len(artists) < MD.POOL_MIN_ONLY_ARTISTS:
+            return False
+    return p.subject.get("kind") == "theme" or len(entries) >= SMALL_POOL
+
+
 def pick(entries: list[dict[str, Any]], p: Pref, *, recent_uris: Iterable[str] = (),
-         avoid_artists: Iterable[str] = (), exclude: Iterable[str] = ()
-         ) -> dict[str, Any] | None:
+         avoid_artists: Iterable[str] = (), exclude: Iterable[str] = (),
+         last_heard: dict[str, str] | None = None,
+         allow_relax: bool = True) -> dict[str, Any] | None:
     """One song for a preference: mix_directive.pick's rules (no repeat
     inside the window, nothing recently played, another artist than the
-    ones just heard when there is one), deterministic per preference."""
+    ones just heard when there is one, and with `last_heard` the songs
+    heard least recently first), deterministic per preference. A pool the
+    listener was not warned is small repeats its oldest rather than giving
+    the slot up (relaxes) -- unless `allow_relax` is False (the executor's
+    strict pass: another due preference with fresh songs goes first)."""
     banned = {u for u in exclude if u}
+    relax = allow_relax and relaxes(p, entries)
     entries = [e for e in entries if e.get("uri") not in banned]
     return MD.pick(entries, p, recent_uris=recent_uris, avoid_artists=avoid_artists,
-                   seed=_h(p.id, p.count))
+                   seed=pick_seed(p), last_heard=last_heard, relax=relax)
 
 
 def pick_any(entries: list[dict[str, Any]], *, recent_uris: Iterable[str] = (),
-             avoid_artists: Iterable[str] = (), salt: str = "") -> dict[str, Any] | None:
+             avoid_artists: Iterable[str] = (), salt: str = "",
+             last_heard: dict[str, str] | None = None,
+             exclude: Iterable[str] = ()) -> dict[str, Any] | None:
     """One song for a one-shot "any X song": nothing recently played,
-    another artist when there is one, deterministic for a salt."""
+    another artist when there is one, with `last_heard` the songs heard
+    least recently first (mix_directive.rotation_choice), deterministic for
+    a salt. `exclude`: songs never to pick (the listener disliked them)."""
     banned = {u for u in recent_uris if u}
-    fresh = [e for e in entries if e.get("uri") not in banned] or []
+    gone = {u for u in exclude if u}
+    fresh = [e for e in entries if e.get("uri") not in banned and e.get("uri") not in gone] or []
     if not fresh:
         return None
     avoid = {str(a or "").lower() for a in avoid_artists if a}
     pref = [e for e in fresh if str(e.get("artist") or "").lower() not in avoid]
     choices = sorted(pref or fresh, key=lambda e: str(e.get("uri")))
-    return choices[_h("any", salt, len(choices)) % len(choices)]
+    n = _h("any", salt, len(choices))
+    if MD.heard_any(choices, last_heard):
+        return MD.rotation_choice(choices, random.Random(n), last_heard)
+    return choices[n % len(choices)]
 
 
 # --- how a preference is said ---------------------------------------------------------------

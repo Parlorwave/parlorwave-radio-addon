@@ -195,6 +195,30 @@ def _require(cond: bool, msg: str) -> None:
         raise ContextError(msg)
 
 
+#: The weather object's whole vocabulary. The Alpha 5 six (condition,
+#: temperature, observed_at, forecast_high, forecast_low, hourly) plus the
+#: Weather Intelligence V1 forecast contract. Still CLOSED at this level: an
+#: older backend answering 422 "unknown weather fields" is exactly what lets
+#: a newer integration fall back to the six-key shape (context_publisher).
+WEATHER_FIELDS = frozenset({
+    "temperature", "forecast_low", "forecast_high", "condition",
+    "observed_at", "hourly", "temperature_unit", "forecast_fetched_at",
+    "daily", "twice_daily"})
+MAX_DAILY_ROWS = 4          # Home Assistant integrations publish up to 3 used
+MAX_TWICE_DAILY_ROWS = 6
+
+
+def _forecast_prob(row: dict[str, Any], entry: dict[str, Any],
+                   where: str) -> None:
+    prob = row.get("precipitation_probability")
+    if prob is None:
+        return
+    _require(isinstance(prob, (int, float)) and not isinstance(prob, bool)
+             and 0 <= float(prob) <= 100,
+             f"{where} precipitation_probability must be 0..100")
+    entry["precipitation_probability"] = int(round(float(prob)))
+
+
 def validate_snapshot(payload: Any) -> dict[str, Any]:
     """Strictly validate an inbound snapshot. Returns the sanitized copy.
 
@@ -252,13 +276,71 @@ def validate_snapshot(payload: Any) -> dict[str, Any]:
                     _require(isinstance(cond, str) and len(cond) <= 60,
                              "weather.hourly condition must be a short string")
                     entry["condition"] = cond.strip()
-                extra_h = set(row) - {"time", "temperature", "condition"}
-                _require(not extra_h, "unknown weather.hourly fields: "
-                         f"{', '.join(sorted(extra_h))}")
+                _forecast_prob(row, entry, "weather.hourly")
+                # Weather Intelligence V1: a forecast ROW's unknown fields
+                # are dropped, never fatal -- a newer integration's extra
+                # per-row attribute must not take the clock and calendar
+                # down with it. The weather OBJECT itself stays closed
+                # (below), which is what an older backend's 422 answers.
                 hrs.append(entry)
             w["hourly"] = hrs
-        extra = set(weather) - {"temperature", "forecast_low", "forecast_high",
-                                "condition", "observed_at", "hourly"}
+        unit = weather.get("temperature_unit")
+        if unit is not None:
+            _require(isinstance(unit, str) and len(unit) <= 8,
+                     "weather.temperature_unit must be a short string")
+            norm = unit.strip().upper().replace("°", "")
+            _require(norm in ("F", "C"),
+                     "weather.temperature_unit must be F or C")
+            w["temperature_unit"] = norm
+        fetched = weather.get("forecast_fetched_at")
+        if fetched is not None:
+            parsed_f = _parse_dt(fetched)
+            _require(parsed_f is not None and parsed_f.tzinfo is not None,
+                     "weather.forecast_fetched_at must be a timezone-aware "
+                     "ISO timestamp")
+            w["forecast_fetched_at"] = fetched
+        for key, cap, daytime in (("daily", MAX_DAILY_ROWS, False),
+                                  ("twice_daily", MAX_TWICE_DAILY_ROWS, True)):
+            rows = weather.get(key)
+            if rows is None:
+                continue
+            _require(isinstance(rows, list) and len(rows) <= cap,
+                     f"weather.{key} must be a list of at most {cap} entries")
+            kept = []
+            for row in rows:
+                _require(isinstance(row, dict),
+                         f"weather.{key} entries must be objects")
+                raw_t = row.get("time")
+                parsed_t = _parse_dt(raw_t)
+                _require(parsed_t is not None and (
+                    parsed_t.tzinfo is not None
+                    or (not daytime and isinstance(raw_t, str)
+                        and len(raw_t) == 10)),
+                    f"weather.{key} time must be a date or a timezone-aware "
+                    "ISO timestamp")
+                entry = {"time": raw_t}
+                if daytime:
+                    _require(isinstance(row.get("is_daytime"), bool),
+                             f"weather.{key} is_daytime must be a boolean")
+                    entry["is_daytime"] = row["is_daytime"]
+                for tkey in ("temperature", "templow"):
+                    val = row.get(tkey)
+                    if val is not None:
+                        _require(isinstance(val, (int, float))
+                                 and not isinstance(val, bool)
+                                 and -100 <= float(val) <= 150,
+                                 f"weather.{key} {tkey} must be a plausible "
+                                 "number")
+                        entry[tkey] = float(val)
+                cond = row.get("condition")
+                if cond is not None:
+                    _require(isinstance(cond, str) and len(cond) <= 60,
+                             f"weather.{key} condition must be a short string")
+                    entry["condition"] = cond.strip()
+                _forecast_prob(row, entry, f"weather.{key}")
+                kept.append(entry)
+            w[key] = kept
+        extra = set(weather) - WEATHER_FIELDS
         _require(not extra, f"unknown weather fields: {', '.join(sorted(extra))}")
         clean["weather"] = w
 
@@ -344,8 +426,16 @@ def validate_snapshot(payload: Any) -> dict[str, Any]:
                          f"clock.{key} must be a timezone-aware ISO "
                          "timestamp")
                 ck[key] = value
+        country = clock.get("country")
+        if country is not None:
+            # Home Assistant's own configured country (ISO 3166-1 alpha-2):
+            # the only evidence Seasonal Awareness accepts for a country's
+            # civic holidays (OD-A6-04) -- never inferred from the timezone
+            _require(isinstance(country, str) and re.fullmatch(r"[A-Z]{2}", country) is not None,
+                     "clock.country must be a two-letter country code")
+            ck["country"] = country
         extra = set(clock) - {"local_iso", "timezone", "sun_up",
-                              "next_rising", "next_setting"}
+                              "next_rising", "next_setting", "country"}
         _require(not extra, f"unknown clock fields: {', '.join(sorted(extra))}")
         clean["clock"] = ck
 
@@ -381,7 +471,7 @@ SNAPSHOT_REFRESH_MIN = 30.0
 #: The stamps a publish regenerates whether or not the facts changed.
 #: clock.local_iso is NOT one of them -- see _clock_moved.
 _VOLATILE = (("captured_at",), ("weather", "observed_at"),
-             ("calendar", "fetched_at"))
+             ("weather", "forecast_fetched_at"), ("calendar", "fetched_at"))
 
 #: A republished station clock that differs from "the stored clock plus
 #: the service time since it was stored" by at least this much has MOVED.
@@ -958,6 +1048,83 @@ def calendar_packet(dj_settings: dict[str, Any] | None,
         return None, None
 
 
+def calendar_today(dj_settings: dict[str, Any] | None,
+                   now: datetime | None = None,
+                   snapshot: dict[str, Any] | None = None,
+                   state: dict[str, Any] | None = None,
+                   exclude: Any = (),
+                   again: bool = False) -> list[dict[str, Any]]:
+    """The listener's REMAINING entries for today, soonest first, for a
+    welcome-back break (station_sign_on): every timed entry still to start
+    on the station's date, then each all-day entry for today that has never
+    been mentioned (one mention, ever, as in calendar_packet) -- or, with
+    `again` (a NEW welcome session, Owner 12-04), each all-day entry for
+    today whether or not it was mentioned earlier. Each is the same bounded
+    record calendar_packet builds, with its suppression key in `_key`;
+    `exclude` holds event ids already said (in this welcome session).
+    Nothing is marked here.
+
+    The same gates as calendar_packet: calendar content on, a fresh
+    snapshot, a known station date. [] otherwise. Never raises."""
+    try:
+        now_dt = now or service_clock.legacy_now()
+        if not ((dj_settings or {}).get("content") or {}).get("calendar"):
+            return []
+        snap = snapshot if snapshot is not None else load_snapshot()
+        if not snap:
+            return []
+        cal_snap = snap.get("calendar") or {}
+        age = _age_minutes(cal_snap.get("fetched_at")
+                           or snap.get("captured_at"), now_dt)
+        if age is None or age > CAL_MAX_AGE_MIN:
+            return []
+        local_now = station_now(now_dt, snap)
+        if local_now is None:
+            return []                    # no listener's date to call "today"
+        st = state if state is not None else _load_state()
+        cal_state = st.get("calendar") or {}
+        skip = {str(x) for x in (exclude or ())}
+        found: list[tuple[tuple[int, float], dict[str, Any]]] = []
+        for ev in (cal_snap.get("events") or [])[:CAL_MAX_EVENTS]:
+            raw_start = ev.get("start")
+            start = _parse_dt(raw_start)
+            if start is None or not ev.get("summary") or event_id(ev) in skip:
+                continue
+            rec = cal_state.get(_event_key(ev)) or {}
+            if ":" not in str(raw_start):
+                if start.date() != local_now.date() or (rec and not again):
+                    continue
+                found.append(((1, 0.0), {
+                    "id": event_id(ev), "title": _clip_title(ev["summary"]),
+                    "start_time": None, "minutes_until": None,
+                    "timing_band": CAL_BAND_ALLDAY, "all_day": True,
+                    "lead": "today", "first_mention": not rec,
+                    "_key": _event_key(ev)}))
+                continue
+            lead = _age_minutes(raw_start, now_dt)
+            if lead is None or -lead <= 0:
+                continue                 # started or past
+            wall = (start.astimezone(local_now.tzinfo)
+                    if start.tzinfo is not None and local_now.tzinfo is not None
+                    else start)
+            if wall.date() != local_now.date():
+                continue                 # not today
+            minutes_until = -lead
+            found.append(((0, minutes_until), {
+                "id": event_id(ev), "title": _clip_title(ev["summary"]),
+                "start_time": _event_clock(start, local_now),
+                "minutes_until": int(round(minutes_until)),
+                "timing_band": band_for(minutes_until) or "today",
+                "all_day": False, "lead": _fmt_lead(minutes_until),
+                "first_mention": not rec, "_key": _event_key(ev)}))
+        found.sort(key=lambda x: x[0])
+        return [c for _, c in found]
+    except Exception:
+        logger.warning("dj calendar today failed (no welcome-back calendar)",
+                       exc_info=True)
+        return []
+
+
 def _clip_title(summary: Any) -> str:
     """The title, or its first whole words within CAL_TITLE_MAX and an
     ellipsis. Never cut mid-word: "...facilities te\u2026" is voiced "te"."""
@@ -1190,10 +1357,55 @@ def service_facts(now: datetime | None = None,
             for key in ("high_state", "overnight_low_state"):
                 if resolved.get(key):
                     out[key] = resolved[key]
+            # Weather Intelligence V1. `current_weather` above is unchanged
+            # for every existing reader. Beside it: the CURRENT reading
+            # alone (what a "{w}" frame or a Smart DJ weather line says),
+            # and the forecast model, whose opportunities service_presence
+            # chooses between against what actually aired. The model is an
+            # internal key: apply() consumes it, nothing shows it a writer.
+            now_only = weather_context.format_weather(
+                {k: resolved[k] for k in ("temperature_now", "condition",
+                                          "daylight_phase") if k in resolved})
+            if now_only:
+                out["current_weather_now"] = now_only
+            if local is not None:
+                try:
+                    import weather_outlook
+                    fetched = weather.get("forecast_fetched_at")
+                    model = weather_outlook.analyze(
+                        weather, clock, spoken_at, resolved=resolved,
+                        retrieval_age_min=(_age_minutes(fetched, now_dt)
+                                           if fetched else None))
+                    out[OUTLOOK_MODEL_KEY] = model
+                    out["weather_forecast_status"] = model.get("reason")
+                except Exception:  # noqa: BLE001 - current weather stands
+                    logger.warning("weather outlook failed (current weather "
+                                   "only)", exc_info=True)
         daylight_line = weather_context.format_daylight(resolved)
         if daylight_line:
             out["daylight_phase"] = resolved["daylight_phase"]
             out["daylight_line"] = daylight_line
+        if local is not None and at is not None:
+            # Seasonal Awareness V1: the one calendar moment the words will be
+            # HEARD in (the projected airtime -- with none, nothing seasonal),
+            # read in the station's own IANA zone (station_now's fixed offset
+            # cannot show a clock change), with Home Assistant's configured
+            # country (for civic days) and the measured day length (for season
+            # words). service_presence decides against what aired; most
+            # breaks get nothing.
+            try:
+                import seasonal_context
+                zone = _zone(clock.get("timezone"))
+                heard_at = spoken_at.astimezone(zone) if zone is not None else spoken_at
+                moment = seasonal_context.resolve(
+                    heard_at, country=clock.get("country"),
+                    daylight_hours=seasonal_context.day_length_h(clock),
+                    calendar_events=(snap.get("calendar") or {}).get("events"))
+                if moment:
+                    out[SEASONAL_KEY] = moment
+            except Exception:  # noqa: BLE001 - seasonal colour never costs a break
+                logger.warning("seasonal context failed (break continues)",
+                               exc_info=True)
         # A deterministic signature per service concept, for the
         # recent-repetition cooldown. Never shown to the writer -- the render
         # path reads it to gate repeats and to record what aired. A material
@@ -1219,8 +1431,28 @@ def service_facts(now: datetime | None = None,
 _TEMP_BUCKET = 3
 _HIGH_BUCKET = 2
 
+#: The internal forecast-model key service_facts hands service_presence.
+OUTLOOK_MODEL_KEY = "_weather_outlook"
+#: Seasonal Awareness: the candidate moment service_facts offers and
+#: service_presence keeps (eligible, uncrowded) or removes.
+SEASONAL_KEY = "seasonal_moment"
+#: The forecast keys a writer may be given (set by service_presence.apply).
+FORECAST_KEYS = ("weather_outlook", "weather_outlook_variants",
+                 "weather_outlook_tail", "weather_outlook_kind",
+                 "weather_forecast", "weather_remark", "forecast_changed",
+                 "forecast_owed")
+#: Every key that carries weather on the standing service channel: what
+#: dj.content.weather = off removes, whole.
+WEATHER_SERVICE_KEYS = ("current_weather", "current_weather_now",
+                        "high_state", "overnight_low_state",
+                        "daylight_phase", "daylight_line",
+                        "weather_forecast_status", OUTLOOK_MODEL_KEY
+                        ) + FORECAST_KEYS
+
 _SERVICE_CONCEPT_KEYS = {
-    "weather": ("current_weather", "high_state", "overnight_low_state"),
+    "weather": ("current_weather", "current_weather_now", "high_state",
+                "overnight_low_state") + FORECAST_KEYS,
+    "weather_forecast": FORECAST_KEYS,
     "daylight": ("daylight_line", "daylight_phase"),
     "station_time": ("station_time", "station_time_basis",
                      "station_time_forms"),
@@ -1466,6 +1698,64 @@ _CLOCK_HEDGE_RE = re.compile(
     r"shortly after|a little after|just past|past|before|after|until|till|"
     r"by|since)\s*$")
 _CLOCK_HEDGE_AFTER_RE = re.compile(r"^(?:\s*-?\s*ish\b|\s+or so\b)")
+#: ED-004 (Owner 2026-12-05): "just after two forty-three" is how a DJ
+#: says the time, not a defect. Beside the EXACT supplied clock these words
+#: are true for as long as the clock itself is allowed to stand (the
+#: pre-air drift bound), so there they are delivery, not a hedge. They stay
+#: a hedge on a supplied FORM's anchor and on any approximation word.
+_CLOCK_NATURAL_LEAD_RE = re.compile(r"\b(?:just after|just past)\s*$")
+#: What may not follow a clock said WITHOUT its meridiem: a unit that makes
+#: it a length or a count ("two forty-three long", "2:43 of it"), or the
+#: other half of the day ("two forty-three this morning" at 2:43 PM).
+_BARE_CLOCK_NOT_A_TIME_RE = re.compile(
+    r"^\s*(?:-\s*)?(?:minutes?|mins?|seconds?|secs?|hours?|long\b|in\b(?!\s+the\s+(?:morning|afternoon|evening))"
+    r"|of\b|into\b|left\b|remaining\b|degrees?|percent|%|years?|days?|tracks?|songs?)")
+_BARE_CLOCK_LENGTH_LEAD_RE = re.compile(
+    r"\b(?:runs?|running|clocks? in at|clocking in at|lasts?|lasting|all|for|at the|mark)\s*$")
+#: The other half of the day, said near a meridiem-less clock: it makes the
+#: bare clock a different time from the supplied one, so it is not counted.
+_DAYPART_AM_RE = re.compile(r"\b(?:morning|a\.?\s?m\.?)(?![a-z])")
+_DAYPART_PM_RE = re.compile(
+    r"\b(?:afternoon|evening|tonight|night|p\.?\s?m\.?)(?![a-z])")
+_BARE_CLOCK_MERIDIEM_RE = re.compile(r"^\s*[ap]\.?\s?m\.?(?![a-z])")
+_UNIT_WORDS = "one|two|three|four|five|six|seven|eight|nine"
+
+
+def _bare_clock_pattern(hour: str, minute: str | None) -> str | None:
+    """The exact supplied clock said WITHOUT its meridiem, in digits or in
+    words ("2:43", "two forty-three"). None for a top-of-hour clock: a
+    bare "three" or "3" is a number, never a time check."""
+    try:
+        h, m = int(hour), int(minute or 0)
+    except ValueError:
+        return None
+    if m == 0:
+        return None
+    # "six twenty" is not the front of "six twenty-seven", nor the back of
+    # "thirty-six twenty": the words must stand alone
+    return (r"(?:(?<![\d:.])" + str(h) + ":" + f"{m:02d}" + r"(?![\d:])|(?<![\w-])"
+            + _HOUR_WORDS[h % 12 if h != 12 else 12] + r"[\s-]+"
+            + _spelled_minute(m) + r"\b(?![\s-]+(?:" + _UNIT_WORDS + r")\b))")
+
+
+def _bare_clock_is_the_time(low: str, start: int, end: int, mer: str) -> bool:
+    """A meridiem-less clock counts only where it can be nothing but the
+    supplied time: no meridiem of its own behind it (then it is a full
+    clock, the supplied one or not on its own terms), no unit or length
+    wording around it, and no word nearby for the other half of the day."""
+    if _BARE_CLOCK_MERIDIEM_RE.match(low[end:]) \
+            or _BARE_CLOCK_NOT_A_TIME_RE.match(low[end:]) \
+            or _BARE_CLOCK_LENGTH_LEAD_RE.search(low[:start]):
+        return False
+    # "... is at 4:15": an appointment's time, not a time check -- unless
+    # it is the host placing the clock ("we're at", "right at", "here at")
+    lead = low[:start].rstrip()
+    if re.search(r"\bat$", lead) and not re.search(
+            r"(?:we[\u2019']re|we are|right|here|now|clock(?:'s| is)?) at$", lead):
+        return False
+    near = low[max(0, start - 80):end + 80]
+    wrong = _DAYPART_AM_RE if mer.upper().startswith("P") else _DAYPART_PM_RE
+    return not wrong.search(near)
 
 
 _HOUR_WORDS = ("twelve", "one", "two", "three", "four", "five", "six",
@@ -1536,15 +1826,47 @@ def clock_realizations(text: str, offered: dict[str, Any]
             pats.append((str(form), re.escape(words) + r"\s+"
                          + _clock_pattern(hour, minute, mer)))
     found: list[dict[str, Any]] = []
+
+    def _hedged(m, exact: bool) -> bool:
+        before = low[:m.start()]
+        if _CLOCK_HEDGE_AFTER_RE.match(low[m.end():]):
+            return True
+        if exact and _CLOCK_NATURAL_LEAD_RE.search(before):
+            # "just after 2:43 PM": the exact minute, said the way a host
+            # says it (ED-004) -- unless an approximation sits in front of
+            # that too ("about just after ...")
+            return bool(_CLOCK_HEDGE_RE.search(
+                _CLOCK_NATURAL_LEAD_RE.sub("", before)))
+        return bool(_CLOCK_HEDGE_RE.search(before))
+
     for form, pat in pats:
         for m in re.finditer(pat, low):
             if any(m.start() < f["end"] and f["start"] < m.end()
                    for f in found):
                 continue
-            hedged = bool(_CLOCK_HEDGE_RE.search(low[:m.start()])
-                          or _CLOCK_HEDGE_AFTER_RE.match(low[m.end():]))
             found.append({"form": form, "start": m.start(), "end": m.end(),
-                          "hedged": hedged})
+                          "hedged": _hedged(m, form == clock)})
+    # ED-004: the exact supplied clock without its meridiem ("two
+    # forty-three"). It is the supplied minute, so the ledger records the
+    # SUPPLIED form and the pre-air clock check judges it like any other.
+    bare = _bare_clock_pattern(cm.group(1), cm.group(2)) if cm else None
+    # ... and only when the text states the clock in no other way: beside a
+    # full realization a bare one changes nothing (it never counted), so no
+    # draft that paid the clock before can lose it to this rule
+    if bare and not found and not re.search(
+            _clock_pattern(cm.group(1), cm.group(2),
+                           "AM" if cm.group(3).upper() == "PM" else "PM"), low):
+        # (never beside the same hour and minute said for the OTHER half of
+        # the day: then the text's own clock is not the supplied one)
+        for m in re.finditer(bare, low):
+            if any(m.start() < f["end"] and f["start"] < m.end()
+                   for f in found):
+                continue
+            if not _bare_clock_is_the_time(low, m.start(), m.end(),
+                                           cm.group(3)):
+                continue
+            found.append({"form": clock, "start": m.start(), "end": m.end(),
+                          "hedged": _hedged(m, True), "bare": True})
     found.sort(key=lambda f: f["start"])
     return found
 
@@ -1557,9 +1879,15 @@ def spoken_clock(text: str, offered: dict[str, Any]) -> str | None:
     a required clock (required_hosting) and whether the ledger may record a
     clock as delivered (`clock_aired`). The text must state the supplied
     clock EXACTLY ONCE, unhedged. A different or fabricated clock, an
-    approximation ('close to 7:15 AM'), a daypart ('this morning'), a
-    meridiem-less 'H:MM' or a repeated time check is not a verified
-    delivery, and starts no suppression."""
+    approximation ('close to 7:15 AM'), a daypart ('this morning') or a
+    repeated time check is not a verified delivery, and starts no
+    suppression.
+
+    Since ED-004 (Owner 2026-12-05) the exact supplied hour and minute said
+    without its meridiem ("two forty-three") and "just after" on that
+    exact minute ARE the supplied clock: natural delivery of the right
+    time. A different minute, an approximation or a second time check is
+    still not."""
     try:
         found = clock_realizations(text, offered)
     except Exception:  # noqa: BLE001 - an unreadable clock is no clock
@@ -1593,7 +1921,110 @@ def _daylight_spoken(text: str, low: str, offered: dict[str, Any]) -> bool:
     return False
 
 
+# --- the FORECAST the listener heard (Weather Intelligence V1) ----------------
+# The same rule as the reading: the ledger records what the final accepted
+# text SAID, never what was offered. Each offered forecast item has its own
+# evidence -- the precipitation word next to a when/forecast word, a number
+# beside its own "high"/"low", "tomorrow" with tomorrow's figure or sky --
+# judged sentence by sentence, with a capitalised mid-sentence phrase read as
+# a title (an invented "Slow Rain Ferry", "Tomorrow Lanterns"), never as weather.
+
+_FX_WHEN = ("tonight", "overnight", "tomorrow", "later", "soon", "evening",
+            "afternoon", "morning", "forecast", "way", "coming", "expected",
+            "chance", "possible", "likely", "look", "moves", "moving",
+            "arrives", "arriving", "headed", "turning", "changing")
+_FX_CLEAR = ("out", "moves", "moving", "wrap", "wraps", "clears", "clearing",
+             "drying", "dry", "ends", "ending", "letting", "tapering", "eases",
+             "easing", "winding")
+_FX_DROP = ("around", "to", "down", "dropping", "falling", "cooling",
+            "degrees", "low", "lows")
+_FX_HIGH = ("high", "highs", "top", "topping", "tops", "up")
+_FX_LOW = ("low", "lows", "down", "dipping", "dropping", "falling",
+           "overnight", "tonight")
+
+
+def _fx_sentences(text: str) -> list[tuple[str, list[str]]]:
+    parts = re.split(r"(?<=[.!?])\s+", text or "")
+    return [(p, _words(_CLOCK_RE.sub(" ", p.lower()))) for p in parts if p.strip()]
+
+
+def _fx_near(words: list[str], value: Any, anchors: tuple[str, ...],
+             span: int = 4) -> bool:
+    if not isinstance(value, int):
+        return False
+    pos = _number_positions(words, value)
+    marks = [i for i, w in enumerate(words) if w in anchors]
+    return any(abs(p - m) <= span for p in pos for m in marks)
+
+
+def _fx_family_said(sentence: str, words: list[str], family: str) -> bool:
+    import weather_outlook
+    for w in weather_outlook.PRECIP_EVIDENCE.get(family, ()):
+        if w in words and not _in_a_title(sentence, w):
+            return True
+    return False
+
+
+def _fx_item_spoken(item: dict[str, Any], text: str) -> bool:
+    kind = item.get("kind")
+    values = item.get("values") or {}
+    for sentence, words in _fx_sentences(text):
+        if kind in ("onset", "turn"):
+            if _fx_family_said(sentence, words, str(item.get("family") or "")) \
+                    and any(w in words for w in _FX_WHEN):
+                return True
+        elif kind == "clearing":
+            if _fx_family_said(sentence, words, str(item.get("family") or "")) \
+                    and any(w in words for w in _FX_CLEAR):
+                return True
+        elif kind == "drop":
+            if _fx_near(words, values.get("target"), _FX_DROP):
+                return True
+        elif kind == "high":
+            if _fx_near(words, values.get("high"), _FX_HIGH, 3):
+                return True
+        elif kind == "low":
+            if _fx_near(words, values.get("low"), _FX_LOW):
+                return True
+        elif kind == "tomorrow":
+            if "tomorrow" not in words or _in_a_title(sentence, "tomorrow"):
+                continue
+            if _fx_near(words, values.get("high"), ("tomorrow",) + _FX_HIGH
+                        + ("around", "near"), 8):
+                return True
+            fam = item.get("family")
+            if fam and _fx_family_said(sentence, words, str(fam)):
+                return True
+    return False
+
+
+def forecast_aired_sig(text: str, offered: dict[str, Any]) -> str | None:
+    """The signature of the forecast the final text ACTUALLY said: the
+    '+'-joined signatures of the offered items it voiced, plus the full
+    outlook's marker when every item of a full outlook aired. None when
+    none aired (no forecast cooldown starts). Never raises."""
+    try:
+        fx = offered.get("weather_forecast") or {}
+        items = [i for i in (fx.get("items") or []) if isinstance(i, dict)]
+        said = [i for i in items if _fx_item_spoken(i, text or "")]
+        if not said:
+            return None
+        sigs = [str(i.get("sig")) for i in said if i.get("sig")]
+        if fx.get("full_sig") and len(said) == len(items):
+            sigs.insert(0, str(fx["full_sig"]))
+        return "+".join(sigs) or None
+    except Exception:  # noqa: BLE001
+        logger.warning("forecast airing check failed (nothing recorded)",
+                       exc_info=True)
+        return None
+
+
+def _forecast_spoken(text: str, low: str, offered: dict[str, Any]) -> bool:
+    return forecast_aired_sig(text, offered) is not None
+
+
 _SPOKEN_DETECTORS = {"weather": _weather_spoken,
+                     "weather_forecast": _forecast_spoken,
                      "station_time": _station_time_spoken,
                      "daylight": _daylight_spoken}
 
@@ -1879,8 +2310,40 @@ def weather_diagnosis(dj_settings: dict[str, Any] | None = None,
         resolved = _resolved_weather(snap, local_now)
         out["daylight"] = weather_context.format_daylight(resolved) or None
         said = weather_context.format_weather(resolved)
+        # Weather Intelligence V1 (additive): what the forecast is, how old,
+        # how far ahead it reaches, and which opportunities it offers --
+        # judged by the same weather_outlook code a break uses. Whether one
+        # of them would AIR also depends on what already aired (the ledger),
+        # which this route does not read.
+        out["temperature_unit"] = weather.get("temperature_unit")
+        for key in ("daily", "twice_daily"):
+            rows = weather.get(key)
+            out[f"{key}_count"] = len(rows) if isinstance(rows, list) else 0
+        out["forecast_fetched_at"] = weather.get("forecast_fetched_at")
+        f_age = (_age_minutes(weather.get("forecast_fetched_at"), now_dt)
+                 if weather.get("forecast_fetched_at") else None)
+        out["forecast_retrieval_age_minutes"] = (
+            round(f_age, 1) if f_age is not None else None)
+        try:
+            import weather_outlook
+            model = weather_outlook.analyze(weather, snap.get("clock") or {},
+                                            local_now, resolved=resolved,
+                                            retrieval_age_min=f_age)
+            out["forecast_sources"] = model.get("sources")
+            out["forecast_reason"] = model.get("reason")
+            out["forecast_fresh"] = bool(model.get("forecast_ok"))
+            out["provider_horizon_hours"] = model.get("horizon_hours")
+            out["forecast_opportunities"] = [
+                {"sig": c["sig"], "say": c["say"], "priority": c["priority"],
+                 "actionable": c["actionable"]}
+                for c in model.get("candidates") or []][:8]
+        except Exception:  # noqa: BLE001
+            out["forecast_reason"] = "error"
         if out["fresh"]:
             out["would_say"] = said or None
+            out["would_say_now"] = weather_context.format_weather(
+                {k: resolved[k] for k in ("temperature_now", "condition",
+                                          "daylight_phase") if k in resolved}) or None
             out["reason"] = "ok"
         else:
             out["reason"] = "stale"

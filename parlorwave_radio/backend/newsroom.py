@@ -134,6 +134,12 @@ _REASON_WORDS: dict[str, str] = {
                           "playlist or a ParlorWave station to hear the "
                           "next bulletin.",
     "bulletin_retired": "That bulletin can no longer be aired.",
+    "bulletin_not_levelled": "This bulletin's volume could not be matched "
+                             "to the music, and in this playback mode (a "
+                             "radio station or an Endless Mix) Music "
+                             "Assistant only accepts matched audio, so this "
+                             "hour was skipped. The music was not "
+                             "interrupted.",
     "boundary_item_changed": "The song that was about to end changed.",
     "playback_stalled": "Music Assistant says the speaker is playing, but "
                         "the song has not moved for over a minute (often a "

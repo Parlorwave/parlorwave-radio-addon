@@ -232,6 +232,33 @@ R_GROUP_NOT_FLOW = "target_group_not_flow_mode"
 # One radio (Owner, 2026-11-25): the radio playing on another speaker is
 # moved only by a handoff, never by a start beside it.
 R_RADIO_ELSEWHERE = "radio_playing_elsewhere"
+# A DYNAMIC queue (MA is_dynamic True: an Endless Mix, a similar dynamic
+# mix, a provider's radio station) never takes a station (Lab v0.7.0 MA
+# qualification, 2026-12-23, F1). Music Assistant turns the opening's ADD
+# into one more pool SOURCE for the mix instead of keeping the songs in
+# order (queue_loader, 2.10 and 2.11), so the append can never be proven:
+# the start sat in starting/preparing until the reaper gave up, after about
+# two minutes of silence on 2.10.15 and with the station's songs interleaved
+# into the mix on 2.11.1. Refused before any question and again under the
+# lock, writing nothing. An unreported flag (None) keeps the old behaviour.
+R_QUEUE_DYNAMIC = "target_queue_dynamic"
+# Flow Mode not confirmed yet on a queue that has JUST started playing,
+# although the player is configured for it (Lab v0.7.0 MA qualification,
+# 2026-12-23, N1). MA sets a queue's live flow flag only once a receiver
+# pulls the Flow stream, so for the first seconds after play it reads
+# False. The start re-reads it briefly (FLOW_RECHECK_*, bounded, read only)
+# and, if it is still not confirmed, says to try again in a moment instead
+# of advising a setting that is already on.
+R_FLOW_UNCONFIRMED = "target_flow_unconfirmed"
+
+#: N1: a queue counts as JUST STARTED while it is playing or buffering, its
+#: current item is under this many seconds in, and its live flow flag is
+#: not True. Only then is the flag re-read, at most FLOW_RECHECK_TRIES
+#: times, FLOW_RECHECK_S apart (a bounded wait of a few seconds; reads
+#: only, nothing is written and playback is not touched).
+FLOW_SETTLE_ELAPSED_S = 10.0
+FLOW_RECHECK_S = 1.0
+FLOW_RECHECK_TRIES = 5
 
 #: What pressing Start does on a speaker, for the Station tab: play from
 #: silence, ask the house handover question, ask before interrupting
@@ -392,6 +419,20 @@ _MESSAGES = {
     R_RADIO_ELSEWHERE: "The radio is playing on another speaker. Moving a "
                        "playing station is not available yet: stop it there "
                        "first, then start the station here.",
+    R_QUEUE_DYNAMIC: "That speaker is set to a Music Assistant mix or "
+                     "radio station (such as an Endless Mix), which picks "
+                     "its own songs, so a station cannot be added to it. "
+                     "Nothing was changed. Play a song, album or playlist "
+                     "on that speaker in Music Assistant first, then start "
+                     "the station.",
+    R_FLOW_UNCONFIRMED: "Music Assistant has only just started playing on "
+                        "that speaker and has not confirmed Flow Mode yet, "
+                        "so nothing was changed. Press Start again in a few "
+                        "seconds. If this keeps happening, "
+                        + FLOW_MODE_HOW.format(lead="check the setting",
+                                               what="this speaker",
+                                               act="make sure",
+                                               tail=" is on"),
     R_PLAYBACK_NOT_STARTED: "Music Assistant did not start playing the "
                             "station on that speaker, so the station is not "
                             "on air. Its songs were taken back out of the "
@@ -399,11 +440,65 @@ _MESSAGES = {
 }
 
 
+#: The same advice for Music Assistant 2.11 and later (Lab 2026-12-07, W1):
+#: the upgrade moves the Flow switch to the player's "Playback method",
+#: whose "Continuous stream" choice is what 2.10 called Flow Mode.
+FLOW_MODE_HOW_211 = ("{lead}, open Music Assistant's Settings, then "
+                     "Players, choose {what}, and {act} its \"Playback "
+                     "method\" {tail211}\"Continuous stream\". ParlorWave "
+                     "never changes that setting itself.")
+
+_MESSAGES_211 = {
+    R_HOUSE_NOT_FLOW: "That speaker does not use Music Assistant's "
+                      "continuous stream. A station can take over the house "
+                      "speaker only with it in this release. "
+                      + FLOW_MODE_HOW_211.format(
+                          lead="To switch it on", what="this speaker",
+                          act="set", tail211="to "),
+    R_GROUP_NOT_FLOW: "That speaker group does not use Music Assistant's "
+                      "continuous stream, or ParlorWave cannot tell yet. A "
+                      "station can start on a speaker group only with it in "
+                      "this release. "
+                      + FLOW_MODE_HOW_211.format(
+                          lead="To check it", what="the group",
+                          act="make sure", tail211="is "),
+    R_FLOW_UNCONFIRMED: "Music Assistant has only just started playing on "
+                        "that speaker and has not confirmed its continuous "
+                        "stream yet, so nothing was changed. Press Start "
+                        "again in a few seconds. If this keeps happening, "
+                        + FLOW_MODE_HOW_211.format(
+                            lead="check the setting", what="this speaker",
+                            act="make sure", tail211="is "),
+}
+
+
+def _ma_211() -> bool:
+    """Is the connected Music Assistant 2.11 or later (pre-releases too)?
+    Unknown reads as 2.10: the wording that was always given."""
+    try:
+        import ma_queue
+        import queue_compat
+        # the identity already read (sound effects, Announce Now): a refusal
+        # never waits on MA for its wording
+        raw = (getattr(ma_queue, "_MA_IDENTITY", None) or {}).get("server_version")
+        v = queue_compat.parse_ma_version(raw)
+        return bool(v and v[:2] >= (2, 11))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _message(reason: str) -> str:
+    """The listener-facing text for a refusal, worded for the connected MA."""
+    if reason in _MESSAGES_211 and _ma_211():
+        return _MESSAGES_211[reason]
+    return _MESSAGES.get(reason, reason)
+
+
 class _Refusal(Exception):
     def __init__(self, reason: str, message: str = "", **extra: Any):
         super().__init__(reason)
         self.answer = {"ok": False, "reason": reason,
-                       "message": message or _MESSAGES.get(reason, reason),
+                       "message": message or _message(reason),
                        **extra}
 
 
@@ -443,7 +538,7 @@ def house_outputs(doc: dict[str, Any], db_path=None) -> set[str]:
     with nothing selected -- a single enabled output. FAILS CLOSED: session
     state that cannot be read raises a refusal rather than reading as
     "nowhere"."""
-    outputs = ((doc.get("dj") or {}).get("outputs") or {})
+    outputs = ma_observer_listed((doc.get("dj") or {}).get("outputs") or {})
     out = set()
     selected = str(outputs.get("default_request_output") or "").strip()
     if selected:
@@ -482,8 +577,15 @@ def cast_groups_enabled(doc: dict[str, Any]) -> bool:
     return isinstance(live, dict) and live.get("cast_groups") is True
 
 
+def ma_observer_listed(outputs: dict[str, Any]) -> dict[str, Any]:
+    """dj.outputs with stored ids as MA's reads show them now (PI-1)."""
+    import ma_observer
+    return ma_observer._listed_outputs(outputs) or {}
+
+
 def _allowed_outputs(doc: dict[str, Any]) -> set[str]:
     outputs = ((doc or {}).get("dj") or {}).get("outputs") or {}
+    outputs = ma_observer_listed(outputs)
     return {str(o) for o in (outputs.get("enabled") or []) if o}
 
 
@@ -511,6 +613,17 @@ def _uri(item: dict[str, Any]) -> str:
 def _intent_of(station: dict[str, Any]) -> station_intent.StationIntent:
     return station_intent.intent_from_dict(
         (station.get("program") or {}).get("intent") or {})
+
+
+def active_queue_id(db_path=None) -> str | None:
+    """The queue of the station on air, if any (a local read; no MA call).
+    For callers outside the station path (announce_now), which may not
+    read the station store themselves."""
+    try:
+        qid = (station_store.get_active_station(db_path=db_path) or {}).get("queue_id")
+    except sqlite3.Error:
+        return None
+    return str(qid) if qid else None
 
 
 def is_active(db_path=None) -> bool:
@@ -555,12 +668,16 @@ def check_target(target: str, players: list[dict[str, Any]], *,
     if not player.get("available"):
         return _verdict(R_TARGET_UNAVAILABLE, player)
     childs = [c for c in (player.get("group_childs") or []) if c != target]
-    if (player.get("type") or "player") != "player" or childs:
+    if (player.get("type") or "player") != "player":
         if cast_groups and (player.get("type") or "") == "group":
             return check_cast_group(target, players, allowed=allowed,
                                     flow=flow)
         return _verdict(R_TARGET_IS_GROUP, player)
-    if player.get("synced_to") or player.get("active_group"):
+    # A single speaker that LEADS a sync lists the speakers synced to it as
+    # its members. It is still one speaker, grouped right now: it gets the
+    # member's refusal and wording, never "That output is a speaker group"
+    # (Lab G3 on MA 2.11.1: the sync group's leader was told it was a group).
+    if childs or player.get("synced_to") or player.get("active_group"):
         return _verdict(R_TARGET_GROUPED, player)
     groups = sorted(str(p.get("name") or p.get("player_id")) for p in players
                     if p.get("player_id") != target
@@ -600,7 +717,7 @@ def check_target(target: str, players: list[dict[str, Any]], *,
 def _verdict(reason: str, player: dict[str, Any] | None = None,
              message: str = "") -> dict[str, Any]:
     return {"ok": False, "reason": reason,
-            "message": message or _MESSAGES[reason], "player": player}
+            "message": message or _message(reason), "player": player}
 
 
 def _named(players: list[dict[str, Any]], ids) -> list[str]:
@@ -713,20 +830,82 @@ def queue_flow(queue_id: str) -> bool | None:
     return house_queue(queue_id)[0]
 
 
-def house_queue(queue_id: str) -> tuple[bool | None, str | None]:
-    """(queue_flow's answer, the queue's state) from one queue read. READ
-    ONLY; (None, None) when the queue cannot be read."""
+def house_queue(queue_id: str
+                ) -> tuple[bool | None, str | None, bool | None, bool]:
+    """(queue_flow's answer, the queue's state, MA's is_dynamic flag, just
+    started) from one queue read. READ ONLY; (None, None, None, False) when
+    the queue cannot be read. The dynamic flag is None when Music Assistant
+    does not report it. `just started` (N1): playing or buffering, under
+    FLOW_SETTLE_ELAPSED_S into its current item, live flow flag not True."""
     try:
         state = ma_queue.queue_state(queue_id) or {}
     except ma_queue.MAQueueError:
-        return None, None
+        return None, None, None, False
+    dyn = state.get("is_dynamic")
+    dynamic = dyn if isinstance(dyn, bool) else None
     if state.get("state") == "idle":
         try:
-            return ma_queue.player_flow_mode(queue_id), "idle"
+            return ma_queue.player_flow_mode(queue_id), "idle", dynamic, False
         except ma_queue.MAQueueError:
-            return None, "idle"
+            return None, "idle", dynamic, False
     flag = state.get("flow_mode")
-    return (flag if isinstance(flag, bool) else None), state.get("state")
+    flow = flag if isinstance(flag, bool) else None
+    elapsed = state.get("elapsed_time")
+    starting = (flow is not True
+                and state.get("state") in ("playing", "buffering")
+                and isinstance(elapsed, (int, float))
+                and not isinstance(elapsed, bool)
+                and 0 <= elapsed < FLOW_SETTLE_ELAPSED_S)
+    return flow, state.get("state"), dynamic, starting
+
+
+def _configured_flow(queue_id: str) -> bool | None:
+    """The player's configured Flow Mode (ma_queue.player_flow_mode), or
+    None when it cannot be read. READ ONLY."""
+    try:
+        return ma_queue.player_flow_mode(queue_id)
+    except ma_queue.MAQueueError:
+        return None
+
+
+def _flow_recheck_wait() -> None:
+    time.sleep(FLOW_RECHECK_S)
+
+
+#: The refusals that mean "not (yet) in Flow Mode" (house speaker, group).
+FLOW_REFUSALS = (R_HOUSE_NOT_FLOW, R_GROUP_NOT_FLOW)
+
+
+def _settled_flow(queue_id: str, first=None) -> tuple[bool | None, bool]:
+    """(Flow answer, unconfirmed) for a start. READ ONLY.
+
+    The live flag as queue_flow reads it -- except on a queue that has JUST
+    started (N1), where a False is re-read at most FLOW_RECHECK_TRIES times,
+    FLOW_RECHECK_S apart, and taken as soon as it reads True. A flag still
+    False after that bound on a player CONFIGURED for Flow Mode is
+    `unconfirmed` (R_FLOW_UNCONFIRMED: try again in a moment); configured
+    off or unknown, it stays a plain False, as before. `first` is a
+    house_queue() answer already read for this queue."""
+    flow, _state, _dynamic, starting = first or house_queue(queue_id)
+    if flow is not False or not starting:
+        return flow, False
+    for _ in range(FLOW_RECHECK_TRIES):
+        _flow_recheck_wait()
+        flow = house_queue(queue_id)[0]
+        if flow is True:
+            logger.info("station_live flow confirmed after play target=%s",
+                        queue_id)
+            return True, False
+    if flow is None:
+        return None, False
+    return flow, _configured_flow(queue_id) is True
+
+
+def _refuse_dynamic(state: dict[str, Any] | None) -> None:
+    """R_QUEUE_DYNAMIC when Music Assistant reports the target's queue as
+    dynamic (see R_QUEUE_DYNAMIC). PURE."""
+    if (state or {}).get("is_dynamic") is True:
+        raise _Refusal(R_QUEUE_DYNAMIC)
 
 
 def speaker_busy(player: dict[str, Any] | None) -> str:
@@ -969,10 +1148,21 @@ def targets(*, settings_fn=None, players_fn=None, db_path=None
     reads = {q: house_queue(q) for q in flow_reads}
     rows = []
     for p in players:
-        flow, qstate = reads.get(p["player_id"], (None, None))
+        flow, qstate, dynamic, starting = reads.get(
+            p["player_id"], (None, None, None, False))
+        if flow is False and starting and \
+                _configured_flow(p["player_id"]) is True:
+            # N1: just started on a player configured for Flow Mode. The
+            # list does not wait; it offers the speaker and Start re-checks
+            # the live flag (_settled_flow) before anything is asked.
+            flow = True
         v = check_target(p["player_id"], players, house_outputs=house,
                          authorized=authorized, flow=flow,
                          cast_groups=groups_on, allowed=enabled)
+        if v["ok"] and dynamic is True:
+            # Said before Start is pressed, not after a handover question
+            # (R_QUEUE_DYNAMIC). Only the queues read here are known.
+            v = _verdict(R_QUEUE_DYNAMIC, v["player"])
         rows.append({"queue_id": p["player_id"], "name": p.get("name"),
                      "provider": p.get("provider"), "eligible": v["ok"],
                      "reason": v["reason"], "message": v["message"],
@@ -1290,6 +1480,8 @@ def start_station(request: Any, *, now: datetime | None = None, db_path=None,
         # idle, on a house speaker the station may start from silence.
         house_start = bool(verdict.get("handover")) and old is None
         state, evidence = _read_target(target, idle_ok=house_start)
+        # 3a. Never onto a dynamic queue: nothing asked, nothing written.
+        _refuse_dynamic(state)
         # 3b. A house speaker is taken over only by a confirmed handover --
         # asked (and answered, writing nothing) before anything is built. A
         # switch on the station's own speaker is not a handover: ParlorWave
@@ -1361,10 +1553,21 @@ def _prove_target(target: str, doc: dict[str, Any], players_fn, db_path
                    and (p.get("type") or "") == "group" for p in players)
     wants_flow = target in house or (groups_on and is_group
                                      and target in allowed)
-    verdict = check_target(target, players, house_outputs=house,
-                           authorized=authorized_targets(doc),
-                           flow=queue_flow(target) if wants_flow else None,
-                           cast_groups=groups_on, allowed=allowed)
+    first = house_queue(target) if wants_flow else (None, None, None, False)
+
+    def judge(flow):
+        return check_target(target, players, house_outputs=house,
+                            authorized=authorized_targets(doc), flow=flow,
+                            cast_groups=groups_on, allowed=allowed)
+    verdict = judge(first[0])
+    if not verdict["ok"] and verdict["reason"] in FLOW_REFUSALS and first[3]:
+        # N1: refused only for Flow Mode, on a queue that has just started
+        # playing. Re-read the live flag briefly (bounded) before refusing.
+        flow, unconfirmed = _settled_flow(target, first=first)
+        verdict = judge(flow)
+        if not verdict["ok"] and verdict["reason"] in FLOW_REFUSALS \
+                and unconfirmed:
+            raise _Refusal(R_FLOW_UNCONFIRMED)
     if not verdict["ok"]:
         raise _Refusal(verdict["reason"], verdict["message"])
     if verdict.get("authorized"):
@@ -1578,6 +1781,8 @@ def _install(*, intent, variant, target, player_name, res, batch, viability,
             proof = station_recovery.PROOF_HISTORY
             state, evidence = _read_target(target, history=proof,
                                            idle_ok=silence is not None)
+            # It may have become a mix since the question: still no write.
+            _refuse_dynamic(state)
             if silence is not None:
                 # Still idle, and still free (or confirmed as taken over).
                 if state.get("state") != "idle":

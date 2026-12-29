@@ -24,6 +24,7 @@ ANNOUNCE summary must never leak into ordinary DJ calendar context)."""
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from decimal import Decimal
@@ -786,6 +787,94 @@ def delivery_problem(message: str, text: str) -> str | None:
     if _NEGATION_RE.search(message) and not _NEGATION_RE.search(text):
         return "negation_missing"
     return None
+
+
+# --- exact words inside a DJ break (Alpha 7) ------------------------------------
+#
+# An exact-words announcement (ANNOUNCE EXACT, a Request Line "next" line)
+# that rides a DJ break is VERBATIM: the writer may only put a lead-in before
+# it and a transition after it. A draft is accepted only when it holds the
+# payload as ONE contiguous run of the same word and number tokens, in order;
+# case, whitespace and punctuation around and between them are tolerated, and
+# the operator's own characters are then spliced over the matched run.
+
+_VERBATIM_TOKEN_RE = re.compile(r"[^\W_]+(?:['’][^\W_]+)*")
+
+#: The floor's lead-ins, one chosen stably per break.
+VERBATIM_LEAD_INS = ("A quick announcement:",
+                     "A quick announcement for everyone in the house:",
+                     "Here's a quick announcement:")
+
+
+def _verbatim_tokens(text: str) -> list[tuple[str, int, int]]:
+    return [(m.group(0).lower().replace("’", "'"), m.start(), m.end())
+            for m in _VERBATIM_TOKEN_RE.finditer(text or "")]
+
+
+def verbatim_span(payload: str, text: str) -> tuple[int, int] | None:
+    """(start, end) character offsets in `text` of the first run of tokens
+    equal to the payload's tokens, or None when there is none."""
+    want = [t[0] for t in _verbatim_tokens(payload)]
+    got = _verbatim_tokens(text)
+    if not want:
+        return None
+    n = len(want)
+    for i in range(len(got) - n + 1):
+        if [t[0] for t in got[i:i + n]] == want:
+            return got[i][1], got[i + n - 1][2]
+    return None
+
+
+def splice_verbatim(payload: str, text: str) -> str | None:
+    """`text` with the operator's payload characters over the matched run
+    (verbatim_span), or None when the payload is not there word for word.
+    A payload that opens or closes with punctuation of its own replaces the
+    draft's punctuation touching the run."""
+    span = verbatim_span(payload, text)
+    if span is None:
+        return None
+    own = (payload or "").strip()
+    start, end = span
+    if own and not own[0].isalnum():
+        while start > 0 and not text[start - 1].isspace() \
+                and not text[start - 1].isalnum():
+            start -= 1
+    if own and not own[-1].isalnum():
+        while end < len(text) and not text[end].isspace() \
+                and not text[end].isalnum():
+            end += 1
+    return text[:start] + own + text[end:]
+
+
+#: The most words a writer's lead-in may put in the payload's own sentence
+#: (after the last . ! ? : ; or dash before it).
+VERBATIM_LEAD_MAX_WORDS = 10
+_LEAD_BOUNDARY_RE = re.compile(r".*[.!?:;—–]", re.DOTALL)
+
+
+def verbatim_problem(payload: str, text: str) -> str | None:
+    """None when `text` carries the payload word for word as the end of its
+    own sentence, behind at most a short lead-in; else the reason. Words
+    run on after it in the same sentence ("..., so grab a plate") or a long
+    preamble in front of it are the writer's additions to the message."""
+    span = verbatim_span(payload, text)
+    if span is None:
+        return "not_verbatim"
+    start, end = span
+    rest = text[end:]
+    closing = re.match(r"[^\w\s]*", rest).group(0)
+    if rest.strip() and not any(c in closing for c in ".!?…"):
+        return "verbatim_run_on"
+    lead = _LEAD_BOUNDARY_RE.sub("", text[:start])
+    if len(_WORD_RE.findall(lead)) > VERBATIM_LEAD_MAX_WORDS:
+        return "verbatim_long_lead_in"
+    return None
+
+
+def verbatim_lead_in(key: str) -> str:
+    """The floor's lead-in for this break: stable per key, no randomness."""
+    digest = hashlib.sha1(str(key or "").encode("utf-8")).digest()
+    return VERBATIM_LEAD_INS[digest[0] % len(VERBATIM_LEAD_INS)]
 
 
 def message_span(message: str, text: str) -> tuple[int, int] | None:

@@ -1,5 +1,94 @@
 # Changelog
 
+## 0.7.0
+
+ParlorWave Radio 0.7.0 is the first release with a plain version number. It follows 0.1.0-alpha.6 and is still a
+Public Alpha. Install the integration 0.7.0 with it; see "Updating from 0.1.0-alpha.6" in the integration's README.
+Updating keeps your data directory, settings, stations, voices and saved recordings.
+
+**New on the air**
+
+- **Weather-aware breaks.** With a weather entity chosen, the DJ mentions rain that is on its way or ending, at
+  the time it is forecast, and refers back to an earlier forecast only when it aired.
+- **Seasonal awareness.** One grounded mention of a holiday or the time of year, and a reminder before the clocks
+  change.
+- **Fresher mixes.** A mix prefers the songs you have heard least recently.
+- **Requests acknowledged.** When a song someone asked for comes on, the DJ says so.
+- **Announcements in the DJ's breaks.** Announcement wording is read word for word inside a DJ break, an
+  announcement can follow a News bulletin, and Announce Now waits for speech already on the air instead of
+  cutting into it. This is on by default.
+- **A welcome back.** After an hour of quiet, the next breaks open with a welcome back.
+- **More to say about streamed artists.** The DJ reuses what Music Assistant already knows about an artist or
+  album, whichever service is playing it.
+- **Add artists and albums to Music Assistant (off until you turn it on).** When on, an artist or album about to
+  play from a streaming service that is not in your Music Assistant library yet is added to it (artists and
+  albums only, never songs or playlists) so Music Assistant can look up its description. On a service that lets
+  Music Assistant edit its library, Music Assistant may save the item there too. What was added stays in your
+  library if you turn this off.
+- **Clearer speech.** Years, decades, money and temperatures are written out the way they are said, a short
+  pronunciation list covers some artist names, and every break starts and ends cleanly.
+- **Writing model options.** A writing model can be given its context size, thinking and keep-alive settings,
+  and a second Ollama server to retry on when the first cannot be reached.
+
+**Changed**
+
+- **Breaks, News and announcements reach Music Assistant as a sound effect by default**, so they play at an even
+  level beside the music. Announce Now is levelled too.
+- The DJ's writing: a good draft with one wrong sentence is repaired instead of thrown away, Music Talk material
+  becomes something the writer can use, and breaks stay in the station's language.
+
+**Music Assistant**
+
+- **Tested with Music Assistant 2.10.15 and 2.11.1** on a test install:
+  - on both: starting a station, playing, skipping, pausing and resuming, DJ breaks, and Announce Now pausing an
+    Endless Mix and then resuming the same song;
+  - on 2.10.15: the clean-up at the end of a queue;
+  - on 2.11.1: a DJ break, a News bulletin and a Request Line "play it now" on an Endless Mix, and a speaker
+    group (below).
+- Music Assistant 2.10.14 was checked only for starting a station. Earlier builds of this release also ran on
+  2.11.0rc3.
+- **Speaker groups (tested on 2.11.1).** Choose the group as the Next station speaker and start the music on it in
+  Music Assistant. DJ breaks then play on the whole group, and Announce Now reaches every speaker in it. A
+  ParlorWave station still starts only on one individual speaker: pressing Start on a speaker that is grouped
+  right now says so.
+- On Music Assistant 2.11, DJ breaks and News can play on Music Assistant's dynamic queues (Endless Mix, Infinite
+  Mix and a provider's radio station). On 2.10 they stay off there, as before.
+- Stored speakers keep working when Music Assistant renames a player, and Flow Mode is read from 2.11's playback
+  setting.
+
+**Fixed**
+
+- A very large queue rewind is recovered instead of leaving the station without songs.
+- A News bulletin that cannot be levelled on a dynamic queue skips that hour once instead of failing again.
+- The time is said inside a sentence, never as a break's opening words, and a countdown is said only for the event
+  it was given for.
+- A repair that drops a sentence no longer leaves part of an artist's name behind ("R.E.M.", "Dr. Dre").
+- Comparisons and figures of speech are no longer refused as claims about the music.
+- Starting a station on a speaker that plays a Music Assistant Endless Mix or radio station no longer hangs at
+  "starting" (on Music Assistant 2.10 it could also leave the speaker silent for a while). It is refused with an
+  explanation: play a song, album or playlist there first.
+- **Announce Now no longer goes to a speaker you have stopped listening on.** Announce Now, from the Request Line,
+  the Home Assistant action or voice, names no speaker: it goes to the speaker the DJ is on. It now goes out only
+  while that speaker is one of the DJ's speakers and playing. Otherwise nothing goes out, you are told why, and it
+  is never sent to another speaker.
+- Pressing Start a moment after playback began in Music Assistant is no longer refused as "not using Flow Mode"
+  when it is on. The start checks again for a few seconds, and if Music Assistant still has not confirmed it, says
+  to try again in a moment.
+
+**Known limitations**
+
+- **Announce Now on a speaker group, Music Assistant 2.11.1.** On the speaker group we tested, Music Assistant
+  2.11.1 did not resume the music after Announce Now, and about ten seconds later it ungrouped the speakers. Other
+  groups and setups may behave differently. If the music stops, start it on the group again.
+- **Moving the music to another speaker or a group.** If you pause one speaker and start the music on another,
+  the DJ stays with the first one for up to 30 minutes, so that pressing play there picks the station up again.
+  Until then the DJ does not talk on the new speaker, and Announce Now says the DJ's speaker is not playing
+  instead of announcing anywhere else.
+  Near the end of those 30 minutes, the speaker ParlorWave shows the station playing on can lag behind for a
+  few minutes: it may still name the paused speaker after Announce Now has already moved to the new one.
+- The clean-up at the end of a queue does not run on Music Assistant 2.11.1 yet. It runs only on versions it was
+  checked against: 2.10.14, 2.10.15 and 2.11.0rc3.
+
 ## 0.1.0-alpha.6
 
 A maintenance release of Alpha 5. The service behaves exactly as in 0.1.0-alpha.5: example text in code comments

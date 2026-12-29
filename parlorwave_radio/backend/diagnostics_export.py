@@ -106,7 +106,8 @@ CSV_COLUMNS = [
     "weather_due", "weather_in_draft", "weather_in_aired", "weather_delivered",
     "calendar_due", "calendar_in_draft", "calendar_in_aired", "calendar_delivered",
     "ending_track", "next_track", "record_shape", "break_row", "records_planner_decision", "records_aired",
-    "records_insert", "records_completed", "records_suppressed", "evidence_missing", "draft", "final_text",
+    "records_insert", "records_completed", "records_suppressed", "evidence_missing",
+    "facts_cited", "facts_consumed_knowledge", "facts_consumed_talk", "facts_state", "draft", "final_text",
 ]
 
 
@@ -468,6 +469,11 @@ UNMET_BASIS = {
                              "check found missing from the draft's words.",
     "draft_unmet_measured": "aired.obligations.draft_unmet: what the draft's words were measured to miss (newer "
                             "record shape).",
+    "planner_refusal_not_measured": "The planner refused the draft ({reason}); aired.obligations.draft_unmet is null "
+                                    "because the refused draft's words were never measured. aired.obligations.unmet "
+                                    "describes the words that aired. Read planner_decision.draft and "
+                                    "planner_decision.shortfall to see what the draft said and what the hosting "
+                                    "test found.",
 }
 
 
@@ -484,9 +490,15 @@ def unmet_basis(recs: list[dict[str, Any]]) -> dict[str, Any] | None:
     if not aired:
         return None
     obl = aired.get("obligations") if isinstance(aired.get("obligations"), dict) else {}
-    if "draft_unmet" in obl:
-        return {"code": "draft_unmet_measured", "explanation": UNMET_BASIS["draft_unmet_measured"]}
     h = aired.get("required_hosting") if isinstance(aired.get("required_hosting"), dict) else {}
+    if "draft_unmet" in obl:
+        if obl["draft_unmet"] is not None:
+            return {"code": "draft_unmet_measured", "explanation": UNMET_BASIS["draft_unmet_measured"]}
+        if h.get("planner_reason"):
+            # the same code as the older shape: readers (CSV, tallies) treat both as "not evaluated"
+            return {"code": "planner_refusal_all_owed",
+                    "explanation": UNMET_BASIS["planner_refusal_not_measured"].format(reason=h["planner_reason"])}
+        return None
     if not h:
         return None
     if h.get("draft_rejected"):
@@ -502,25 +514,33 @@ def unmet_basis(recs: list[dict[str, Any]]) -> dict[str, Any] | None:
 CONTRACT_RULES = {
     "tracks_into_writer_packet": "smart_dj.build_packet puts the ending and next tracks into packet.music whenever "
                                  "the render context holds them (planner_decision.ending / .next record that context)",
-    "obligations_stated_to_writer": "smart_dj.build_packet's packet.required lists only 'weather' (when weather is "
-                                    "due) and 'time' (when the clock is due), and render_prompt states each as "
-                                    "REQUIRED; no track is ever listed as required",
-    "writer_told_tracks_optional": "smart_dj._DELIVERY_RULES: 'You do NOT have to mention the song that ended, the "
-                                   "song that is coming, or the weather -- unless a REQUIRED line below says this "
-                                   "break owes one of them'; naming the music is asked only of transition, quip "
-                                   "and observation",
-    "planner_anchor": "smart_dj.hosting_anchor: a music-derived kind needs a named song; any other kind (weather, "
-                      "daylight, fact, calendar) is anchored by what it realizes, e.g. the weather reading",
-    "renderer_music_anchor": "required_hosting.draft_shortfall: when the slot owes ending_track or next_track (the "
-                             "context has a verifiable track), an accepted draft naming NEITHER is refused with "
-                             "'music_anchor', whatever its kind",
-    "renderer_completion": "required_hosting.complete_service may add only a due clock and/or due weather "
-                           "(COMPLETABLE) in the floor's words; any other shortfall (music_anchor, hosting_payload, "
-                           "calendar, internal_meta) hands the whole slot to the deterministic floor",
-    "decision_obligations": "dj_forensics.decision builds planner_decision.obligations from the context alone "
-                            "(_build_obligations with no spoken text): `owed` is real, but `unmet` is empty and "
-                            "`satisfied` is every owed obligation BY DEFAULT -- it measures nothing about the "
-                            "draft. Only the aired record's required_hosting (render check) measures a draft",
+    "obligations_stated_to_writer": "smart_dj.build_packet's packet.required lists what this break owes in the "
+                                    "writer's hands -- 'announcement', 'weather' (when due), 'time' (when the clock "
+                                    "is due), 'calendar', 'request' -- and render_prompt states each as REQUIRED. "
+                                    "No track is listed there; the music duty is stated once in the delivery rules "
+                                    "(next rule). planner_decision.writer_contract.required records the list",
+    "writer_told_music_duty": "smart_dj._DELIVERY_RULES: 'Name at least ONE of the two songs in every break, by title "
+                              "or artist. You do NOT have to mention both, or the weather -- except what a "
+                              "REQUIRED line above says is owed'",
+    "planner_anchor": "smart_dj.hosting_anchor: a music-derived kind (transition, quip, observation) needs a named "
+                      "song; any other kind (weather, daylight, fact, calendar) is anchored by what it realizes",
+    "renderer_music_anchor": "required_hosting.draft_shortfall: when the slot owes ending_track or next_track, an "
+                             "accepted draft naming NEITHER is short of 'music_anchor', whatever its kind; the "
+                             "station completes it with a handoff (next rule), it is not refused for that alone",
+    "renderer_completion": "required_hosting.complete_service keeps the draft and adds, in the built-in host's words, "
+                           "what is in COMPLETABLE: a due clock, due weather, an owed forecast, the music anchor / "
+                           "hosting payload / next-track handoff, the clock-change reminder and a request "
+                           "acknowledgment. Any other shortfall (calendar, announcement, internal_meta), a draft "
+                           "that states its own rival reading, or a result over the word budget hands the whole "
+                           "slot to the built-in host",
+    "clock_wording": "dj_context.spoken_clock: a due clock is paid by the supplied time or a supplied form, once, "
+                     "unhedged; the exact supplied hour and minute without AM/PM ('two forty-three') and 'just "
+                     "after' on that exact minute count as the supplied clock. A different minute, an approximation "
+                     "('about', 'almost') or a second time check does not",
+    "decision_obligations": "dj_forensics.decision builds planner_decision.obligations from the context alone: "
+                            "`owed` is real, `measured` is false and `satisfied` / `unmet` are empty -- it judges no "
+                            "words. aired.obligations (`measured` true) judges the words that aired; "
+                            "aired.obligations.draft_unmet is what the draft missed when that was measured, else null",
     "weather_history": "the writer packet carries the current reading, today's high/low and their tense "
                        "(moment.weather, high_state/high_note), daylight, weather_changed and optional atmosphere "
                        "colour; no earlier-day weather is supplied",
@@ -546,14 +566,20 @@ def writer_contract(recs: list[dict[str, Any]]) -> dict[str, Any] | None:
     stated = None
     if obl:
         stated = ([k for k, f in (("weather", "weather_due"), ("time", "clock_due")) if obl.get(f)])
+    recorded = dec.get("writer_contract") if isinstance(dec.get("writer_contract"), dict) else None
+    if recorded and isinstance(recorded.get("required"), list):
+        # the REQUIRED lines as the station recorded them for this break (announcement, request and
+        # calendar included); the two flags above are the reading for records older than that field
+        stated = list(recorded["required"])
     return {
         "kind_chosen": dec.get("action") if dec.get("action") != "say_nothing" else dec.get("attempted"),
         "kinds_offered": dec.get("candidates"),
         "tracks_in_context": {"ending": dec.get("ending"), "next": dec.get("next")} if dec else None,
         "music_anchor_required": gates.get("music_anchor_required"),
         "obligations_stated_to_writer": stated,
-        "obligations_stated_source": ("planner_decision.obligations.weather_due/clock_due + rule "
-                                      "obligations_stated_to_writer") if stated is not None else None,
+        "obligations_stated_source": (("planner_decision.writer_contract.required" if recorded and isinstance(
+            recorded.get("required"), list) else "planner_decision.obligations.weather_due/clock_due + rule "
+                                                 "obligations_stated_to_writer") if stated is not None else None),
         "owed_at_decision": obl.get("owed") if obl else None,
         # planner_decision.obligations.satisfied / .unmet are NOT a measurement: the decision record is built
         # with no spoken text, so `satisfied` is every owed obligation by default (rule decision_obligations)
@@ -575,7 +601,8 @@ def writer_contract(recs: list[dict[str, Any]]) -> dict[str, Any] | None:
 
 
 def opportunity(token: str, recs_oldest_first: list[dict[str, Any]], row: dict[str, Any] | None,
-                mode: str = "private", masker: _Masker | None = None) -> dict[str, Any]:
+                mode: str = "private", masker: _Masker | None = None,
+                talk_heard: list[str] | None = None) -> dict[str, Any]:
     """One opportunity: the derived reading (broadcast_diagnostics, exactly as the card shows it) and every raw
     record, with the token removed. Malformed or partial records degrade to nulls, never to an exception.
     With a masker (masked mode) personal values are masked everywhere; a carrier of announcement copy has the
@@ -584,7 +611,7 @@ def opportunity(token: str, recs_oldest_first: list[dict[str, Any]], row: dict[s
     newest_first = list(reversed(recs_oldest_first))
     derived, error = None, None
     try:
-        derived = _scrub_tokens(BD._scrub(BD._detail(token, newest_first, row)))
+        derived = _scrub_tokens(BD._scrub(BD._detail(token, newest_first, row, talk_heard)))
     except Exception as exc:  # noqa: BLE001 - one odd record never costs the bundle
         error = f"derive_failed: {type(exc).__name__}"
     ev = None
@@ -629,6 +656,7 @@ def csv_row(event: dict[str, Any]) -> list[str]:
     smart, aired = d.get("smart_dj") or {}, d.get("aired_copy") or {}
     counts = (d.get("evidence") or {}).get("counts") or {}
     tracks = d.get("tracks") or {}
+    facts = d.get("facts") or {}
     # a planner refusal's draft-side list is every owed obligation BY CONSTRUCTION: not evaluated, so its
     # draft-side cells are empty (unknown), never "false"; unmet_in_draft_basis says why
     refused = (event.get("unmet_in_draft_basis") or {}).get("code") == "planner_refusal_all_owed"
@@ -658,6 +686,8 @@ def csv_row(event: dict[str, Any]) -> list[str]:
         "records_insert": counts.get("insert"), "records_completed": counts.get("completed"),
         "records_suppressed": counts.get("opportunity_suppressed"),
         "evidence_missing": event.get("evidence_missing"),
+        "facts_cited": facts.get("cited"), "facts_consumed_knowledge": (facts.get("consumed") or {}).get("knowledge"),
+        "facts_consumed_talk": (facts.get("consumed") or {}).get("talk"), "facts_state": facts.get("state"),
         "draft": smart.get("raw_draft"), "final_text": aired.get("final_text"),
     }
     for key in ("station_time", "weather", "calendar"):
@@ -721,6 +751,17 @@ def _summary_md(manifest: dict[str, Any], tallies: dict[str, Any]) -> str:
             f"- Station floor instead of a writer's words: **{wo['floor']}** of {hosted} hosted "
             f"({_pct(wo['floor'], hosted)})",
             f"- Not aired (suppressed or not delivered): **{oc['suppressed'] + oc['delivery_failure']}**", ""]
+    fs = tallies.get("facts_state")
+    if fs:
+        # BOTH kinds of fact: the knowledge pack's AND Music Talk's. Counting the pack's alone reads most
+        # breaks that consumed a Talk fact as consuming nothing.
+        out += ["## Facts", "",
+                f"- Breaks that cited or carried a fact: **{sum(fs.values())}**; consumed (said in the aired "
+                f"copy and delivered whole): **{fs['consumed']}** -- knowledge pack in {c.get('facts_consumed_knowledge', 0)}, "
+                f"Music Talk in {c.get('facts_consumed_talk', 0)}",
+                f"- Cited but not said (the fact stays eligible): {fs['cited_not_said']}; said but not delivered "
+                f"whole: {fs['said_not_delivered']}; Music Talk not recorded (records older than the field): "
+                f"{fs['talk_not_recorded']}", ""]
     for title, key in (("Outcome", "outcome"), ("Writer", "writer_outcome"), ("Delivery", "delivery_state"),
                        ("Aired to the room", "aired_to_room"), ("Reason code (top 15)", "reason_code"),
                        ("Guard category", "guard_category"), ("Fallback template", "template_id"),
@@ -795,6 +836,12 @@ Rules the station keeps, and that any reader should keep:
   under "not evaluated", never under "unmet". `derived` keeps the card's own reading unchanged.
 * **The window keeps a chain whole.** An opportunity with any record inside the window is exported with ALL its
   records, the earlier ones included, and carries `window_note` saying how many precede the window start.
+* **Facts heard.** `derived.facts` reads which cited facts the listener heard, BOTH kinds: the knowledge pack's
+  (`kb:`, `br:`; `aired.knowledge_aired`) and Music Talk's (`mt:`; `aired.talk_said`, older records the break
+  row's `talk_aired_by_planner`). `consumed` = said in the aired copy AND delivered whole; `state` is
+  `consumed`, `said_not_delivered`, `cited_not_said` (the copy did not carry what it cited; the fact stays
+  eligible), `talk_not_recorded` (the record predates the Talk field) or `none`. `aired.knowledge_aired` alone
+  never held a Talk fact.
 * **Writer context.** A `planner_decision` record carries what the writer was offered: `knowledge_offered`
   (authorized facts with why each was allowed), `knowledge_suppressed`, `context_offered`, `weather`,
   `calendar`, `obligations`, the `ending` / `next` tracks, the `clock` it was given, every `attempts[]` entry
@@ -908,7 +955,7 @@ def build(window: str, mode: str, out_path: str, now: datetime | None = None, db
     tallies = {k: Counter() for k in ("outcome", "writer_outcome", "delivery_state", "aired_to_room",
                                       "reason_code", "guard_category", "template_id", "unmet_in_draft",
                                       "not_evaluated_refused", "unmet_basis_unknown", "delivered",
-                                      "evidence_missing")}
+                                      "evidence_missing", "facts_state")}
     counts = Counter()
     times: list[str] = []
     rows = BD._Rows(db_path)
@@ -920,6 +967,7 @@ def build(window: str, mode: str, out_path: str, now: datetime | None = None, db
     sources: list[dict[str, Any]] = []
     try:
         held = rows.tokens()
+        heard = BD.talk_heard()          # one read of Talk's memory for the whole bundle
         os.makedirs(work, exist_ok=True)
         fhs = {n: open(os.path.join(work, n), "wb") for n in streams}
         hs = {n: hashlib.sha256() for n in streams}
@@ -942,7 +990,7 @@ def build(window: str, mode: str, out_path: str, now: datetime | None = None, db
         emitted: set[str] = set()
 
         def emit(token, recs, row, before=0):
-            e = opportunity(token, recs, row, mode, masker)
+            e = opportunity(token, recs, row, mode, masker, heard.get(token))
             if before:                  # C2: its chain began before the window; kept whole, and said so
                 e["window_note"] = (f"{before} of its {len(recs)} records precede the window start "
                                     f"({start.isoformat(timespec='seconds')}); they are included so the chain "
@@ -986,6 +1034,13 @@ def build(window: str, mode: str, out_path: str, now: datetime | None = None, db
                     tallies["delivered"][f"{it.get('key')}: {it.get('delivered')}"] += 1
             for m in e.get("evidence_missing") or []:
                 tallies["evidence_missing"][m] += 1
+            fs = (d.get("facts") or {}).get("state")
+            if fs and fs != "none":
+                tallies["facts_state"][fs] += 1
+                cons = (d.get("facts") or {}).get("consumed") or {}
+                for kind in ("knowledge", "talk"):
+                    if cons.get(kind):
+                        counts[f"facts_consumed_{kind}"] += 1
             if e.get("derive_error"):
                 counts["derive_errors"] += 1
 
@@ -1091,7 +1146,9 @@ def build(window: str, mode: str, out_path: str, now: datetime | None = None, db
                        "derive_errors": counts["derive_errors"], "split_groups": counts["split_groups"],
                        "planner_refusals": counts["planner_refusals"],
                        "opportunities_straddling_window": counts["opportunities_straddling_window"],
-                       "records_before_window_kept": counts["records_before_window_kept"]},
+                       "records_before_window_kept": counts["records_before_window_kept"],
+                       "facts_consumed_knowledge": counts["facts_consumed_knowledge"],
+                       "facts_consumed_talk": counts["facts_consumed_talk"]},
             "lines_by_file": {"events.jsonl": counts["opportunities"],
                               "events.csv": counts["opportunities"] + 1,
                               "other_records.jsonl": counts["other_records"],

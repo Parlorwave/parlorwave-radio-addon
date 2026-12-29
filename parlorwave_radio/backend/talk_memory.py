@@ -207,6 +207,38 @@ def reconcile(get_break: Callable[[str], dict[str, Any] | None],
         c.close()
 
 
+def heard(tokens: Iterable[str] | None = None, db=None) -> dict[str, list[str]]:
+    """{break_token: [rest_key, ...]} of CONFIRMED airings, for a reader
+    (diagnostics): which Talk facts each break put in the listener's ear.
+    Read-only -- never creates the file or its tables; {} when either is
+    missing. `tokens` limits the read to those breaks."""
+    p = Path(db) if db is not None else path()
+    if not p.is_file():
+        return {}
+    try:
+        c = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=BUSY_TIMEOUT_S)
+    except sqlite3.Error:
+        return {}
+    try:
+        out: dict[str, list[str]] = {}
+        want = None if tokens is None else [str(t) for t in tokens if t]
+        if want is not None and not want:
+            return {}
+        q = "SELECT break_token, rest_key FROM talk_airings WHERE state = ?"
+        args: list[Any] = [AIRED]
+        if want is not None and len(want) <= 500:
+            q += f" AND break_token IN ({','.join('?' * len(want))})"
+            args += want
+        for tok, rk in c.execute(q + " ORDER BY rowid", args):
+            if want is None or tok in want:
+                out.setdefault(tok, []).append(rk)
+        return out
+    except sqlite3.Error:
+        return {}
+    finally:
+        c.close()
+
+
 def read(now: float, horizon_s: float, db=None) -> tuple[dict[str, list[float]], dict[str, int]]:
     """({key: confirmed airing times inside the horizon}, {key: confirmed
     airings ever}) -- each row under both its rest_key and its fact_key.

@@ -289,7 +289,93 @@ def snapshot(queue_id: str, state_fn=None, deps=None,
         "elapsed": (state or {}).get("elapsed_time"),
         "elapsed_at": elapsed_sampled_at(state, time.time()),
     })
+    try:
+        out["programming"] = programming_of(state or {})
+        if out.get("kind") == "music":
+            svc = track_service(current)
+            if svc:
+                out["track_service"] = svc
+    except Exception:  # noqa: BLE001 - the card never fails for a label
+        pass
     return out
+
+
+# --- what is choosing the music -----------------------
+# Now Playing says where the music comes from, from Music Assistant's own
+# evidence: the queue's `sources` (the station or playlist MA is playing,
+# by name, whoever started it), its dynamic flag, and the current song's
+# provider. Kinds:
+#   local             ParlorWave's own radio from the library (a finite queue)
+#   service_station   a music service's station (Pandora: "Copper Tide + more")
+#   service_playlist  a music service's playlist
+#   playlist          a Music Assistant library playlist
+#   station           another MA radio source (internet radio)
+#   unknown           MA said nothing that settles it (no label shown)
+# A service song inside ParlorWave's own radio (an on-demand request) is
+# `local` with `track_service` on the song: the programming did not change.
+
+PROGRAMMING_KINDS = ("local", "service_station", "service_playlist", "playlist", "station",
+                     "unknown")
+
+
+def _service_of(*values: Any) -> str | None:
+    import provider_music as PM
+    for v in values:
+        dom = PM.domain_of(v) if v else None
+        if dom:
+            return dom
+    return None
+
+
+def track_service(item: dict[str, Any]) -> str | None:
+    """The music service the current song streams from ("Pandora"), or
+    None for the library and ParlorWave's own audio."""
+    import provider_music as PM
+    import source_capabilities as SC
+    if not isinstance(item, dict) or SC.item_provenance(item) == SC.JARVIS_PROGRAM_ELEMENT:
+        return None
+    media = item.get("media_item") if isinstance(item.get("media_item"), dict) else {}
+    sd = item.get("streamdetails") if isinstance(item.get("streamdetails"), dict) else {}
+    dom = _service_of(sd.get("provider"), media.get("provider"), media.get("uri"))
+    return PM.display(dom) if dom else None
+
+
+def programming_of(state: dict[str, Any]) -> dict[str, Any]:
+    """{kind, service, name, label} for the queue MA reports. Never raises
+    on a partial state; `label` is None when nothing settles it."""
+    import provider_music as PM
+    import source_capabilities as SC
+    sources = [s for s in (state.get("sources") or []) if isinstance(s, dict)]
+    src = next((s for s in sources if s.get("media_type") in ("radio", "playlist")), None)
+    if src is not None:
+        img = src.get("image") if isinstance(src.get("image"), dict) else {}
+        maps = [m.get("provider_instance") for m in src.get("provider_mappings") or []
+                if isinstance(m, dict)]
+        cur_dom = _service_of(*(SC._provider_of(state.get(k) or {}) for k in
+                                ("current_item", "next_item")))
+        dom = _service_of(src.get("uri"), src.get("provider"), *maps, img.get("provider"))
+        if dom is None and src.get("media_type") == "radio" and state.get("is_dynamic"):
+            dom = cur_dom           # a library radio a service backs: its songs say which
+        name = str(src.get("name") or "").strip() or None
+        svc = PM.display(dom) if dom else None
+        if src.get("media_type") == "radio":
+            kind = "service_station" if dom else "station"
+            label = f"{svc} — {name}" if svc and name else (f"{svc} station" if svc else
+                                                              f"Radio — {name}" if name else None)
+        else:
+            kind = "service_playlist" if dom else "playlist"
+            label = (f"{svc} playlist — {name}" if svc and name else
+                     f"Playlist — {name}" if name else None)
+        return {"kind": kind, "service": svc, "name": name, "label": label}
+    mode = SC.queue_mode(state)
+    if mode == SC.LOCAL:
+        return {"kind": "local", "service": None, "name": None,
+                "label": "ParlorWave radio from your library"}
+    if mode == SC.PANDORA_DYNAMIC_RADIO and _service_of(
+            SC._provider_of(state.get("current_item") or {})):
+        svc = PM.display(_service_of(SC._provider_of(state.get("current_item") or {})))
+        return {"kind": "service_station", "service": svc, "name": None, "label": f"{svc} station"}
+    return {"kind": "unknown", "service": None, "name": None, "label": None}
 
 
 # MA's elapsed_time is stepped (refreshed about once a second), so at read
@@ -504,8 +590,8 @@ def program_history(limit: int = 10, db_path=None) -> list[dict[str, Any]]:
                 entry["id"] = ref
             if ev["kind"] == "dj_break":
                 brk = c.execute(
-                    "SELECT spoken_text, telemetry FROM dj_breaks WHERE "
-                    "token = ?", (token or "",)).fetchone()
+                    "SELECT spoken_text, telemetry, audio_path, state FROM "
+                    "dj_breaks WHERE token = ?", (token or "",)).fetchone()
                 tel = {}
                 if brk is not None:
                     try:
@@ -517,6 +603,11 @@ def program_history(limit: int = 10, db_path=None) -> list[dict[str, Any]]:
                                                         "announcement")
                                  else "dj_break")
                 entry["text"] = (brk["spoken_text"] or "") if brk else ""
+                # Listen again: only while the original recording is kept.
+                # The row says so; a screen never works it out for itself.
+                import dj_engine
+                entry["audio_available"] = bool(brk) and dj_engine.replay_file(
+                    token, brk["audio_path"], brk["state"]) is not None
                 if purpose == "announcement":
                     # Exact vs Smart vs deterministic origin, for Air Check
                     origin = (tel.get("announcement") or {}).get("origin")

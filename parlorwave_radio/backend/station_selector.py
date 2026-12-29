@@ -367,6 +367,7 @@ def select_station_refill(*, artist_weights: dict[str, int | float],
     back SHORT, and the caller reports that truthfully rather than handing
     over twenty-five songs by one band."""
     from llm_station_builder import allowed, effective_score
+    from track_ratings import LIKED_WEIGHT
 
     result = RefillSelection(requested_count=max(0, int(count)))
     if result.requested_count <= 0:
@@ -486,6 +487,10 @@ def select_station_refill(*, artist_weights: dict[str, int | float],
                         rung.album_window, rung.album_factor)
                     if ident in generated_ids and rung.generated_factor < 1.0:
                         weight *= rung.generated_factor
+                    # a liked song (track_ratings) is drawn a little more
+                    # often; recency, spacing and caps still decide
+                    if (scores.get(ident) or {}).get("rating") == 1:
+                        weight *= LIKED_WEIGHT
                     if rung.familiarity_power > 0:
                         fam = _familiarity(ident)
                         if fam is not None:

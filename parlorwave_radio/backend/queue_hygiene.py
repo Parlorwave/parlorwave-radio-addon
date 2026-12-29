@@ -74,6 +74,17 @@ THE PASS, in order (run_pass):
     latched: it is not the customer's music, and nothing of ours removes
     queue items except this pass.
 
+A VERY LONG FUTURE (more than LARGE_FUTURE items: a restarted queue with
+weeks of history ahead of it again) is read as a PREFIX instead of whole --
+page by page from the head, only as far as it takes to find one pass's worth
+of removable items -- and its closing check is made on that same stretch,
+falling back to the whole queue the moment the stretch does not prove it.
+Sorting asks the sessions database about a snapshot's tokens in one bulk
+read; every delete is still re-proven through the live per-token lookups.
+The time budget is the delete loop's, and the result's `timings` say where
+the rest went. See _read_prefix, _planning_lookups and docs/QUEUE_HYGIENE.md
+("Very large queues").
+
 A head change, an index regression, a refused delete, a transport error, a
 serving-gate disagreement or a delete Music Assistant accepted while still
 naming the item as its next ABORTS the pass -- no continuation across a
@@ -263,6 +274,24 @@ DIAG_ID_CAP = 50
 #: "unreadable", which trips the latch -- so it must never be reachable by
 #: an ordinary queue.
 WHOLE_QUEUE_CAP = 50_000
+#: A future longer than this is read as a PREFIX (see _read_prefix): only
+#: as far from the head as it takes to find one pass's worth of removable
+#: items. Reading and re-reading several thousand items -- tens of
+#: megabytes from Music Assistant, twice a pass -- to remove the 25 nearest
+#: the head is what made a large backlog cost minutes of station lock.
+#: Below it nothing changes: the whole future is read, as always.
+LARGE_FUTURE = 2000
+#: Items per page of a prefix read (Music Assistant's own page size).
+PREFIX_PAGE = 500
+#: How many removable items a prefix read looks for beyond the pass's
+#: delete limit, so the ones a pass must hold back (the item Music
+#: Assistant names as next, one that slid into the buffer) do not leave it
+#: short.
+PREFIX_SPARE = 8
+#: Extra items the closing check of a prefix pass reads past the prefix,
+#: so an insertion made during the pass does not push a protected item out
+#: of view (if one is out of view anyway, the whole queue is read).
+PREFIX_CLOSING_MARGIN = 64
 
 # --- persistent safety latch (sessions.db `meta`) --------------------------------
 
@@ -457,6 +486,87 @@ def _lookups(deps: dict[str, Any], db_path) -> dict[str, Callable]:
         "news_gate": deps.get("news_gate_fn") or news_gate,
         "locked": deps.get("locked_fn") or locked,
     }
+
+
+#: Tokens per IN (...) list when the planning classification asks the
+#: database about a whole queue at once (far below SQLite's variable cap).
+BULK_CHUNK = 400
+
+
+def _bulk_facts(future: list[dict[str, Any]], db_path) -> dict[str, Any]:
+    """What the sessions database says about EVERY program token in
+    `future`, read on ONE connection: which tokens have a dj_breaks row,
+    which have a news_bulletins row, and the retirement kind of each
+    retired one.
+
+    WHY. Classification asks two or three questions per program item, and
+    each answer used to be its own connection. That is nothing for the
+    dozens of items an ordinary future holds, and it is the whole pass on
+    a queue whose restarted history holds thousands of spent ones: on the
+    install that showed it, 4,450 of them took longer to sort than the
+    pass was allowed to run, so no pass ever reached its first delete.
+
+    Raises sqlite3.Error / OSError like every other read here."""
+    dj: list[str] = []
+    news: list[str] = []
+    for item in future:
+        kind, token = media_ref.programming_ref(item_uri(item))
+        if kind and _TOKEN_RE.match(token or ""):
+            (dj if kind == "break" else news).append(token)
+    facts: dict[str, Any] = {"dj_rows": set(), "news_rows": set(),
+                             "retired": {}}
+    if not dj and not news:
+        return facts
+    c = _connect(db_path)
+    try:
+        def ask(sql: str, tokens: list[str]):
+            for i in range(0, len(tokens), BULK_CHUNK):
+                chunk = tokens[i:i + BULK_CHUNK]
+                marks = ",".join("?" * len(chunk))
+                yield from c.execute(sql.format(marks), chunk)
+        facts["dj_rows"] = {r[0] for r in ask(
+            "SELECT token FROM dj_breaks WHERE token IN ({})", dj)}
+        facts["news_rows"] = {r[0] for r in ask(
+            "SELECT token FROM news_bulletins WHERE token IN ({})", news)}
+        facts["retired"] = {r[0]: r[1] for r in ask(
+            "SELECT token, kind FROM retired_program_tokens "
+            "WHERE token IN ({})", dj + news)}
+    finally:
+        c.close()
+    return facts
+
+
+def _planning_lookups(lookups: dict[str, Callable], future: list[dict[str, Any]],
+                      deps: dict[str, Any], db_path) -> dict[str, Callable]:
+    """`lookups`, answering from one bulk read where that is exact.
+
+    FOR THE PLANNING CLASSIFICATION ONLY -- the one that sorts the whole
+    future into candidates. A token with no row is answered "no row"
+    without a query; a token WITH a row is still read through the ordinary
+    per-token function, so the row's shape and meaning have one source;
+    the ledger is answered from the bulk read. Every delete is still
+    re-proven, one item at a time, through the LIVE lookups and the
+    serving gate (see _mutate), so a fact that changed after the bulk read
+    can delay a removal to the next pass and can never cause one.
+
+    An injected lookup (`dj_row_fn`, `news_row_fn`, `retired_kind_fn`) is
+    the caller's own source of truth and is left exactly as it is."""
+    bulk_dj = "dj_row_fn" not in deps
+    bulk_news = "news_row_fn" not in deps
+    bulk_ledger = "retired_kind_fn" not in deps
+    if not (bulk_dj or bulk_news or bulk_ledger):
+        return lookups
+    facts = _bulk_facts(future, db_path)
+    out = dict(lookups)
+    if bulk_dj:
+        out["dj_row"] = lambda t: (lookups["dj_row"](t)
+                                   if t in facts["dj_rows"] else None)
+    if bulk_news:
+        out["news_row"] = lambda t: (lookups["news_row"](t)
+                                     if t in facts["news_rows"] else None)
+    if bulk_ledger:
+        out["retired_kind"] = lambda t: facts["retired"].get(t)
+    return out
 
 
 GATE_LIVE = "live"
@@ -747,6 +857,11 @@ def check_subsequence(protected: list[str], observed: list[str]
 #                      invariant, and the only read that can prove a
 #                      deleted id is gone from EVERYWHERE
 #
+# and, for a future longer than LARGE_FUTURE only, two more that stand in
+# for the first and the last: _read_prefix (the nearest part of the future,
+# as far as one pass's worth of removable items) and _read_span (that same
+# stretch again, for the closing check).
+#
 # `offset` is a LIST POSITION and `limit` is honoured exactly (see
 # ma_queue), which is what makes the two small shapes sound: an item found at
 # page index i of a page requested at offset o sits at list position o + i.
@@ -780,21 +895,29 @@ def _state(queue_id: str, deps: dict[str, Any]) -> dict[str, Any]:
             "next": nxt.get("queue_item_id") if isinstance(nxt, dict) else None,
             # MA's Autoplay switch, read only (None when not reported): what
             # appended a spent tail, for autoplay_watch
-            "autoplay": state.get("autoplay_enabled")}
+            "autoplay": state.get("autoplay_enabled"),
+            # MA's own end-of-queue flag (None when not reported): the one
+            # thing the ended sweep acts on
+            "ended": state.get("ended")}
 
 
-def _read(queue_id: str, deps: dict[str, Any], res: dict[str, Any] | None = None
-          ) -> tuple[dict | None, str]:
+def _read(queue_id: str, deps: dict[str, Any], res: dict[str, Any] | None = None,
+          *, state: dict[str, Any] | None = None) -> tuple[dict | None, str]:
     """One COMPLETE read of the future: (evidence, '') or (None, reason).
     Evidence: {head, current_index, index_in_buffer, state, total,
-    current_position, anchored, future, ids}."""
+    current_position, anchored, future, ids}. `state` is a queue state the
+    caller read a moment ago for this same snapshot (_read_prefix, deciding
+    the future was not one for it); it is used instead of reading again."""
     future_fn = deps.get("future_fn") or ma_queue.read_future_items
-    try:
-        ev = _state(queue_id, deps)
-    except ma_queue.MAQueueError as exc:
-        return None, f"state_unreadable:{str(exc)[:120]}"
-    finally:
-        _count(res, "state")
+    if state is not None:
+        ev = dict(state)
+    else:
+        try:
+            ev = _state(queue_id, deps)
+        except ma_queue.MAQueueError as exc:
+            return None, f"state_unreadable:{str(exc)[:120]}"
+        finally:
+            _count(res, "state")
     if not ev["head"]:
         return None, "no_head_identity"
     try:
@@ -851,6 +974,104 @@ def _locate(queue_id: str, queue_item_id: str, hint: int,
         if it.get("queue_item_id") == queue_item_id:
             return start + i, it
     return None, None
+
+
+def _large_future(ev: dict[str, Any]) -> bool:
+    cur, total = ev.get("current_index"), ev.get("total")
+    for v in (cur, total):
+        if not isinstance(v, int) or isinstance(v, bool):
+            return False
+    return cur >= 0 and total - cur - 1 > LARGE_FUTURE
+
+
+def _read_prefix(queue_id: str, deps: dict[str, Any], res: dict[str, Any],
+                 *, lookups: dict[str, Callable], db_path, want: int
+                 ) -> tuple[dict | None, str, list[dict[str, Any]],
+                            dict | None]:
+    """The NEAREST part of a very long future, read and classified page by
+    page until it holds `want` removable items or the queue ends:
+    (evidence, '', classified, None), or (None, reason, [], state) when
+    this is not a future for a prefix read or the prefix cannot be
+    anchored -- the caller then makes the ordinary complete read, from the
+    queue state already read here when there is one.
+
+    The evidence has the shape _read gives, with `future` and `ids` holding
+    the prefix only, plus `prefix`: {"items", "end_reached"}. The prefix
+    always starts at the item right after the head, so every position in
+    it means what it means in a complete read.
+
+    Anchoring is the probe's: queue_state names the head and its index,
+    and a one-item page at that index must return the head. A queue whose
+    index is not a list position (see _units_consistent) does not anchor
+    and is read the old way."""
+    try:
+        ev = _state(queue_id, deps)
+    except ma_queue.MAQueueError as exc:
+        return None, f"state_unreadable:{str(exc)[:120]}", [], None
+    finally:
+        _count(res, "state")
+    if not ev["head"]:
+        return None, "no_head_identity", [], ev
+    if not _large_future(ev):
+        return None, "not_large", [], ev
+    cur, buf = ev["current_index"], ev["index_in_buffer"]
+    if not isinstance(buf, int) or isinstance(buf, bool):
+        return None, "no_index_in_buffer", [], ev
+    items_fn = _items_fn(deps)
+    try:
+        anchor = items_fn(queue_id, 1, cur)
+        _count(res, "pages")
+        if not anchor or anchor[0].get("queue_item_id") != ev["head"]:
+            return None, "prefix_not_anchored", [], ev
+        future: list[dict[str, Any]] = []
+        classified: list[dict[str, Any]] = []
+        found, end = 0, False
+        while len(future) < WHOLE_QUEUE_CAP:
+            offset = cur + 1 + len(future)
+            chunk = items_fn(queue_id, PREFIX_PAGE, offset)
+            _count(res, "pages")
+            if not chunk:
+                end = True
+                break
+            recs = classify_future(
+                chunk, queue_id=queue_id, current_position=offset - 1,
+                index_in_buffer=buf,
+                lookups=_planning_lookups(lookups, chunk, deps, db_path))
+            for rec in recs:
+                rec["offset"] = rec["position"] - cur - 1
+            future.extend(chunk)
+            classified.extend(recs)
+            found += sum(1 for r in recs if r["action"] == ACT_WOULD_DELETE)
+            if len(chunk) < PREFIX_PAGE:
+                end = True
+                break
+            if found >= want:
+                break
+    except ma_queue.MAQueueError as exc:
+        return None, f"future_unreadable:{str(exc)[:120]}", [], ev
+    ev.update(current_position=cur, future=future, anchored=True,
+              ids=[str(it.get("queue_item_id") or "") for it in future],
+              prefix={"items": len(future), "end_reached": end})
+    return ev, "", classified, None
+
+
+def _read_span(queue_id: str, deps: dict[str, Any], res: dict[str, Any],
+               start: int, length: int) -> list[str] | None:
+    """The ids of `length` items from list position `start`, in order, or
+    None when they cannot be read -- the closing read of a prefix pass."""
+    items_fn = _items_fn(deps)
+    ids: list[str] = []
+    try:
+        while len(ids) < length:
+            chunk = items_fn(queue_id, min(PREFIX_PAGE, length - len(ids)),
+                             start + len(ids))
+            _count(res, "pages")
+            if not chunk:
+                break
+            ids.extend(str(it.get("queue_item_id") or "") for it in chunk)
+    except ma_queue.MAQueueError:
+        return None
+    return ids
 
 
 def _read_whole_queue(queue_id: str, deps: dict[str, Any], *,
@@ -1047,6 +1268,11 @@ def _result(queue_id: str, pass_id: str, mode: str) -> dict[str, Any]:
             "watched_anomalies": None,
             "latch_tripped": False, "counts": {}, "classified": [],
             "reads": {"state": 0, "pages": 0, "full": 0},
+            # seconds, by phase, for a pass that got that far: snapshot_s
+            # (reading the queue), sorting_s (classifying the future),
+            # deletes_s (the delete loop, every re-proof included) and
+            # closing_s (the whole-queue check after a removal)
+            "timings": {},
             "lock_held_s": 0.0, "elapsed_s": 0.0}
 
 
@@ -1133,11 +1359,11 @@ def run_pass(queue_id: str, *, dry_run: bool = False,
     if not dry_run:
         logger.info("queue_hygiene_pass queue=%s policy=%s outcome=%s "
                     "reason=%s deleted=%d skipped=%d candidates=%d "
-                    "remaining=%d lock_held_s=%.3f reads=%s%s%s",
+                    "remaining=%d lock_held_s=%.3f reads=%s timings=%s%s%s",
                     queue_id, res["policy"], res["outcome"], res["reason"],
                     len(res["deleted"]), len(res["skipped"]),
                     res["candidates"], res["remaining"], res["lock_held_s"],
-                    res["reads"],
+                    res["reads"], res["timings"],
                     " (permission bypassed: confirmed queue regression)"
                     if res["permission_bypassed"] else "",
                     " (recovery-only authority)"
@@ -1271,7 +1497,8 @@ def _dry(queue_id, res, *, deps, db_path):
     classified = classify_future(
         ev["future"], queue_id=queue_id,
         current_position=ev["current_position"],
-        index_in_buffer=ev["index_in_buffer"], lookups=lookups)
+        index_in_buffer=ev["index_in_buffer"],
+        lookups=_planning_lookups(lookups, ev["future"], deps, db_path))
     # The belt, reported per would-delete candidate so a dry run can show a
     # lifecycle/serving disagreement before any pass could meet it; and the
     # candidate Music Assistant names as next, which a pass holds back.
@@ -1326,10 +1553,30 @@ def _mutate(queue_id, res, *, now_dt, db_path, deps, lim, clock, t0,
         return
 
     # --- snapshot ----------------------------------------------------------
-    ev, why = _read(queue_id, deps, res)
+    # A very long future is read only as far as this pass can use
+    # (_read_prefix, classified as it is read); anything else -- and a
+    # long future that will not anchor -- gets the one complete read.
+    timings = res["timings"]
+    lookups = _lookups(deps, db_path)
+    t_phase = clock()
+    ev, why, classified, state = _read_prefix(
+        queue_id, deps, res, lookups=lookups, db_path=db_path,
+        want=lim.max_deletes + PREFIX_SPARE)
+    if ev is None:
+        classified = None
+        if state is None:
+            # the queue state itself could not be read: the same answer
+            # the complete read would give, without asking twice
+            res["outcome"], res["reason"] = "unreadable", why
+            return
+        ev, why = _read(queue_id, deps, res, state=state)
+    timings["snapshot_s"] = round(clock() - t_phase, 3)
     if ev is None:
         res["outcome"], res["reason"] = "unreadable", why
         return
+    prefix = ev.get("prefix")
+    if prefix:
+        res["prefix"] = dict(prefix)
     res["snapshot"] = _snapshot_brief(ev)
     if ev["state"] not in SUPPORTED_STATES:
         res["outcome"], res["reason"] = "unsupported_state", str(ev["state"])
@@ -1342,16 +1589,25 @@ def _mutate(queue_id, res, *, now_dt, db_path, deps, lim, clock, t0,
         res["outcome"], res["reason"] = "refused", "index_units_mismatch"
         return
 
-    lookups = _lookups(deps, db_path)
-    classified = classify_future(
-        ev["future"], queue_id=queue_id,
-        current_position=ev["current_position"], index_in_buffer=buf,
-        lookups=lookups)
+    # Sorting the whole future asks the database once (_planning_lookups);
+    # `lookups` itself stays live, and is what every delete is re-proven
+    # against below. (A prefix arrives already sorted: its sorting time is
+    # inside snapshot_s.)
+    if classified is None:
+        t_phase = clock()
+        classified = classify_future(
+            ev["future"], queue_id=queue_id,
+            current_position=ev["current_position"], index_in_buffer=buf,
+            lookups=_planning_lookups(lookups, ev["future"], deps, db_path))
+        timings["sorting_s"] = round(clock() - t_phase, 3)
     # Autoplay refilling with spent program audio is said, never repaired
-    # here: the spent items are removed below like any others
-    res["autoplay_program_tail"] = autoplay_watch.observe(
-        queue_id, autoplay=ev.get("autoplay"), classified=classified,
-        at=now_dt.timestamp(), delete_verdict=V_DELETE)
+    # here: the spent items are removed below like any others. It is a
+    # statement about the END of the queue, so a prefix that stops short
+    # of the end says nothing either way.
+    if not prefix or prefix["end_reached"]:
+        res["autoplay_program_tail"] = autoplay_watch.observe(
+            queue_id, autoplay=ev.get("autoplay"), classified=classified,
+            at=now_dt.timestamp(), delete_verdict=V_DELETE)
     res["counts"] = summarize(classified)
     res["preserved"] = preserved_families(classified)
     res["retained_reasons"] = retained_program_reasons(classified)
@@ -1397,11 +1653,21 @@ def _mutate(queue_id, res, *, now_dt, db_path, deps, lim, clock, t0,
     abort = None
     stamped = False
 
+    # THE TIME BUDGET IS THE DELETES' BUDGET. It used to run from the start
+    # of the pass, snapshot and sorting included, which is the same thing
+    # while those take milliseconds. On a very large queue they do not: a
+    # pass whose reading and sorting alone outlast the budget stopped here
+    # before its first candidate, on every attempt, and a backlog of
+    # thousands never lost one item. What the budget bounds is how long
+    # the pass goes on WRITING; the snapshot and the sorting are measured
+    # and reported on their own (res["timings"]).
+    t_loop = clock()
+
     for n, cand in enumerate(candidates):
         if res["attempted"] >= lim.max_deletes:
             outcome, reason = "bounded", "count_limit"
             break
-        if clock() - t0 >= lim.time_budget_s:
+        if clock() - t_loop >= lim.time_budget_s:
             outcome, reason = "bounded", "time_budget"
             break
         qid = cand["queue_item_id"]
@@ -1542,6 +1808,7 @@ def _mutate(queue_id, res, *, now_dt, db_path, deps, lim, clock, t0,
             abort = (f"{problem}_after_delete", qid)
             break
 
+    timings["deletes_s"] = round(clock() - t_loop, 3)
     if abort:
         outcome, reason = "aborted", f"{abort[0]}:{abort[1]}"
 
@@ -1550,8 +1817,30 @@ def _mutate(queue_id, res, *, now_dt, db_path, deps, lim, clock, t0,
         res["retained_reasons"][s_reason] = res["retained_reasons"].get(s_reason, 0) + 1
 
     # --- closing invariant: only meaningful once something was removed ------
-    if res["attempted"]:
+    # A PREFIX pass proves the same thing on the stretch it worked in: every
+    # removed id gone from it and every protected and watched id still
+    # there, in order. Its deletes named ids found inside the prefix, so
+    # nothing beyond it was ours to disturb. Anything short of that clean
+    # proof -- an unreadable stretch, an id not where it should be -- is
+    # settled the old way, on the whole queue, and only that can latch.
+    closed_on_prefix = False
+    if res["attempted"] and prefix:
+        t_phase = clock()
+        span = _read_span(queue_id, deps, res, ev["current_position"] + 1,
+                          prefix["items"] + PREFIX_CLOSING_MARGIN)
+        if span is not None:
+            in_span = set(span)
+            closed_on_prefix = (
+                not any(i in in_span for i in res["deleted"])
+                and check_subsequence(protected, span)["ok"]
+                and check_subsequence(watched, span)["ok"])
+        timings["closing_s"] = round(clock() - t_phase, 3)
+        res["closing"] = "prefix" if closed_on_prefix else "whole_queue"
+    if res["attempted"] and not closed_on_prefix:
+        t_phase = clock()
         observed = _read_whole_queue(queue_id, deps, res=res)
+        timings["closing_s"] = round(
+            timings.get("closing_s", 0.0) + clock() - t_phase, 3)
         if observed is None:
             detail = {"deleted": list(res["deleted"]),
                       "attempted": res["attempted"],
@@ -1608,6 +1897,13 @@ def _mutate(queue_id, res, *, now_dt, db_path, deps, lim, clock, t0,
     reached = len(res["deleted"]) + len(res["unconfirmed"]) + len(res["skipped"])
     res["remaining"] = max(0, len(candidates) - reached) + len(res["unconfirmed"])
     res["more_remaining"] = res["remaining"] > 0
+    if prefix and not prefix["end_reached"]:
+        # The queue goes on past what this pass read. `remaining` counts
+        # what it SAW; whether more lies beyond is for the next pass to
+        # read, so a pass that finished its prefix is bounded, not done.
+        res["more_remaining"] = True
+        if outcome == "completed":
+            outcome, reason = "bounded", "prefix_limit"
     res["outcome"], res["reason"] = outcome, reason
 
 
@@ -1651,6 +1947,553 @@ def _position_of(ev: dict[str, Any], queue_item_id: str) -> int | None:
 
 
 # --- status ---------------------------------------------------------------------------
+
+# --- an ENDED queue: the history sweep ---------------------------------------------
+#
+# WHY IT EXISTS. Everything above works on the FUTURE of a PLAYING queue,
+# because that is all Music Assistant lets anyone touch while it plays: a
+# delete at or below the buffered index is ignored. So what a station has
+# said stays in the queue behind the head, a few dozen items a day, for as
+# long as the queue lives -- harmless there, and every one of them in front
+# of the listener again the moment the queue starts over.
+#
+# A queue that has PLAYED TO ITS END is the one moment that is different.
+# Music Assistant marks it `ended`, parks its position on the last item and
+# CLEARS the buffered index, and with no buffered index its delete accepts
+# any item. Nothing is playing, so there is nothing to interrupt and no
+# "next" item a player may already hold. The sweep uses that moment to
+# remove what is spent from the WHOLE queue, history included, so that
+# pressing play starts a queue with nothing of ours left in it.
+#
+# WHAT IT IS NOT. Not a clear, a rebuild or a reorder: the same one verb,
+# one positively-owned and positively-spent item at a time, each re-proven
+# through the live lookups and the serving gate between two looks at the
+# queue. Not for a queue that is merely stopped or paused: Music Assistant
+# keeps its buffered index there and would ignore the deletes. And not on
+# by default (MUSICBRAIN_QUEUE_HYGIENE_ENDED).
+#
+# WHAT A DELETE DOES TO AN ENDED QUEUE (Music Assistant 2.10.14 source; the
+# Lab confirms each on a real server before this is switched on anywhere):
+#
+#   * it is accepted at any index, because the buffered index is None;
+#   * `ended` stays set, so a play command still starts over from the
+#     first item -- which is why the sweep STOPS FOR GOOD, with a durable
+#     block, the first time a delete is seen to clear `ended` (a server
+#     that does that would resume on the parked last item instead);
+#   * the parked position is not renumbered, so `current_index` is left
+#     past the end of the shorter list. Nothing on the restart path reads
+#     it, and the parked item itself is never removed.
+#
+# A LISTENER PRESSING PLAY while a slice runs: every delete sits between
+# two looks that must both still say ended, idle and unbuffered, with the
+# same parked item and the item count the sweep expects. A restart sets
+# the buffered index before it does anything else, so the next look sees
+# it and the slice stops; a delete that lands in that instant is ignored
+# by Music Assistant (its committed index is still the parked last item),
+# which the sweep reads as a refusal and stops on. The first items of the
+# queue are never the sweep's (ENDED_HEAD_GUARD): they are what a
+# restarted player takes first, and the playing-queue pass, with its own
+# next-item protection, owns them.
+#
+# NOTHING IS REMEMBERED THAT MATTERS. A slice reads the queue as it is.
+# `start` is only where to begin looking; a wrong or forgotten one costs
+# reading, never correctness.
+
+#: Music Assistant server versions on which the behaviour above has been
+#: read from source AND confirmed on a real server. Any other version is
+#: refused: an ended queue is not a place to find out.
+#: 2.10.15 (Lab 2026-12-06, ended-queue-53ebc5b6 05-ma-diff): its queue,
+#: stream, player, builtin-provider and Squeezelite code is byte-identical to
+#: 2.10.14. 2.11.0rc3 (Lab 2026-12-07, ma211-migration-ended-queue: every
+#: fact above re-read in the rc3 source, L1/L2/L4/L6/L9 passed with and
+#: without Continuous, the F1 restart had no silence). An exact-string list:
+#: 2.11.0 final gets its own entry only after one pass of its own.
+ENDED_MA_VERSIONS = ("2.10.14", "2.10.15", "2.11.0rc3")
+#: Queue states an ended queue may be in (Music Assistant reports idle).
+ENDED_STATES = ("idle",)
+#: Items at the very start of the queue the sweep leaves alone.
+ENDED_HEAD_GUARD = 2
+#: ...except (Lab F1, 2026-12-06) a spent item at position 1 behind a SONG at
+#: position 0. A Flow player buffers position 1 the moment play is pressed;
+#: the playing-queue pass then protects it as the next item and it is served
+#: as retired audio: about 6.5 s of silence at the first transition. Without
+#: Flow the restart path removes it. So while the queue is still ended (every
+#: delete keeps the same looks), a spent break right behind a song goes now;
+#: position 0, and position 1 behind anything that is not a song, stay.
+ENDED_HEAD_GUARD_BEHIND_A_SONG = 1
+
+
+def _ended_head_guard(first_is_song: bool | None) -> int:
+    """How many leading items this slice leaves alone: one when position 0
+    was read and is a song, else ENDED_HEAD_GUARD."""
+    return ENDED_HEAD_GUARD_BEHIND_A_SONG if first_is_song is True \
+        else ENDED_HEAD_GUARD
+#: The durable "never again" row: written when a delete is seen to clear
+#: `ended`, read by every sweep, cleared only by clear_ended_block.
+ENDED_BLOCK_KEY = "queue_hygiene:ended_sweep_blocked"
+ENDED_CLEARED_BY_DELETE = "ended_cleared_by_delete"
+
+
+#: A private trial's switch, as programming_calendar.on: this (empty) file in
+#: the station's data folder turns the ended sweep on without rebuilding the
+#: add-on; removing it turns it off at the next look. The environment's
+#: MUSICBRAIN_QUEUE_HYGIENE_ENDED=1 also turns it on; "0" there wins over the
+#: file. The playback.queue_hygiene permission is still required either way.
+#: (Read in config, which owns the fail-closed reading.)
+ENDED_TRIAL_SWITCH = "queue_hygiene_ended.on"
+
+
+def ended_cleanup_enabled() -> bool:
+    """Is the ended sweep switched on for this process
+    (config.queue_hygiene_ended, or the ENDED_TRIAL_SWITCH file)? Any
+    failure to read the configuration or the folder is 'no'."""
+    import config
+    return config.queue_hygiene_ended(switch_file=ENDED_TRIAL_SWITCH)
+
+
+def ended_block(db_path=None) -> dict[str, Any] | None:
+    """The durable block, or None. An unreadable row is a block."""
+    try:
+        raw = _meta_get(ENDED_BLOCK_KEY, db_path)
+    except (sqlite3.Error, OSError):
+        return {"reason": "block_unreadable"}
+    if not raw:
+        return None
+    try:
+        got = json.loads(raw)
+        return got if isinstance(got, dict) else {"reason": "block_unreadable"}
+    except ValueError:
+        return {"reason": "block_unreadable"}
+
+
+def clear_ended_block(db_path=None) -> bool:
+    """Remove the durable block (an operator's decision, after the Music
+    Assistant behaviour that caused it has been understood)."""
+    had = ended_block(db_path) is not None
+    _meta_set(ENDED_BLOCK_KEY, None, db_path)
+    return had
+
+
+def _default_ma_version() -> str:
+    ident = ma_queue.ma_server_identity()
+    return str((ident or {}).get("server_version") or "")
+
+
+def _default_attachment(queue_id: str, db_path) -> bool:
+    """Has Parlorwave served this queue -- now, or before it ended? An
+    ended queue's session is usually over, so a past one counts; ownership
+    of each ITEM is still proven item by item."""
+    return bool(_default_authority(queue_id)) or _prior_attachment(queue_id, db_path)[0]
+
+
+def _ended_problem(ev: dict[str, Any], parked: str | None = None,
+                   total: int | None = None) -> str:
+    """'' while the queue is still the ended, idle, unbuffered queue the
+    sweep may touch (and, when given, still parked on the same item with
+    the expected number of items); else why not."""
+    if ev.get("state") not in ENDED_STATES:
+        return "state_changed"
+    if ev.get("index_in_buffer") is not None:
+        return "buffered_again"
+    if ev.get("ended") is not True:
+        return "no_longer_ended"
+    if parked is not None and (ev.get("head") or "") != parked:
+        return "position_moved"
+    if total is not None and ev.get("total") != total:
+        return "items_changed"
+    return ""
+
+
+def sweep_ended(queue_id: str, *, start: int = 0, now: datetime | None = None,
+                db_path=None, deps: dict[str, Any] | None = None,
+                limits: Limits | None = None) -> dict[str, Any]:
+    """ONE bounded slice of the ended sweep over `queue_id`: at most
+    `limits.max_deletes` spent program items removed, found by reading
+    pages from list position `start` onwards. Returns a result dict in the
+    shape run_pass gives, with `mode` "ended_sweep", `scan`
+    ({from, items, end_reached}) and `next_start` (where the next slice
+    may begin looking).
+
+    Gates, in order, each fail-closed: the process switch, the
+    playback.queue_hygiene permission, the safety latch, the durable
+    block, a verified Music Assistant version, a past or present
+    attachment to this queue, the station mutation lock (never waited
+    for), no refill or Start Radio in flight, and the queue itself:
+    ended, idle, unbuffered. Operational failures come back as results; a
+    programming defect propagates, as in run_pass."""
+    deps = dict(deps or {})
+    lim = limits or Limits()
+    clock = deps.get("clock") or time.monotonic
+    now_dt = now or datetime.now()
+    res = _result(queue_id, uuid.uuid4().hex, "ended_sweep")
+    res["scan"] = None
+    res["next_start"] = max(0, int(start))
+    t0 = clock()
+    try:
+        _sweep_gated(queue_id, res, start=max(0, int(start)), now_dt=now_dt,
+                     db_path=db_path, deps=deps, lim=lim, clock=clock)
+    except _OPERATIONAL as exc:
+        logger.warning("queue hygiene ended sweep %s stopped: %s",
+                       res["pass_id"][:8], exc, exc_info=True)
+        res["outcome"], res["reason"] = "error", str(exc)[:200]
+    res["elapsed_s"] = round(clock() - t0, 3)
+    if res["outcome"] != "disabled":
+        logger.info("queue_hygiene_ended_sweep queue=%s outcome=%s reason=%s "
+                    "deleted=%d skipped=%d candidates=%d remaining=%d "
+                    "scan=%s lock_held_s=%.3f reads=%s timings=%s",
+                    queue_id, res["outcome"], res["reason"],
+                    len(res["deleted"]), len(res["skipped"]),
+                    res["candidates"], res["remaining"], res["scan"],
+                    res["lock_held_s"], res["reads"], res["timings"])
+    return res
+
+
+def _sweep_gated(queue_id, res, *, start, now_dt, db_path, deps, lim, clock):
+    if not queue_id:
+        res["outcome"], res["reason"] = "refused", "no_queue_id"
+        return
+    if not (deps.get("ended_enabled_fn") or ended_cleanup_enabled)():
+        res["outcome"], res["reason"] = "disabled", "ended_cleanup_off"
+        return
+    settings_fn = deps.get("settings_fn")
+    if settings_fn is None:
+        import settings
+        settings_fn = settings.queue_hygiene_permitted
+    if not settings_fn():
+        res["outcome"], res["reason"] = "disabled", "queue_hygiene_off"
+        return
+    latch = latch_state(db_path)
+    if latch is not None:
+        res["outcome"] = "latched"
+        res["reason"] = str(latch.get("reason") or "tripped")
+        return
+    block = ended_block(db_path)
+    if block is not None:
+        res["outcome"] = "refused"
+        res["reason"] = f"ended_sweep_blocked:{block.get('reason') or ''}"
+        return
+    version = (deps.get("ma_version_fn") or _default_ma_version)()
+    if version not in ENDED_MA_VERSIONS:
+        res["outcome"] = "refused"
+        res["reason"] = f"ma_version_unverified:{version or 'unknown'}"
+        return
+    attached = deps.get("attachment_fn")
+    if not (attached(queue_id) if attached is not None
+            else _default_attachment(queue_id, db_path)):
+        res["outcome"], res["reason"] = "refused", "not_attached"
+        return
+    lock = deps.get("lock_fn") or _default_lock
+    try:
+        held = lock(lim.lock_wait_s)
+        held.__enter__()
+    except station_lock.StationMutationBusy as exc:
+        res["outcome"], res["reason"] = "lock_busy", str(exc)[:120]
+        return
+    t_lock = clock()
+    try:
+        _sweep(queue_id, res, start=start, version=version, now_dt=now_dt,
+               db_path=db_path, deps=deps, lim=lim, clock=clock)
+    finally:
+        res["lock_held_s"] = round(clock() - t_lock, 3)
+        held.__exit__(None, None, None)
+
+
+def _first_is_song_now(queue_id, items_fn, lookups, res) -> bool:
+    """A fresh read of position 0: is it a song (not ParlorWave's)? Any
+    doubt -- unreadable, empty, one of ours -- is no, and the head guard
+    keeps the item."""
+    try:
+        page = items_fn(queue_id, 1, 0)
+        _count(res, "pages")
+    except ma_queue.MAQueueError:
+        return False
+    if not page:
+        return False
+    return not classify_item(page[0], queue_id=queue_id, lookups=lookups)["kind"]
+
+
+def _ended_look(queue_id, deps, res) -> tuple[dict | None, str]:
+    try:
+        ev = _state(queue_id, deps)
+    except ma_queue.MAQueueError as exc:
+        return None, f"state_unreadable:{str(exc)[:120]}"
+    finally:
+        _count(res, "state")
+    return ev, ""
+
+
+def _sweep(queue_id, res, *, start, version, now_dt, db_path, deps, lim, clock):
+    """Inside the station mutation lock."""
+    delete_fn = deps.get("delete_fn") or ma_queue.delete_queue_item
+    items_fn = _items_fn(deps)
+    timings = res["timings"]
+
+    exclusion = (deps.get("exclusion_fn") or _default_exclusion)(queue_id)
+    if exclusion:
+        res["outcome"], res["reason"] = "excluded", exclusion
+        return
+
+    ev, why = _ended_look(queue_id, deps, res)
+    if ev is None:
+        res["outcome"], res["reason"] = "unreadable", why
+        return
+    res["snapshot"] = {"head": ev["head"], "current_index": ev["current_index"],
+                       "index_in_buffer": ev["index_in_buffer"],
+                       "state": ev["state"], "total": ev["total"],
+                       "ended": ev["ended"]}
+    problem = _ended_problem(ev)
+    if problem:
+        res["outcome"], res["reason"] = "not_ended", problem
+        return
+    total = ev["total"]
+    if not isinstance(total, int) or isinstance(total, bool) or total <= 0:
+        res["outcome"], res["reason"] = "not_ended", "no_items"
+        return
+    parked = ev["head"] or ""
+    held_back = {parked, ev["next"] or ""}
+    start = min(start, total)
+
+    # --- read and sort, page by page, from `start` -----------------------------------
+    lookups = _lookups(deps, db_path)
+    want = lim.max_deletes + PREFIX_SPARE
+    t_phase = clock()
+    span_ids: list[str] = []
+    protected: list[str] = []
+    watched: list[str] = []
+    candidates: list[dict[str, Any]] = []
+    end = False
+    first_is_song: bool | None = None
+    try:
+        while len(span_ids) < WHOLE_QUEUE_CAP:
+            offset = start + len(span_ids)
+            chunk = items_fn(queue_id, PREFIX_PAGE, offset)
+            _count(res, "pages")
+            if not chunk:
+                end = True
+                break
+            plan = _planning_lookups(lookups, chunk, deps, db_path)
+            for i, item in enumerate(chunk):
+                rec = classify_item(item, queue_id=queue_id, lookups=plan)
+                rec["position"] = offset + i
+                qid = rec["queue_item_id"]
+                span_ids.append(qid)
+                if rec["position"] == 0:
+                    first_is_song = not rec["kind"]
+                if not rec["kind"]:
+                    protected.append(qid)
+                elif (rec["verdict"] == V_DELETE
+                      and rec["position"] >= _ended_head_guard(first_is_song)
+                      and qid not in held_back):
+                    candidates.append(rec)
+                else:
+                    watched.append(qid)
+            if len(chunk) < PREFIX_PAGE:
+                end = True
+                break
+            if len(candidates) >= want:
+                break
+    except ma_queue.MAQueueError as exc:
+        res["outcome"] = "unreadable"
+        res["reason"] = f"queue_unreadable:{str(exc)[:120]}"
+        return
+    timings["snapshot_s"] = round(clock() - t_phase, 3)
+    res["scan"] = {"from": start, "items": len(span_ids), "end_reached": end}
+    res["candidates"] = len(candidates)
+    res["protected_count"] = len(protected)
+    res["watched_count"] = len(watched)
+    if not candidates:
+        res["next_start"] = start + len(span_ids)
+        res["outcome"], res["reason"] = "no_candidates", ""
+        return
+
+    outcome, reason = "completed", ""
+    abort = None
+    t_loop = clock()
+    for n, cand in enumerate(candidates):
+        if res["attempted"] >= lim.max_deletes:
+            outcome, reason = "bounded", "count_limit"
+            break
+        if clock() - t_loop >= lim.time_budget_s:
+            outcome, reason = "bounded", "time_budget"
+            break
+        qid = cand["queue_item_id"]
+
+        # --- still the ended queue, before anything slower --------------------------
+        fresh, why = _ended_look(queue_id, deps, res)
+        if fresh is None:
+            abort = ("reread_failed", why)
+            break
+        problem = _ended_problem(fresh, parked, total)
+        if problem:
+            abort = (problem, qid)
+            break
+        try:
+            pos, item = _locate(queue_id, qid, cand["position"], deps, res)
+        except ma_queue.MAQueueError as exc:
+            abort = ("locate_failed", f"{qid}:{str(exc)[:120]}")
+            break
+        if pos is None:
+            res["skipped"].append({"queue_item_id": qid, "reason": "disappeared"})
+            continue
+        if pos < ENDED_HEAD_GUARD and not (
+                pos >= ENDED_HEAD_GUARD_BEHIND_A_SONG
+                and _first_is_song_now(queue_id, items_fn, lookups, res)):
+            res["skipped"].append({"queue_item_id": qid, "reason": "head_guard"})
+            continue
+        again = classify_item(item, queue_id=queue_id, lookups=lookups)
+        if again["verdict"] != V_DELETE or again["token"] != cand["token"]:
+            res["skipped"].append({"queue_item_id": qid,
+                                   "reason": f"no_longer_stale:{again['reason']}"})
+            continue
+        belt = _belt(again, lookups)
+        if belt != GATE_RETIRED:
+            abort = (f"serving_gate_{belt}", qid)
+            break
+
+        # --- the last look, then THE ONE WRITE, then prove it -----------------------
+        last, why = _ended_look(queue_id, deps, res)
+        if last is None:
+            abort = ("reread_failed", why)
+            break
+        problem = _ended_problem(last, parked, total)
+        if problem:
+            abort = (problem, qid)
+            break
+        res["attempted"] += 1
+        try:
+            delete_fn(queue_id, qid)
+        except ma_queue.MAQueueError as exc:
+            abort = ("delete_error", f"{qid}:{str(exc)[:120]}")
+            break
+        verify, why = _ended_look(queue_id, deps, res)
+        if verify is None:
+            abort = ("verify_unreadable", why)
+            break
+        try:
+            still, _ = _locate(queue_id, qid, pos, deps, res)
+        except ma_queue.MAQueueError as exc:
+            abort = ("verify_unreadable", f"{qid}:{str(exc)[:120]}")
+            break
+        if still is not None:
+            # still there: refused (a restart was already under way), no retry
+            abort = ("delete_refused", qid)
+            break
+        res["deleted"].append(qid)
+        total -= 1
+        for later in candidates[n + 1:]:
+            if later["position"] > pos:
+                later["position"] -= 1
+        problem = _ended_problem(verify, parked, total)
+        if problem == "no_longer_ended" and not _ended_problem(
+                dict(verify, ended=True), parked, total):
+            # Nothing else changed: the delete itself cleared `ended`. This
+            # server would now resume on the parked last item instead of
+            # starting over, so the sweep must never run against it again.
+            _meta_set(ENDED_BLOCK_KEY, json.dumps(
+                {"reason": ENDED_CLEARED_BY_DELETE, "at": _iso(now_dt),
+                 "queue_id": queue_id, "ma_version": version}), db_path)
+            logger.error("queue_hygiene_ended_sweep_blocked queue=%s "
+                         "reason=%s ma_version=%s (a delete cleared Music "
+                         "Assistant's ended flag; the ended sweep is off "
+                         "until an operator clears the block)", queue_id,
+                         ENDED_CLEARED_BY_DELETE, version)
+            abort = (ENDED_CLEARED_BY_DELETE, qid)
+            break
+        if problem:
+            abort = (f"{problem}_after_delete", qid)
+            break
+
+    timings["deletes_s"] = round(clock() - t_loop, 3)
+    if abort:
+        outcome, reason = "aborted", f"{abort[0]}:{abort[1]}"
+    for s in res["skipped"]:
+        key = s.get("reason") or "skipped"
+        res["retained_reasons"][key] = res["retained_reasons"].get(key, 0) + 1
+
+    # --- closing: the stretch that was read, then the whole queue if in doubt ---
+    if res["attempted"]:
+        t_phase = clock()
+        span = _read_span(queue_id, deps, res, start,
+                          len(span_ids) + PREFIX_CLOSING_MARGIN)
+        clean = False
+        if span is not None:
+            in_span = set(span)
+            clean = (not any(i in in_span for i in res["deleted"])
+                     and check_subsequence(protected, span)["ok"]
+                     and check_subsequence(watched, span)["ok"])
+        res["closing"] = "span" if clean else "whole_queue"
+        if not clean:
+            outcome, reason = _close_sweep_on_whole_queue(
+                queue_id, res, deps, protected, watched, outcome, reason,
+                now_dt=now_dt, db_path=db_path)
+        timings["closing_s"] = round(clock() - t_phase, 3)
+
+    reached = len(res["deleted"]) + len(res["unconfirmed"]) + len(res["skipped"])
+    res["remaining"] = max(0, len(candidates) - reached) + len(res["unconfirmed"])
+    res["more_remaining"] = res["remaining"] > 0 or not end
+    if outcome == "completed" and res["more_remaining"]:
+        outcome, reason = "bounded", "scan_limit"
+    # Where the next slice may begin looking: the first candidate this one
+    # did not reach, else the end of what it read (less what it removed).
+    left = [c["position"] for c in candidates[reached:]]
+    res["next_start"] = max(0, (min(left) if left else
+                                start + len(span_ids) - len(res["deleted"]))
+                            - LOCATE_WINDOW)
+    res["outcome"], res["reason"] = outcome, reason
+
+
+def _close_sweep_on_whole_queue(queue_id, res, deps, protected, watched,
+                                outcome, reason, *, now_dt, db_path
+                                ) -> tuple[str, str]:
+    """The closing check of a sweep slice on the WHOLE queue, with the
+    latch rules of a playing-queue pass: an unreadable queue after a
+    removal, or a protected id missing or out of order, trips the latch; a
+    removed id still present is unconfirmed; a watched id that changed is
+    reported."""
+    observed = _read_whole_queue(queue_id, deps, res=res)
+    if observed is None:
+        trip_latch(LATCH_CLOSING_UNREADABLE, queue_id=queue_id,
+                   pass_id=res["pass_id"],
+                   detail={"deleted": list(res["deleted"]),
+                           "attempted": res["attempted"],
+                           "pass_outcome": f"{outcome}:{reason}",
+                           "mode": "ended_sweep"},
+                   now=now_dt, db_path=db_path)
+        res["latch_tripped"] = True
+        return "latch_tripped", LATCH_CLOSING_UNREADABLE
+    seen = set(observed)
+    res["unconfirmed"] = [i for i in res["deleted"] if i in seen]
+    if res["unconfirmed"]:
+        res["deleted"] = [i for i in res["deleted"] if i not in seen]
+        outcome, reason = "aborted", f"delete_unconfirmed:{res['unconfirmed'][0]}"
+    check = check_subsequence(protected, observed)
+    if not check["ok"]:
+        trip_latch(LATCH_PROTECTED_VIOLATED, queue_id=queue_id,
+                   pass_id=res["pass_id"],
+                   detail={"missing": check["missing"][:DIAG_ID_CAP],
+                           "missing_count": len(check["missing"]),
+                           "reordered": check["reordered"][:DIAG_ID_CAP],
+                           "reordered_count": len(check["reordered"]),
+                           "protected_count": len(protected),
+                           "observed_count": len(observed),
+                           "deleted": list(res["deleted"])[:DIAG_ID_CAP],
+                           "attempted": res["attempted"],
+                           "pass_outcome": f"{outcome}:{reason}",
+                           "mode": "ended_sweep"},
+                   now=now_dt, db_path=db_path)
+        res["latch_tripped"] = True
+        return "latch_tripped", LATCH_PROTECTED_VIOLATED
+    watch = check_subsequence(watched, observed)
+    if not watch["ok"]:
+        res["watched_anomalies"] = {"missing": watch["missing"][:DIAG_ID_CAP],
+                                    "reordered": watch["reordered"][:DIAG_ID_CAP]}
+        logger.warning("queue_hygiene_watched_item_changed queue=%s pass=%s "
+                       "missing=%d reordered=%d (ended sweep; not the "
+                       "customer's music; not latched)", queue_id,
+                       res["pass_id"][:8], len(watch["missing"]),
+                       len(watch["reordered"]))
+    return outcome, reason
+
 
 def status(db_path=None) -> dict[str, Any]:
     """Compact read-only state for a status surface: permission, latch,

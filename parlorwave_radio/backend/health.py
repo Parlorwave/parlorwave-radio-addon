@@ -85,7 +85,7 @@ def writer_block(writer: dict[str, Any],
     # started, and the reason its latest answers were no break, if that is
     # what they were. Reachable is the health probe; written is writing.
     record = _planner_backoff() if llm else {}
-    return {
+    out = {
         "configured": True,       # the deterministic writer always is
         "provider": writer["provider"] if llm else "deterministic",
         "fallback": "deterministic" if llm else None,
@@ -102,6 +102,23 @@ def writer_block(writer: dict[str, Any],
         "llm_last_failure": ((record.get("last_failure") or None)
                              if llm and int(record.get("failures") or 0) else None),
     }
+    fallback = writer.get("fallback") if llm else None
+    if isinstance(fallback, dict):
+        # A FALLBACK WRITER is configured (settings services.writer.fallback):
+        # its model, and how often it has answered for the primary since
+        # start (llm_adapter.call_writer). Absent when none is configured,
+        # so this block is unchanged for every installation without one.
+        # Never the address, never the key.
+        try:
+            from inference import llm_adapter
+            used = llm_adapter.fallback_state()
+        except Exception:  # noqa: BLE001 - telemetry is never load-bearing
+            used = {}
+        out["fallback_writer"] = {"model": fallback.get("model") or None,
+                                  "used": int(used.get("used") or 0),
+                                  "failed": int(used.get("failed") or 0),
+                                  "last": used.get("last")}
+    return out
 
 
 def writer_problem(writer: dict[str, Any], llm_probe: dict[str, Any] | None
@@ -317,7 +334,7 @@ def outputs_problems(dj: dict[str, Any],
     who picked the other speaker must be told. Without `obs` the answer is
     exactly what it was before it was added."""
     out: list[dict[str, Any]] = []
-    outputs = (dj or {}).get("outputs") or {}
+    outputs = _listed_outputs((dj or {}).get("outputs") or {})
     enabled = [o for o in (outputs.get("enabled") or []) if o]
     selected = (outputs.get("default_request_output") or "").strip()
     dj_on = bool((dj or {}).get("enabled"))
@@ -349,6 +366,33 @@ def outputs_problems(dj: dict[str, Any],
     return out
 
 
+def _listed_outputs(outputs: dict[str, Any]) -> dict[str, Any]:
+    """Stored output ids as MA's reads show them now (player_identity PI-1);
+    the block as stored when that fails."""
+    try:
+        import player_identity
+        return player_identity.listed_outputs(outputs) or {}
+    except Exception:  # noqa: BLE001
+        return outputs
+
+
+def player_identity_problems(dj: dict[str, Any]) -> list[dict[str, Any]]:
+    """Speakers MA no longer lists under the id ParlorWave stored, nor under
+    any id MA links to it (player_identity), and old ids MA now links to more
+    than one player. Empty until MA's player list was read once in this
+    process, and never raises: a diagnosis never breaks the report."""
+    try:
+        import player_identity
+        outputs = (dj or {}).get("outputs") or {}
+        refs = [o for o in (outputs.get("enabled") or []) if isinstance(o, str)]
+        sel = outputs.get("default_request_output")
+        if isinstance(sel, str) and sel:
+            refs.append(sel)
+        return player_identity.problems(refs)
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def _station_speaker_differs(outputs: dict[str, Any],
                              obs: dict[str, Any] | None
                              ) -> dict[str, Any] | None:
@@ -362,6 +406,7 @@ def _station_speaker_differs(outputs: dict[str, Any],
     if obs.get("target_reason") != "active_session":
         return None
     station = str(obs.get("resolved_queue_id") or obs.get("queue_id") or "").strip()
+    outputs = _listed_outputs(outputs)
     enabled = [o for o in (outputs.get("enabled") or []) if o]
     selected = str(outputs.get("default_request_output") or "").strip()
     if not station or not selected or selected not in enabled \
@@ -707,6 +752,7 @@ def report(cfg: _config.Config | None = None,
     problems.extend(ha_probs)
     problems.extend(selected_provider_problems(cfg, route, tts=tts_block))
     problems.extend(outputs_problems(dj, obs))
+    problems.extend(player_identity_problems(dj))
     problems.extend(observer_problems(cfg, obs))
     problems.extend(autoplay_watch.problems())
     problems.extend(_config.feature_problems(cfg))
@@ -724,6 +770,17 @@ def report(cfg: _config.Config | None = None,
         problems.extend(announcements.health_problems())
     except Exception:  # noqa: BLE001 - a diagnosis never breaks the report
         pass
+    if probe.get("ok"):
+        # Announce Now on a speaker set above Music Assistant's announce-
+        # volume cap (a warning). Two read-only MA calls, and only when MA
+        # answered the probe: a server that is down adds no waits here.
+        try:
+            import announce_now
+            vp = announce_now.volume_cap_problem()
+            if vp:
+                problems.append(vp)
+        except Exception:  # noqa: BLE001 - a diagnosis never breaks the report
+            pass
     if tts_block["configured"]:
         # config.feature_problems reads the environment and is deliberately
         # pure, so it cannot see a voice engine that lives in settings. An

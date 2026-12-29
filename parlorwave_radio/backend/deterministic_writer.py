@@ -38,8 +38,9 @@ So it uses a typed STRUCTURAL FRAME MODEL:
 
 from __future__ import annotations
 
+import re
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from break_packet import BreakPacket, PURPOSE_STATION_REQUEST
@@ -446,6 +447,67 @@ GREETINGS = {
     "evening": "Good evening.",
 }
 
+#: Station Sign-On (welcome back): the opener of the first break after the
+#: listener comes back -- a greeting for the daypart, the station and the
+#: day. Worded per welcome session (Owner 12-04: not the identical phrase
+#: every time), chosen by the usual seed from when the session opened, so
+#: the same session always reads the same. The overnight hours (10 PM to
+#: 5 AM) have no "good ..." greeting: only the neutral ones. The first of
+#: each pool is the canonical wording (no session key).
+SIGN_ON_GREETINGS = {
+    "morning": ("Good morning", "Morning", "Hello"),
+    "afternoon": ("Good afternoon", "Hello", "Hi there"),
+    "evening": ("Good evening", "Evening", "Hello"),
+}
+SIGN_ON_GREETING_OVERNIGHT = "Hello"
+SIGN_ON_GREETINGS_NEUTRAL = (SIGN_ON_GREETING_OVERNIGHT, "Hi there",
+                             "Hey there")
+#: Every wording greets, says "welcome back", names the station and -- when
+#: the station clock is known -- the day.
+SIGN_ON_LINES = (
+    ("so.line.and_welcome",
+     "{greeting}, and welcome back to {station} on this {weekday}."),
+    ("so.line.happy_day",
+     "{greeting}, and welcome back to {station}. Happy {weekday}."),
+    ("so.line.listening",
+     "{greeting}, and welcome back. You're listening to {station} on a {weekday}."),
+)
+SIGN_ON_LINES_NO_DAY = (
+    ("so.line.and_welcome", "{greeting}, and welcome back to {station}."),
+    ("so.line.glad", "{greeting}, and welcome back to {station}. Glad you're here."),
+    ("so.line.listening",
+     "{greeting}, and welcome back. You're listening to {station}."),
+)
+SIGN_ON = SIGN_ON_LINES[0][1]
+SIGN_ON_NO_DAY = SIGN_ON_LINES_NO_DAY[0][1]
+
+
+def _sign_on_seed(key: str | None) -> int | None:
+    return _seed("sign_on", str(key)) if key else None
+
+
+def sign_on_greeting(daypart: str | None, key: str | None = None) -> str:
+    """The welcome's greeting for the daypart ('Good morning', 'Evening',
+    'Hello', ...): the canonical one without a session `key`, else the
+    session's own. Overnight (or an unknown daypart) only neutral ones."""
+    pool = SIGN_ON_GREETINGS.get(str(daypart or ""), SIGN_ON_GREETINGS_NEUTRAL)
+    seed = _sign_on_seed(key)
+    return pool[0] if seed is None else pool[seed % len(pool)]
+
+
+def sign_on_line(station: str, daypart: str | None = None,
+                 weekday: str | None = None, key: str | None = None) -> str:
+    """The station's own welcome-back sentence, from supplied values only:
+    no weekday (an unknown station clock) leaves the day out. `key` (when
+    the welcome session opened) picks the session's wording; without it,
+    the canonical one."""
+    greeting = sign_on_greeting(daypart, key)
+    pool = SIGN_ON_LINES if weekday else SIGN_ON_LINES_NO_DAY
+    seed = _sign_on_seed(key)
+    tpl = pool[0][1] if seed is None else pool[(seed // 7) % len(pool)][1]
+    return tpl.format(greeting=greeting, station=station,
+                      weekday=weekday or "")
+
 CLOCK = (
     ("clock.its", "It's {t}."),
     ("clock.the_time_is", "The time is {t}."),
@@ -487,8 +549,10 @@ def _station_named(p: BreakPacket) -> bool:
     (writer_guard.UNKNOWN_NEXT_NAMED) fires only on a break with no next
     track, and there the station name is a capitalised name that appears
     in no listed fact, so the guard correctly reads it as an invented act.
+    A welcome-back break has already named the station in its opener.
     """
-    return bool(p.next_name)
+    return bool(p.next_name) and not (
+        p.sign_on and (p.sign_on.get("line") or p.sign_on.get("opened")))
 
 
 def _clock_pool(p: BreakPacket) -> tuple[tuple[str, str], ...]:
@@ -608,6 +672,81 @@ def _calendar_clause(event: dict[str, Any] | None, seed: int,
 def _weather_clause(current_weather: str) -> str:
     """The first clause of the listed fact ('78 degrees and sunny')."""
     return (current_weather or "").split(";")[0].strip()
+
+
+#: A full outlook's own sentence opener.
+OUTLOOK_FULL_LEAD = "Looking ahead, "
+#: Every this-many eligible breaks, a likely wet or cold outlook earns its
+#: grounded lifestyle line (weather_outlook.remark_for), room permitting.
+REMARK_EVERY = 3
+
+
+def _cap(text: str) -> str:
+    return text[:1].upper() + text[1:] if text else text
+
+
+def _weather_sentence_end(text: str, wx: str) -> int | None:
+    """Index of the full stop closing the sentence that carries `wx`."""
+    at = text.find(wx)
+    if at < 0:
+        return None
+    end = text.find(".", at + len(wx))
+    while end >= 0 and end + 1 < len(text) and not text[end + 1].isspace():
+        end = text.find(".", end + 1)      # a decimal or an initial, not an end
+    return end if end >= 0 else None
+
+
+def _attach_outlook(text: str, wx: str, p: BreakPacket, max_words: int,
+                    seed: int, recent: tuple[str, ...]
+                    ) -> tuple[str, str | None]:
+    """The chosen forecast opportunity placed with the weather reading it
+    belongs to: as a tail on the weather sentence ('..., but rain is on the
+    way tonight.'), as its own short sentence ('Rain moves in this
+    evening.'), or -- a full outlook -- as 'Looking ahead, ...'. Shed whole,
+    never cut, when the budget has no room; returns (text, tag|None)."""
+    outlook = (p.weather_outlook or "").strip()
+    if not outlook or not wx:
+        return text, None
+    end = _weather_sentence_end(text, wx)
+    if end is None:
+        return text, None
+    room = max_words - len(text.split())
+    last = " ".join(recent[:3]).lower()
+    options: list[tuple[str, str]] = []      # (tag, rendered text)
+    if p.weather_outlook_kind.startswith("full"):
+        sentence = f" {OUTLOOK_FULL_LEAD}{outlook}."
+        options.append(("wxo.full", text[:end + 1] + sentence + text[end + 1:]))
+    else:
+        variants = list(p.weather_outlook_variants) or [outlook]
+        start = seed % len(variants)
+        order = [variants[(start + k) % len(variants)] for k in range(len(variants))]
+        # a phrasing the last few breaks used goes to the back of the line
+        order.sort(key=lambda v: v.lower() in last)
+        for v in order:
+            if p.weather_outlook_tail and v == outlook:
+                options.append(("wxo.tail", text[:end] + ", "
+                                + p.weather_outlook_tail + text[end:]))
+            else:
+                options.append(("wxo.sentence", text[:end + 1] + " "
+                                + _cap(v) + "." + text[end + 1:]))
+        if p.weather_outlook_tail and not any(t == "wxo.tail" for t, _ in options):
+            options.append(("wxo.tail", text[:end] + ", "
+                            + p.weather_outlook_tail + text[end:]))
+    for tag, rendered in options:
+        added = len(rendered.split()) - len(text.split())
+        if added <= room:
+            remark = (p.weather_remark or "").strip()
+            if remark and _seed(p.ending_name, p.next_name, outlook, "remark") \
+                    % REMARK_EVERY == 0 and remark.lower() not in last:
+                r_end = _weather_sentence_end(rendered, wx)
+                if tag == "wxo.sentence" or tag == "wxo.full":
+                    r_end = rendered.find(".", r_end + 1) if r_end is not None else None
+                if r_end is not None and r_end >= 0 and \
+                        len(rendered.split()) + len(remark.split()) <= max_words:
+                    rendered = rendered[:r_end + 1] + " " + remark + rendered[r_end + 1:]
+                    tag += "+wxr"
+            return rendered, tag
+    return text, None
 
 
 def _pick(pool: tuple[tuple[str, str], ...], seed: int,
@@ -741,6 +880,333 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
     None when the packet has nothing truthful to say about the music."""
     if p.purpose == PURPOSE_STATION_REQUEST:
         return _ack(p)
+    if p.sign_on and p.sign_on.get("n"):
+        return _with_sign_on(p, station_name)
+    if p.seasonal_moment:
+        # the opener wraps the whole break, a request acknowledgment included
+        return _with_seasonal(p, write(replace(p, seasonal_moment=None), station_name),
+                              station_name)
+    if p.request_ack:
+        out = _with_request(p, station_name)
+        if out is not None:
+            return out
+        p = replace(p, request_ack=None)
+    return _write(p, station_name)
+
+
+#: Station Sign-On calendar: the entries named after the lead, and the
+#: count of the rest (station_sign_on.calendar_choice).
+SIGN_ON_CAL_MORE = (
+    ("so.cal.later", "Later, {entries}."),
+    ("so.cal.after_that", "After that, {entries}."),
+    ("so.cal.also", "Also today, {entries}."),
+)
+SIGN_ON_CAL_ALLDAY = (
+    ("so.cal.allday_also", "Also on your calendar today: {titles}."),
+    ("so.cal.allday_and", "And all day today, {titles}."),
+)
+SIGN_ON_CAL_REST = (
+    ("so.cal.plus", "Plus {n} more on your calendar today."),
+    ("so.cal.and_more", "And {n} more on the calendar today."),
+)
+_COUNT_WORDS = ("zero", "one", "two", "three", "four", "five", "six",
+                "seven", "eight", "nine", "ten")
+
+
+def _and_list(items: list[str]) -> str:
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _sign_on_calendar(p: BreakPacket, seed: int
+                      ) -> tuple[list[str], list[str], list[str]]:
+    """(sentences, template ids, facts used) for a welcome-back break's
+    calendar: the lead entry in the ordinary calendar clause, the entries
+    named after it grouped in one sentence (timed ones with their supplied
+    start, all-day ones by title), and the count of the rest. Only
+    supplied titles, times and leads; nothing about any entry is added."""
+    so = p.sign_on or {}
+    out: list[str] = []
+    tids: list[str] = []
+    used: list[str] = []
+    recent, recent_ids = p.recent_break_texts, p.recent_template_ids
+    lead = p.calendar_event if (p.calendar_event or {}).get("title") else None
+    if lead is None:
+        return out, tids, used
+    clause = _calendar_clause(lead, seed, recent, recent_ids,
+                              chattiness=p.chattiness)
+    if clause is None:
+        return out, tids, used
+    tids.append(clause[0])
+    out.append(clause[1])
+    used.append("calendar_event")
+    more = [e for e in so.get("calendar_more") or ()
+            if isinstance(e, dict) and str(e.get("title") or "").strip()]
+    timed = [f"{str(e['title']).strip()} at {str(e.get('start_time')).strip()}"
+             for e in more if not e.get("all_day")
+             and str(e.get("start_time") or "").strip()]
+    allday = [str(e["title"]).strip() for e in more
+              if e.get("all_day") or not str(e.get("start_time") or "").strip()]
+    if timed:
+        tid, text = _pick(SIGN_ON_CAL_MORE, seed, recent, recent_ids,
+                          entries=_and_list(timed))
+        tids.append(tid)
+        out.append(text)
+    if allday:
+        tid, text = _pick(SIGN_ON_CAL_ALLDAY, seed, recent, recent_ids,
+                          titles=_and_list(allday))
+        tids.append(tid)
+        out.append(text)
+    if more:
+        used.append("sign_on_calendar")
+    rest = int(so.get("calendar_rest") or 0)
+    if rest > 0:
+        n = _COUNT_WORDS[rest] if rest < len(_COUNT_WORDS) else str(rest)
+        tid, text = _pick(SIGN_ON_CAL_REST, seed, recent, recent_ids, n=n)
+        tids.append(tid)
+        out.append(text)
+    return out, tids, used
+
+
+#: Where one sentence ends and the next begins.
+_SENTENCE_GAP = re.compile(r"[.!?](?=\s+|$)")
+
+
+def _name_spans(text: str, names: tuple[str, ...]) -> list[int]:
+    """Where each of `names` occurs in `text` as written, whole words only
+    (an artist called "B" is not every letter b): the start offsets."""
+    out: list[int] = []
+    for name in names:
+        name = (name or "").strip()
+        if name:
+            out += [m.start() for m in re.finditer(
+                rf"(?<![\w]){re.escape(name)}(?![\w])", text)]
+    return out
+
+
+def _masked(text: str, p: BreakPacket) -> str:
+    """`text` with the songs' own names blanked, so a title such as "Mr.
+    Brightside" is not read as a sentence end."""
+    for name in sorted({x for x in (p.ending_artist, p.ending_title,
+                                    p.next_artist, p.next_title,
+                                    p.ending_name, p.next_name) if x},
+                       key=len, reverse=True):
+        text = text.replace(name, "x" * len(name))
+    return text
+
+
+def _split_intro(text: str, p: BreakPacket) -> tuple[str, str]:
+    """(before, intro): `text` cut at the start of the sentence that last
+    names the NEXT song, with whatever followed that sentence moved in
+    front of it -- so the introduction is the last thing said. ('', text)
+    when the next song is named in the first sentence; (text, '') when it
+    is not named at all."""
+    masked = _masked(text, p)
+    hits = _name_spans(text, (p.next_artist, p.next_title))
+    if not hits:
+        return text, ""
+    at = max(hits)
+    begin = 0
+    for m in _SENTENCE_GAP.finditer(masked, 0, at):
+        begin = m.end()
+    m = _SENTENCE_GAP.search(masked, at)
+    finish = m.end() if m else len(text)
+    before = text[:begin].strip()
+    intro = text[begin:finish].strip()
+    after = text[finish:].strip()
+    return " ".join(x for x in (before, after) if x), intro
+
+
+def _back_announce_first(text: str, p: BreakPacket) -> tuple[str, str]:
+    """(back-announcement, rest) when `text` opens with a sentence that
+    names only the song that ended -- no next song, no clock, no weather --
+    so the welcome can follow it; else ('', text)."""
+    m = _SENTENCE_GAP.search(_masked(text, p))
+    if m is None:
+        return "", text
+    first = text[:m.end()]
+    if not _name_spans(first, (p.ending_artist, p.ending_title)):
+        return "", text
+    if _name_spans(first, (p.next_artist, p.next_title, p.station_time,
+                           _weather_clause(p.current_weather))):
+        return "", text
+    return first.strip(), text[m.end():].strip()
+
+
+def _intro_last(frame_text: str, extras: list[str | None],
+                p: BreakPacket) -> str:
+    """`frame_text` with `extras` (a calendar clause, a clock, a station
+    ID, a weather reading) said BEFORE the sentence that introduces the
+    next song, so that introduction is the last thing said (Owner 12-05:
+    every break, not only a welcome back). With no next song in the frame
+    the extras follow it, as they always did. The split is made on the
+    frame's own words, before anything is added, so a calendar title can
+    never be mistaken for the song."""
+    rest, intro = _split_intro(frame_text, p)
+    return " ".join(x for x in (rest, *extras, intro) if x)
+
+
+def _with_sign_on(p: BreakPacket,
+                  station_name: str | None = None) -> dict[str, Any] | None:
+    """Station Sign-On: a welcome-back break in the order a host would say
+    it (Owner 12-04) -- the song that ended, the welcome (greeting, station,
+    day), the time, the weather and the forecast, the calendar, anything
+    else, and the next song's introduction LAST.
+
+    The ordinary break -- songs, clock, weather, forecast, in the ordinary
+    frames -- is written without the calendar inside the words the welcome
+    and the calendar leave. The welcome follows a sentence that only
+    back-announces the song that ended, else it opens the break; the
+    calendar (the lead entry, the ones named after it, the count of the
+    rest) goes right before the next song's introduction, and anything the
+    frame put after that introduction moves in front of it. The welcome
+    names the station, so the break does not name it again. None when there
+    is no break to open (no track facts)."""
+    so = p.sign_on or {}
+    line = str(so.get("line") or "").strip()
+    seed = _seed(str(so.get("opened_at") or ""), p.ending_name, p.next_name,
+                 "sign_on")
+    cal, cal_tids, cal_used = _sign_on_calendar(p, seed)
+    if not line and not cal:
+        return write(replace(p, sign_on=None), station_name)
+    cal_text = " ".join(cal)
+    left = (int(p.max_words or 60) - len(line.split())
+            - len(cal_text.split()))
+    body = write(replace(p, sign_on={"opened": bool(line)},
+                         calendar_event=None, max_words=max(1, left),
+                         # the welcome is the greeting: no second one
+                         daypart="" if line else p.daypart),
+                 station_name)
+    if not body:
+        return body
+    rest, intro = _split_intro(body["text"], p)
+    head, rest = (_back_announce_first(rest, p) if line and rest
+                  else ("", rest))
+    text = " ".join(x for x in (head, line, rest, cal_text, intro) if x)
+    _check_no_leak(text)
+    tid = "+".join(x for x in [body.get("template_id") or ""] + cal_tids
+                   + (["so.welcome"] if line else []) if x)
+    return {"text": text, "template_id": tid,
+            "facts_used": (["sign_on"] if line else [])
+            + list(body.get("facts_used") or []) + cal_used}
+
+
+def _with_seasonal(p: BreakPacket, out: dict[str, Any] | None,
+                   station_name: str | None = None) -> dict[str, Any] | None:
+    """Seasonal Awareness: the ordinary break, opened by one short line about
+    the calendar moment -- only when the whole still fits `max_words` (the
+    line is shed whole, never the break's obligations), and never the line
+    recent breaks aired with. The clock-change reminder on its evening may
+    first make room for itself (_reminder_room)."""
+    if not out:
+        return out
+    import seasonal_context
+    recent = [x for tid in p.recent_template_ids for x in str(tid).split("+")
+              if x.startswith("sz.")]
+    said = seasonal_context.floor_line(p.seasonal_moment, avoid=recent)
+    if said is None:
+        return out
+    tid, line = said
+    text = f"{line} {out['text']}"
+    if len(text.split()) > int(p.max_words or 60):
+        if not seasonal_context.required_reminder(p.seasonal_moment):
+            return out
+        roomier = _reminder_room(p, out, len(line.split()), station_name)
+        if roomier is None:
+            return out                    # no room: the plain break; it stays due
+        out, text = roomier, f"{line} {roomier['text']}"
+    _check_no_leak(text)
+    return {"text": text, "template_id": f"{out.get('template_id') or ''}+{tid}",
+            "facts_used": list(out.get("facts_used") or []) + ["seasonal"]}
+
+
+def _reminder_room(p: BreakPacket, out: dict[str, Any], line_words: int,
+                   station_name: str | None) -> dict[str, Any] | None:
+    """The same break written again inside the words the clock-change
+    reminder leaves (Lab T-1, Owner 12-01: the reminder outranks optional
+    colour), or None.
+
+    Only the ceiling changes; the word target stays the break's own, so the
+    frame choice still prefers a frame that names both songs in full and
+    reaches for the compact, artist-only frame only when nothing else fits.
+    What may yield: the frame's richness (a title, the station name, an
+    optional clock or album note) and a forecast that is merely OFFERED --
+    shed whole, never recorded as aired, so it is offered again. What may
+    not: the songs (by name), a due clock or weather reading, an OWED
+    forecast (forecast_changed), a calendar entry, a request
+    acknowledgment. If those leave no room, the plain break airs and the
+    reminder waits for the next break; no break exceeds its budget."""
+    left = int(p.max_words or 60) - line_words
+    if left <= 0:
+        return None
+    alt = write(replace(p, seasonal_moment=None, max_words=left,
+                        target_words=word_target(p)), station_name)
+    if not alt or len(alt["text"].split()) > left:
+        return None
+    owed = {"ending", "next", "calendar_event", "request_ack"}
+    if "station_time" in p.required_service:
+        owed.add("station_time")
+    if "weather" in p.required_service:
+        owed.add("current_weather")
+    if p.forecast_changed:
+        owed.add("weather_outlook")
+    kept = set(out.get("facts_used") or []) & owed
+    if not kept <= set(alt.get("facts_used") or []):
+        return None
+    return alt
+
+
+def _with_request(p: BreakPacket, station_name: str | None) -> dict[str, Any] | None:
+    """A break that names an accepted request as such (request_hosting): the
+    break written WITHOUT the request's song, plus the sentence that names
+    that song as the request's -- last when it introduces it ("...We got a
+    request for more Ada Venn, so here's Quarry Light."), first when the
+    song just ended ("That was Quarry Light, for the request for more Ada
+    Venn. ..."). Every service obligation is the ordinary writer's, in the
+    ordinary order. None when the song is not known by name (the plain
+    break is written instead, and the acknowledgment stays due)."""
+    import request_hosting as RH
+    rec = dict(p.request_ack or {})
+    back = rec.get("form") == RH.BACK
+    artist, title = ((p.ending_artist, p.ending_title) if back
+                     else (p.next_artist, p.next_title))
+    if not (artist or title):
+        return None
+    recent = [part for tid in p.recent_template_ids for part in str(tid).split("+")
+              if part.startswith("rq.")]
+    said = RH.clause(rec, avoid=list(rec.get("recent_templates") or []) + recent,
+                     song_title=title, song_artist=artist)
+    if said is None:
+        return None
+    tid, sentence = said
+    if back:
+        rest = replace(p, ending_artist="", ending_title="", ending_name="",
+                       request_ack=None)
+    else:
+        rest = replace(p, next_artist="", next_title="", next_name="", request_ack=None)
+    if not rest.has_track_facts:
+        # nothing on the other side to write the ordinary break around: the
+        # acknowledgment alone would drop an owed clock, weather or calendar
+        # entry, so the plain break is written and the request stays due
+        return None
+    base = _write(rest, station_name)
+    if base is None:
+        return None
+    text = f"{sentence} {base['text']}" if back else f"{base['text']} {sentence}"
+    if len(text.split()) > int(p.max_words or 60):
+        return None                       # over budget: the plain break; it stays due
+    base_tid = base.get("template_id") or ""
+    used = list(base.get("facts_used") or []) + ["ending" if back else "next",
+                                                 "request_ack"]
+    _check_no_leak(text)
+    return {"text": text, "template_id": f"{base_tid}+{tid}" if base_tid else tid,
+            "facts_used": used}
+
+
+def _write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | None:
+    """The ordinary break (write, without the seasonal opener or a request
+    acknowledgment)."""
     if station_name is None:
         try:
             import settings
@@ -795,9 +1261,14 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
                     words_left=max_words - len(text.split()),
                     chattiness=p.chattiness)
                 if c_clause:
-                    text = f"{text} {c_clause[1]}"
+                    text = _intro_last(text, [c_clause[1]], p)
                     used.append("calendar_event")
                     tid = f"{tid}+{c_clause[0]}"
+            text, wxo = _attach_outlook(text, wx, p, max_words, service_seed,
+                                        recent_texts)
+            if wxo:
+                used.append("weather_outlook")
+                tid = f"{tid}+{wxo}"
             _check_no_leak(text)
             return {"text": text, "template_id": tid, "facts_used": used}
 
@@ -819,7 +1290,7 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
                     words_left=max_words - len(text.split()),
                     chattiness=p.chattiness)
                 if c_clause:
-                    text = f"{text} {c_clause[1]}"
+                    text = _intro_last(text, [c_clause[1]], p)
                     used.append("calendar_event")
                     tid = f"{tid}+{c_clause[0]}"
             _check_no_leak(text)
@@ -843,9 +1314,14 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
                     words_left=max_words - len(text.split()),
                     chattiness=p.chattiness)
                 if c_clause:
-                    text = f"{text} {c_clause[1]}"
+                    text = _intro_last(text, [c_clause[1]], p)
                     used.append("calendar_event")
                     tid = f"{tid}+{c_clause[0]}"
+            text, wxo = _attach_outlook(text, wx, p, max_words, service_seed,
+                                        recent_texts)
+            if wxo:
+                used.append("weather_outlook")
+                tid = f"{tid}+{wxo}"
             _check_no_leak(text)
             return {"text": text, "template_id": tid, "facts_used": used}
 
@@ -868,7 +1344,7 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
                 words_left=max_words - len(text.split()),
                 avoid_ids=recent_parts)
             if guessing:
-                text = f"{text} {guessing[1]}"
+                text = _intro_last(text, [guessing[1]], p)
                 used = ["ending", "next", "calendar_event"]
                 if frame.contains_station:
                     used.append("station_id")
@@ -920,6 +1396,11 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
                 target_words=target, max_words=max_words, **values)
             tid = f"{frame.id}+{frame.wx_sub_id}"
             used = ["ending", "next", "current_weather"]
+            text, wxo = _attach_outlook(text, wx, p, max_words, seed,
+                                        recent_texts)
+            if wxo:
+                used.append("weather_outlook")
+                tid = f"{tid}+{wxo}"
             _check_no_leak(text)
             return {"text": text, "template_id": tid, "facts_used": used}
 
@@ -969,7 +1450,13 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
             optional.append((0, 0))
 
         def _render_quiet() -> str:
-            return " ".join(x for x in parts if x)
+            # the optional clock and station ID go before the next song's
+            # introduction; a greeting still opens the break
+            at = 1 if greeting_idx is not None else 0
+            if parts[at] is None:
+                return " ".join(x for x in parts if x)
+            body = _intro_last(parts[at], parts[at + 1:], p)
+            return " ".join(x for x in (*parts[:at], body) if x)
 
         text = _render_quiet()
         # Word budget priority shedding: optional colour (0), then ID (1), then clock (2)
@@ -1022,7 +1509,7 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
             return None
 
     tid, sentence = _pick(pool, seed, recent_texts, recent_ids, **values)
-    parts = [sentence]
+    parts: list[str] = []
 
     if clock_due:
         clock_id, c_clause = _pick(_clock_pool(p), service_seed, recent_texts, recent_ids,
@@ -1040,13 +1527,22 @@ def write(p: BreakPacket, station_name: str | None = None) -> dict[str, Any] | N
     if cal_due:
         c_clause = _calendar_clause(
             p.calendar_event, service_seed, recent_texts, recent_ids,
-            words_left=max_words - len(" ".join(x for x in parts if x).split()),
+            words_left=max_words - len(" ".join(
+                x for x in (sentence, *parts) if x).split()),
             chattiness=p.chattiness)
         if c_clause:
             parts.append(c_clause[1])
             used.append("calendar_event")
             tid = f"{tid}+{c_clause[0]}"
 
-    text = " ".join(x for x in parts if x)
+    # the clock, the weather and the calendar before the next song's
+    # introduction; with only the song that ended, after it as before
+    text = _intro_last(sentence, parts, p)
+    if weather_due:
+        text, wxo = _attach_outlook(text, wx, p, max_words, service_seed,
+                                    recent_texts)
+        if wxo:
+            used.append("weather_outlook")
+            tid = f"{tid}+{wxo}"
     _check_no_leak(text)
     return {"text": text, "template_id": tid, "facts_used": used}

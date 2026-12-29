@@ -43,6 +43,8 @@ import unicodedata
 from datetime import datetime
 from typing import Any
 
+import sentence_split
+
 logger = logging.getLogger("musicbrain")
 
 PACK_FORMAT = "parlorwave.music_nuggets.v1"
@@ -117,8 +119,7 @@ _VARIANT_RE = re.compile(
     r"excerpt|vocal idea|instrumental|version|edit|bonus|acoustic|session|"
     r"rehearsal|mono|reprise)\b", re.IGNORECASE)
 
-_SENTENCE_SPLIT_RE = re.compile(
-    r"(?:(?<=[.!?…])|(?<=[.!?…]['\"’”]))\s+")
+_SENTENCE_SPLIT_RE = sentence_split.SENTENCE_SPLIT_RE
 
 
 def _norm(text: str | None) -> str:

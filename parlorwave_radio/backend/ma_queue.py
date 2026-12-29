@@ -189,7 +189,12 @@ def _api(command: str, args: dict[str, Any] | None = None,
     """One MA server API call: POST {MA_URL}/api with the command in the
     body (the live-verified 2.9.11 contract). Small, synchronous, bounded.
     ``timeout`` overrides MA_TIMEOUT_S for a command MA answers only when it
-    is done (players/cmd/play_announcement returns after the restore)."""
+    is done (players/cmd/play_announcement returns after the restore).
+
+    Every call passes the player-identity door (player_identity): an id MA
+    now knows under another name goes out as that name, and MA's reads come
+    back under the ids ParlorWave stored. On MA 2.10 both are the identity."""
+    args = _identity_out(command, args)
     body = json.dumps({"command": command, "args": args or {}}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     token = _token()
@@ -203,9 +208,29 @@ def _api(command: str, args: dict[str, Any] | None = None,
         with urllib.request.urlopen(req, timeout=timeout or (
                 PLAY_TIMEOUT_S if command == "player_queues/play_index"
                 else MA_TIMEOUT_S)) as resp:
-            return json.load(resp)
+            result = json.load(resp)
     except Exception as exc:  # noqa: BLE001 - single boundary, single meaning
         raise MAQueueError(f"MA {command} failed: {exc}") from exc
+    return _identity_in(command, result)
+
+
+def _identity_out(command: str, args: dict[str, Any] | None
+                  ) -> dict[str, Any] | None:
+    """player_identity.outbound, failing open (the call goes as asked)."""
+    try:
+        import player_identity
+        return player_identity.outbound(command, args)
+    except Exception:  # noqa: BLE001 - identity never blocks a call
+        return args
+
+
+def _identity_in(command: str, result: Any) -> Any:
+    """player_identity.inbound, failing open (MA's answer as it came)."""
+    try:
+        import player_identity
+        return player_identity.inbound(command, result)
+    except Exception:  # noqa: BLE001 - identity never blocks a read
+        return result
 
 
 def probe(timeout: float | None = None) -> dict[str, Any]:
@@ -377,8 +402,12 @@ def foreign_media_ref(url: str) -> str:
     return url
 
 
-#: ParlorWave program audio handed to MA as a SOUND EFFECT (the prototype,
-#: playback.program_audio_as_sound_effect). A supported MA URI on 2.10:
+#: ParlorWave program audio handed to MA as a SOUND EFFECT
+#: (playback.program_audio_as_sound_effect, on by default since Owner D1).
+#: MA never crossfades one: its stream controller gives every non-TRACK
+#: item CrossfadeMode.DISABLED, so a queue with crossfade on cannot fade a
+#: break's words under the songs (Lab Audio Experience V1, 12-05). A
+#: supported MA URI on 2.10:
 #: helpers/uri parses `provider://media_type/item_id`, and the builtin
 #: provider resolves media_type sound_effect through parse_item(
 #: requested_media_type=SOUND_EFFECT). Why it matters, from MA's source:
@@ -391,7 +420,7 @@ def foreign_media_ref(url: str) -> str:
 SOUND_EFFECT_PREFIX = "builtin://sound_effect/"
 
 #: The same program audio named explicitly as a TRACK. The one reference a
-#: DYNAMIC queue (an Endless Mix, an Infinite Mix: MA's managed pool) takes
+#: DYNAMIC queue (an Endless Mix or a similar dynamic mix: MA's managed pool) takes
 #: literally: MA 2.10.0 through 2.11 dev insert a play-next item as-is only
 #: when it is a TRACK (queue_loader `plays_next_track`). Anything else added
 #: next to a dynamic queue becomes a new pool SOURCE, and the new source
@@ -418,7 +447,7 @@ def as_track_ref(ref: str) -> str:
 def program_media_ref(url: str, as_sound_effect: bool | None = None) -> str:
     """The media reference for one item ParlorWave inserts. Its OWN program
     audio (a break or bulletin URL, media_ref.programming_ref) becomes a
-    sound effect when the prototype setting is on AND the bytes behind the
+    sound effect when the setting is on (the default) AND the bytes behind the
     URL were levelled for it (program_loudness.url_levelled). Everything
     else is exactly foreign_media_ref, never a sound effect: a local
     library track a request inserts, any foreign URL that is not ours, and
@@ -501,6 +530,17 @@ def _item_brief(item: Any) -> dict[str, Any] | None:
         "artist_names": [str(a.get("name") or "") for a in artists],
         "artist_items": [library_item(a.get("uri"), "artist") for a in artists],
         "track_item": library_item(media.get("uri"), "track"),
+        # The song itself, as the media item names it: the queue `name` is a
+        # display string ("Artist - Title (Version)"). Song ratings and "this
+        # album" read these, and the uri's other provider identities
+        # (Lab 12-07 D1: a reader that knew only the raw item rated the
+        # display string with no artist).
+        "title": media.get("name"),
+        "version": media.get("version"),
+        "media_type": media.get("media_type"),
+        "aliases": [f"{m['provider_instance']}://track/{m['item_id']}"
+                    for m in media.get("provider_mappings") or []
+                    if isinstance(m, dict) and m.get("provider_instance") and m.get("item_id")],
     }
 
 
@@ -542,6 +582,10 @@ def queue_state(queue_id: str) -> dict[str, Any]:
                 "elapsed_time_last_updated": q.get("elapsed_time_last_updated"),
                 "current_item": _item_brief(q.get("current_item")),
                 "next_item": _item_brief(q.get("next_item")),
+                # MA's own end-of-queue flag (True only after the last item
+                # played to its end; None on an MA that does not report it).
+                # READ ONLY, like everything else here.
+                "ended": q.get("ended"),
                 # Dynamic-source flag (Pandora): corroborates the source
                 # mode. None on installs that do not report it.
                 "is_dynamic": q.get("is_dynamic"),
@@ -567,6 +611,15 @@ def queue_state(queue_id: str) -> dict[str, Any]:
                 # which never qualifies anything.
                 "flow_mode": (q.get("flow_mode")
                               if isinstance(q.get("flow_mode"), bool) else None),
+                # MA's crossfade for this queue, READ ONLY (2.10 PlayerQueue
+                # .crossfade_enabled: the queue's override, else the core
+                # default). A TRACK on such a queue is faded into the songs
+                # on either side; a sound effect never is. Diagnostics only
+                # (insert_next_many). None when the install does not report
+                # it.
+                "crossfade_enabled": (q.get("crossfade_enabled")
+                                      if isinstance(q.get("crossfade_enabled"), bool)
+                                      else None),
             }
     raise MAQueueError(f"queue not found: {queue_id}")
 
@@ -619,6 +672,13 @@ def player_flow_mode(player_id: str) -> bool | None:
     so an idle queue -- after an MA restart above all -- reads False on a
     player configured for Flow Mode. This is the setting itself.
 
+    MA 2.11 replaced the `flow_mode` switch with `playback_method`
+    (migrated: Flow on -> "continuous", the "Continuous stream" option).
+    That reads True for "continuous" and False for any other method. The
+    entry may be the player's own, or one of its protocols' (keyed
+    `<protocol_id>||protocol||playback_method`): the player's own wins;
+    otherwise the protocols' must agree, else the answer is unknown.
+
     Returns True/False, or None when the config does not report the entry.
     Raises MAQueueError when the config cannot be read at all."""
     if not player_id:
@@ -627,9 +687,38 @@ def player_flow_mode(player_id: str) -> bool | None:
     if not isinstance(conf, dict):
         raise MAQueueError(f"player config not found: {player_id}")
     values = conf.get("values")
-    entry = values.get("flow_mode") if isinstance(values, dict) else None
+    if not isinstance(values, dict):
+        return None
+    entry = values.get("flow_mode")
     value = entry.get("value") if isinstance(entry, dict) else None
-    return value if isinstance(value, bool) else None
+    if isinstance(value, bool):
+        return value
+    return _continuous_playback(values)
+
+
+#: MA 2.11's player setting that replaced flow_mode, and the value that means
+#: "the whole queue as one stream" (Flow Mode).
+PLAYBACK_METHOD_KEY = "playback_method"
+PLAYBACK_CONTINUOUS = "continuous"
+_PROTOCOL_KEY_SPLITTER = "||protocol||"
+
+
+def _continuous_playback(values: dict[str, Any]) -> bool | None:
+    """True/False from a 2.11 `playback_method` entry, None when there is
+    none or the player's protocols disagree. PURE."""
+    def method(entry: Any) -> str | None:
+        v = entry.get("value") if isinstance(entry, dict) else None
+        return v if isinstance(v, str) and v else None
+    own = method(values.get(PLAYBACK_METHOD_KEY))
+    if own is not None:
+        return own == PLAYBACK_CONTINUOUS
+    suffix = _PROTOCOL_KEY_SPLITTER + PLAYBACK_METHOD_KEY
+    found = {method(entry) for key, entry in values.items()
+             if isinstance(key, str) and key.endswith(suffix)}
+    found.discard(None)
+    if len(found) != 1:
+        return None
+    return found.pop() == PLAYBACK_CONTINUOUS
 
 
 def play_queue_item(queue_id: str, queue_item_id: str) -> None:
@@ -1128,18 +1217,46 @@ def replace_future(queue_id: str, uris: list[str]) -> None:
     })
 
 
-def insert_next(queue_id: str, url: str, title: str, artist: str) -> None:
+def insert_next(queue_id: str, url: str, title: str,
+                artist: str) -> dict[str, Any]:
     """Insert one finite audio URL as the NEXT item on the queue. Raises
     MAQueueError on any failure; the caller's contract is that a failed
-    enqueue simply means no break -- music continues untouched."""
+    enqueue simply means no break -- music continues untouched. Returns
+    insert_next_many's delivery report."""
     if not queue_id or not url:
         raise MAQueueError("queue_id and url required")
     # Live-verified 2.9.11 argument shape: media is a list of URIs.
     # Display identity (title/artist) comes from the MP3's ID3 tags.
-    insert_next_many(queue_id, [url])
+    return insert_next_many(queue_id, [url])
 
 
-def insert_next_many(queue_id: str, urls: list[str]) -> None:
+REFUSED_UNLEVELLED_ON_DYNAMIC = "program_audio_not_sound_effect_on_dynamic"
+
+
+def refuses_unlevelled_on_dynamic(st: dict[str, Any] | None,
+                                  urls: list[str]) -> bool:
+    """Would insert_next_many refuse these urls on this queue for the
+    sound-effect rule (REFUSED_UNLEVELLED_ON_DYNAMIC)? Asked from a queue
+    state already in hand, without calling MA.
+
+    The answer cannot change while the queue stays dynamic: a clip's
+    levelling is decided once, when it is made. News asks before it renders
+    an intro, so an unlevelled bulletin is not retried every pass for the
+    rest of its slot (23 intros rendered and thrown
+    away)."""
+    import media_ref
+    import settings
+    if not (isinstance(st, dict) and st.get("is_dynamic") is True):
+        return False
+    if settings.program_audio_track_on_dynamic():
+        return False
+    return any(media_ref.programming_ref(u)[0]
+               and not program_media_ref(u, as_sound_effect=True).startswith(
+                   SOUND_EFFECT_PREFIX)
+               for u in urls)
+
+
+def insert_next_many(queue_id: str, urls: list[str]) -> dict[str, Any]:
     """Insert several finite audio URLs as the NEXT items, IN ORDER, in ONE
     queue mutation.
 
@@ -1163,7 +1280,10 @@ def insert_next_many(queue_id: str, urls: list[str]) -> None:
     shuffled, so news_schedule inserts one item at a time on such a queue.
 
     Raises MAQueueError on any failure; a failed enqueue means no news and
-    untouched music, exactly like a failed break enqueue."""
+    untouched music, exactly like a failed break enqueue. An accepted one
+    returns the delivery report (_delivery_report): program audio that went
+    in as a TRACK on a queue with crossfade on is flagged
+    PROGRAM_TRACK_ON_CROSSFADE for the caller's diagnostics."""
     if not queue_id or not urls:
         raise MAQueueError("queue_id and urls required")
     import media_ref
@@ -1183,17 +1303,19 @@ def insert_next_many(queue_id: str, urls: list[str]) -> None:
     dynamic = st is not None and st.get("is_dynamic") is True
     # Foreign HTTP media is referenced per the connected MA version: bare on
     # 2.10.x, builtin://track/<url> on 2.11+;
-    # our own program audio as a sound effect when the prototype is on, and
+    # our own program audio as a sound effect when the setting is on, and
     # always on a dynamic queue past the door: a bare URL there is a track
     # (MA's builtin provider reads a tagged file as music) and is indexed.
-    media = [program_media_ref(u, as_sound_effect=True if dynamic else None)
-             for u in urls]
+    as_sfx = True if dynamic else (bool(program)
+                                   and settings.program_audio_as_sound_effect())
+    media = [program_media_ref(u, as_sound_effect=as_sfx) for u in urls]
     track_switch = dynamic and settings.program_audio_track_on_dynamic()
     if dynamic and not track_switch and any(
             media_ref.programming_ref(u)[0] and not m.startswith(SOUND_EFFECT_PREFIX)
             for u, m in zip(urls, media)):
         # An unlevelled clip comes back as a track (program_media_ref).
-        raise MAQueueError("program_audio_not_sound_effect_on_dynamic")
+        # refuses_unlevelled_on_dynamic asks the same question in advance.
+        raise MAQueueError(REFUSED_UNLEVELLED_ON_DYNAMIC)
     if any(m.startswith(SOUND_EFFECT_PREFIX) for m in media):
         # One read serves both questions a sound effect raises.
         st = st or queue_state(queue_id)
@@ -1228,6 +1350,45 @@ def insert_next_many(queue_id: str, urls: list[str]) -> None:
             import queue_compat
             queue_compat.learn(st, False)
         raise
+    return _delivery_report(queue_id, urls, media, st, as_sfx, track_switch)
+
+
+#: Why program audio went in as a TRACK (insert_next_many's report).
+TRACK_SETTING_OFF = "setting_off"
+TRACK_NOT_LEVELLED = "not_levelled"
+TRACK_DYNAMIC_QUEUE = "dynamic_queue_track"
+#: The diagnostic recorded when program audio goes in as a TRACK on a queue
+#: with crossfade on: MA may fade its first and last words under the songs.
+PROGRAM_TRACK_ON_CROSSFADE = "program_track_on_crossfade_queue"
+
+
+def _delivery_report(queue_id: str, urls: list[str], media: list[str],
+                     st: dict[str, Any] | None, as_sfx: bool,
+                     track_switch: bool) -> dict[str, Any]:
+    """What insert_next_many handed MA, for the caller's diagnostics: how
+    many items were ParlorWave's program audio, how many of them went in as
+    a TRACK and why (one reason: they share the queue and the setting), and
+    the queue's crossfade as read before the insert. No URL and no token:
+    it is recorded as it is. Diagnostics only; nothing decides on it."""
+    import media_ref
+    program = [m for u, m in zip(urls, media) if media_ref.programming_ref(u)[0]]
+    tracks = [m for m in program if not m.startswith(SOUND_EFFECT_PREFIX)]
+    reason = None
+    if tracks:
+        reason = (TRACK_DYNAMIC_QUEUE if track_switch
+                  else TRACK_SETTING_OFF if not as_sfx else TRACK_NOT_LEVELLED)
+    crossfade = (st or {}).get("crossfade_enabled") if program else None
+    flagged = bool(tracks) and crossfade is True
+    if flagged:
+        import logging
+        logging.getLogger("musicbrain").warning(
+            "%s: %d program item(s) went into queue %s as a TRACK (%s) with "
+            "crossfade on; Music Assistant may fade the first and last words "
+            "under the songs", PROGRAM_TRACK_ON_CROSSFADE, len(tracks),
+            queue_id, reason)
+    return {"program_items": len(program), "as_track": len(tracks),
+            "track_reason": reason, "crossfade_enabled": crossfade,
+            PROGRAM_TRACK_ON_CROSSFADE: flagged}
 
 
 def play_queue_index(queue_id: str, index: int) -> None:

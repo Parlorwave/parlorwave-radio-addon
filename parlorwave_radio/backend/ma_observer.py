@@ -602,6 +602,16 @@ class EventSynthesizer:
 
 # --- single-station target ownership ------------------------------------------
 
+def _listed_outputs(outputs):
+    """dj.outputs as MA's reads show the ids now (player_identity PI-1).
+    For comparisons only; fails open to the block as stored."""
+    try:
+        import player_identity
+        return player_identity.listed_outputs(outputs)
+    except Exception:  # noqa: BLE001
+        return outputs
+
+
 def resolve_target(active_sessions: Any, outputs: Any,
                    current_target: str | None = None
                    ) -> tuple[str | None, str]:
@@ -634,7 +644,7 @@ def resolve_target(active_sessions: Any, outputs: Any,
         if current_target in {s["queue_id"] for s in sessions}:
             return current_target, REASON_AMBIGUOUS
         return None, REASON_AMBIGUOUS
-    outputs = outputs or {}
+    outputs = _listed_outputs(outputs or {}) or {}
     selected = (outputs.get("default_request_output") or "").strip()
     enabled = [o for o in (outputs.get("enabled") or []) if o]
     if selected and selected in enabled:
@@ -867,6 +877,7 @@ class ObserverWorker:
                 "asking hygiene to look)", snap.get("queue_id"),
                 int(quiet_s or 0), _index(snap), self._live_index)
         self._observe_queue_end(snap)
+        self._offer_ended_cleanup(snap)
         cur_idx = _index(snap)
         if cur_idx is not None:
             if snap.get("state") == "playing":
@@ -902,6 +913,15 @@ class ObserverWorker:
             self.last_source = pandora_observer.observe(prev_snap, snap, events)
         except Exception:
             logger.warning("pandora observe failed (nothing done)",
+                           exc_info=True)
+        # Music knowledge discovery: remembers the snapshot and wakes its
+        # own worker when the queue moved. Constant time here; every MA
+        # read and write happens on the worker. Fenced identically.
+        try:
+            import music_discovery
+            music_discovery.observe(snap)
+        except Exception:
+            logger.warning("music discovery observe failed (nothing done)",
                            exc_info=True)
         # Queue hygiene: at most ONE request per cycle, only while this
         # worker is the playback authority, only at the two qualifying
@@ -953,6 +973,33 @@ class ObserverWorker:
                 self._request_hygiene(snap, False, 0, periodic=True)
         self.consecutive_errors = 0
         return events
+
+    def _offer_ended_cleanup(self, snap: dict[str, Any]) -> None:
+        """Offer this look at a queue Music Assistant ITSELF has marked ended
+        to the cleanup of what the station left in it. Decides nothing:
+        queue_end_cleanup decides when, the engine keeps every gate, and both
+        do nothing at all unless the ended cleanup is switched on. Only on
+        MA's own flag, seen on this look and confirmed by the tracker --
+        never on an ending inferred from an idle player. Fenced: never
+        costs observation."""
+        if not self.feeding or snap.get("ended") is not True:
+            return
+        try:
+            import queue_end
+            st = self._queue_end.state()
+            if not st.get("ended") or st.get("basis") != queue_end.BASIS_MA_ENDED:
+                return
+            import queue_end_cleanup
+            summary = queue_end_cleanup.offer(
+                self.queue_id, at=snap["at"], ended_since=st.get("since"))
+        except Exception as exc:  # noqa: BLE001 - never costs observation
+            self.hygiene_errors += 1
+            self.last_hygiene_error = str(exc)[:200]
+            logger.warning("ended-queue cleanup offer failed (observation "
+                           "unaffected)", exc_info=True)
+            return
+        if summary is not None:
+            self.hygiene_counts["ended_slice"] += 1
 
     def _observe_queue_end(self, snap: dict[str, Any]) -> None:
         """Feed the end-of-queue tracker and publish its answer. A restart
@@ -1482,6 +1529,13 @@ def start_from_env() -> str:
                           outputs_fn=_dj_outputs)
         _worker = ObserverWorker(queue_id, _env_poll_s(), **kwargs)
         _worker.start()
+    # Only the production observer arms music knowledge discovery: a worker
+    # a test builds directly never starts a discovery thread of its own.
+    try:
+        import music_discovery
+        music_discovery.arm()
+    except Exception:
+        logger.warning("music discovery not armed", exc_info=True)
     # What this line says reaches every add-on log on a fresh install, so
     # it says only what is true THERE: which station is followed, and no
     # instruction about other event sources an installation may not have.
@@ -1531,6 +1585,9 @@ def status() -> dict[str, Any]:
         "target_mode": TARGET_AUTO if w.auto else TARGET_FIXED,
         "resolved_queue_id": w.queue_id,
         "target_reason": w.target_reason,
+        # the music's source as last classified (P4: the panel can say
+        # "Pandora"); bounded, no uri or token
+        "source": w.last_source,
         "target_changed_at": w.target_changed_at,
         "target_change_count": w.target_change_count,
         "target_errors": w.target_errors,

@@ -66,6 +66,10 @@ PIPELINE, per request (one worker thread, strictly one at a time):
    AUTHORIZED for announcements, then station.announcements.default_voice_id,
    then the station's DJ voice. A voice that cannot speak falls to the next
    one, and every attempt is recorded. No language model is involved.
+   The clip is LEVELLED (program_loudness, -14 LUFS) before it is written,
+   because Music Assistant plays an announcement unlevelled (_level; a
+   failure airs it as rendered). Readiness warns when the speaker is set
+   above Music Assistant's announce-volume cap (volume_cap_problem).
 3. Optional fade (settings.station.announcements.now_fade, default on): the
    player volume is stepped down before the hold, and stepped back up once
    the queue plays again. The listener's volume is persisted in the
@@ -179,17 +183,49 @@ REFUSED_LATE = "deadline_passed"
 LATE = "not_started_in_time"
 
 #: R-1 (owner, 11-18 final Lab review): on a queue Music Assistant CONFIRMS is
-#: dynamic (is_dynamic True: an Endless Mix, an Infinite Mix, a provider
-#: station) a safe pause and resume has not been demonstrated. The setting
-#: playback.dynamic_queue_sound_effects is NOT evidence of it -- it is about
-#: inserting audio into such a queue, not about holding one -- so it is not
-#: read here. Announce Now does not hold such a queue: the request waits
-#: (waiting_reason, re-checked every DYNAMIC_RECHECK_S, nothing rendered) and,
-#: if the listener is still on the mix when REQUEST_TTL_S runs out, expires
-#: saying why. A queue that does not say (older MA, the field missing) keeps
-#: the old path, as queue_compat does. A Music Assistant release on which a
-#: hold of a dynamic queue has been VERIFIED would be named here; none is.
-DYNAMIC_PAUSE_RESUME_VERIFIED: tuple[str, ...] = ()
+#: dynamic (is_dynamic True: an Endless Mix, a similar dynamic mix, a provider
+#: station) Announce Now holds it only on a Music Assistant release where a
+#: pause -> announcement -> resume of a dynamic queue has been VERIFIED. The
+#: setting playback.dynamic_queue_sound_effects is NOT evidence of it -- it is
+#: about inserting audio into such a queue, not about holding one -- so it is
+#: not read here. On any other release (or when the server's version cannot be
+#: read) the request waits (waiting_reason, re-checked every
+#: DYNAMIC_RECHECK_S, nothing rendered) and, if the listener is still on the
+#: mix when REQUEST_TTL_S runs out, expires saying why. A queue that does not
+#: say (older MA, the field missing) keeps the old path, as queue_compat does.
+#: Verified (Lab 2026-12-06, `endless-mix-2-10-14-lab-20261206` §5, solo
+#: squeezelite players, Flow on; started and appended mixes; same current
+#: song, upcoming kept, playing after): 2.10.14 and 2.10.15 (identical queue,
+#: stream and player code), and the 2.11 line from 2.11.0rc3. An entry is an
+#: exact release, or "X+" for X and every later build of the same
+#: major.minor (later RCs and the final release; earlier pre-releases are
+#: not covered). Cast speaker groups are not part of that verification.
+DYNAMIC_PAUSE_RESUME_VERIFIED: tuple[str, ...] = ("2.10.14", "2.10.15", "2.11.0rc3+")
+
+
+def dynamic_hold_verified(version: Any = None) -> bool:
+    """True when the connected Music Assistant (or `version`, a
+    server_version string) is one on which holding a dynamic queue has been
+    verified (DYNAMIC_PAUSE_RESUME_VERIFIED). Unknown is False. Never raises."""
+    try:
+        import queue_compat
+        if version is None:
+            version = (queue_compat._identity() or {}).get("server_version")
+        v = queue_compat.parse_ma_version(version)
+        if v is None:
+            return False
+        for spec in DYNAMIC_PAUSE_RESUME_VERIFIED:
+            line = spec.endswith("+")
+            floor = queue_compat.parse_ma_version(spec.rstrip("+"))
+            if floor is None:
+                continue
+            if (v[:2] == floor[:2] and v >= floor) if line else v == floor:
+                return True
+    except Exception:  # noqa: BLE001 - unsure is the waiting path
+        return False
+    return False
+
+
 DYNAMIC_RECHECK_S = 5.0
 WAIT_DYNAMIC = "dynamic_queue_unverified"
 #: B1 (Lab Part A, Delta 4): R-1's one read before rendering was not enough --
@@ -208,6 +244,10 @@ WAIT_UNREADABLE = "queue_unreadable"
 #: program audio is ahead; one that then waited (a mix, an unreadable queue)
 #: is asked that again before it plays, so the wait cannot cost the ordering.
 SOURCE_REQUEST_LINE = "request_line"
+#: A calendar ANNOUNCE NOW the scheduler hands over (Alpha 7): the same rule
+#: as a typed line -- it never cuts into ParlorWave speech on the air.
+SOURCE_CALENDAR = "calendar"
+SPEECH_WAITING_SOURCES = (SOURCE_REQUEST_LINE, SOURCE_CALENDAR)
 
 #: LISTENER ACTIONS (Owner, 11-19, after the Lab's CONDITIONAL Delta 9 verdict:
 #: a listener's Pause and Stop overridden during an announcement are Alpha 5
@@ -379,7 +419,8 @@ def _fingerprint(words: str) -> str:
 
 def submit(text: Any, *, voice_id: str | None = None, request_id: str | None = None,
            source: str = "api", queue_id: str | None = None, priority: str = NORMAL,
-           expires_in: float | None = None) -> dict[str, Any]:
+           expires_in: float | None = None,
+           target_check: Callable[[str], str | None] | None = None) -> dict[str, Any]:
     """Accept one ANNOUNCE NOW request and wake the worker. Returns the
     record (with `replayed: True` for a repeated request_id, or
     `duplicate_of` for the same words already live), or -- the same words
@@ -394,7 +435,13 @@ def submit(text: Any, *, voice_id: str | None = None, request_id: str | None = N
 
     priority "urgent" waits ahead of every "normal" request and has one
     slot of its own beyond MAX_PENDING; it never cuts into an announcement
-    already being prepared or spoken."""
+    already being prepared or spoken.
+
+    target_check: for a target the caller did not name (a remembered
+    speaker), a check returning a refusal reason or None
+    (output_target.announcement_problem). It runs for a NEW request only,
+    after the replay and same-words answers, so a resend of an accepted
+    request still gets that request back."""
     words = clean_text(text)
     if priority not in (NORMAL, URGENT):
         raise Refused(INVALID_PRIORITY)
@@ -437,6 +484,10 @@ def submit(text: Any, *, voice_id: str | None = None, request_id: str | None = N
             return dict(rec)
         if not enabled():
             raise Refused(REFUSED_DISABLED)
+        if target_check is not None:
+            why = target_check(target)
+            if why:
+                raise Refused(why)
         ttl = REQUEST_TTL_S if expires_in is None else min(REQUEST_TTL_S, float(expires_in))
         if ttl <= 0:
             raise Refused(REFUSED_LATE)
@@ -729,10 +780,11 @@ def _dynamic_unverified(rec: dict[str, Any]) -> str | None:
 
 
 def _unsafe(q: dict[str, Any]) -> str | None:
-    """WAIT_DYNAMIC for a queue MA confirms is dynamic (no verified release
-    covers holding one); None for any other answer, including a queue that
-    does not say (older MA, the field missing: the old path, as queue_compat)."""
-    if q.get("is_dynamic") is True and not DYNAMIC_PAUSE_RESUME_VERIFIED:
+    """WAIT_DYNAMIC for a queue MA confirms is dynamic when no verified
+    release covers holding one (dynamic_hold_verified); None for any other
+    answer, including a queue that does not say (older MA, the field missing:
+    the old path, as queue_compat)."""
+    if q.get("is_dynamic") is True and not dynamic_hold_verified():
         return WAIT_DYNAMIC
     return None
 
@@ -755,6 +807,44 @@ def _park(rid: str, why: str, *, from_sending: bool = False) -> dict[str, Any]:
             rec["retry_at"] = _now() + DYNAMIC_RECHECK_S
             _save(st)
         return dict(rec)
+
+
+#: The send-gate waits that are ParlorWave speech on the air (the scheduler's
+#: announcements.SPEECH_WAITS; _program_playing answers break_ahead).
+SPEECH_WAITS = ("news_ahead", "break_ahead", "announcement_ahead")
+
+
+def speech_ended(queue_id: str | None) -> int:
+    """Alpha 7: music has just started on `queue_id` (dj_engine's music-start
+    hook, after it completed the speech that aired). A request parked behind
+    speech there is re-checked now, not at its retry_at (DYNAMIC_RECHECK_S
+    later); its send gate still decides, from MA's current item and the
+    rows. Only that: nothing else waits less. How many were woken; never
+    raises."""
+    try:
+        import paths
+        if not queue_id or not (Path(paths.BASE_DIR) / "announce_now" / "state.json").exists():
+            return 0
+        now = _now()
+        with _lock:
+            st = _load()
+            woken = [r for r in st["requests"].values()
+                     if r.get("queue_id") == queue_id and r["state"] in (REQUESTED, RENDERED)
+                     and r.get("waiting_reason") in SPEECH_WAITS
+                     and float(r.get("retry_at") or 0) > now]
+            for r in woken:
+                r["retry_at"] = now
+            if woken:
+                _save(st)
+        if woken:
+            _ensure_worker()
+            _wake.set()
+            logger.info("announce_now: music started on %s; %d request(s) parked behind speech go now",
+                        queue_id, len(woken))
+        return len(woken)
+    except Exception:  # noqa: BLE001 - its own re-check still comes
+        logger.warning("announce_now: speech-ended wake failed", exc_info=True)
+        return 0
 
 
 def _run() -> None:
@@ -808,7 +898,7 @@ def process(rid: str) -> dict[str, Any]:
         rec = dict(rec)
     if ready is None:
         try:
-            ready, voice, seconds = _render(rec)
+            ready, voice, seconds, loudness = _render(rec)
         except Exception as exc:  # noqa: BLE001 - nothing reached MA
             with _lock:
                 st = _load()
@@ -825,7 +915,8 @@ def process(rid: str) -> dict[str, Any]:
                 # calendar, the scheduler at the deadline): the cancel stands
                 # -- it used to be overwritten here, and the request sent
                 return dict(cur)
-            _mark(cur, RENDERED, voice=voice, audio_s=seconds, audio_token=ready.stem)
+            _mark(cur, RENDERED, voice=voice, audio_s=seconds, audio_token=ready.stem,
+                  **({"loudness": loudness} if loudness is not None else {}))
             _save(st)
             rec = dict(cur)
     with _lock:   # the last moment a cancel, the switch or the deadline can win
@@ -849,16 +940,29 @@ def process(rid: str) -> dict[str, Any]:
 
 # --- render -------------------------------------------------------------------
 
-def _render(rec: dict[str, Any]) -> tuple[Path, dict[str, Any], float | None]:
+def _render(rec: dict[str, Any]
+            ) -> tuple[Path, dict[str, Any], float | None, dict[str, Any] | None]:
+    """(audio path, voice, seconds, loudness record) for one request."""
     import speech
-    text = speech.normalize_for_tts(rec["text"], station_name=_station_name())
+    # the operator's own words: literal for the V1 pronunciation passes
+    text = speech.normalize_for_tts(rec["text"], station_name=_station_name(),
+                                    literal=True)
     if "render" in _deps:
         audio, voice = _deps["render"](text, rec)
     else:
         audio, voice = _speak(text, rec)
     import dj_engine
+    try:
+        # the same fixed lead-in, tail and edge fades as a break
+        # (speech_edges); untouched on any failure
+        import speech_edges
+        if not dj_engine._is_mp3(audio):     # never a second lossy encode
+            audio = speech_edges.shape(audio)[0]
+    except Exception:  # noqa: BLE001 - edge polish is never load-bearing
+        logger.debug("announce_now: speech edges failed", exc_info=True)
     mp3 = audio if dj_engine._is_mp3(audio) else dj_engine._wav_to_mp3(audio)
     token = secrets.token_hex(16)
+    mp3, loudness = _level(token, mp3)
     path = _dir() / f"{token}.mp3"
     path.write_bytes(mp3)
     seconds = None
@@ -867,7 +971,41 @@ def _render(rec: dict[str, Any]) -> tuple[Path, dict[str, Any], float | None]:
         seconds = audio_probe.duration(path)
     except Exception:  # noqa: BLE001 - unknown length: MA measures its own render
         logger.debug("announce_now: probe failed", exc_info=True)
-    return path, voice, (round(seconds, 2) if seconds else None)
+    return path, voice, (round(seconds, 2) if seconds else None), loudness
+
+
+#: ANNOUNCE NOW LEVELLING (Owner D2, 2026-12-06). Music Assistant does not
+#: level an announcement: its announcement stream only decodes and
+#: transcodes the clip, then plays it at the player's volume clamped to the
+#: player's announce-volume range (Lab Audio Experience V1, 12-05). So the
+#: clip is levelled here exactly as a break bound for the sound-effect path
+#: is (program_loudness.level: -14 LUFS, -1 dBTP, mono measured as dual
+#: mono), whatever voice engine spoke it, before MA is handed its URL.
+#: Unlike a break it does not depend on playback.program_audio_as_sound_
+#: effect: an announcement is never a queue item. `off` turns it off
+#: (rollback: the clip airs exactly as rendered, as before).
+LEVELLING_ENV = "ANNOUNCE_NOW_LEVELLING"
+
+
+def _level(token: str, mp3: bytes) -> tuple[bytes, dict[str, Any] | None]:
+    """(audio, loudness record). Levelled: the levelled frames and the
+    record program_loudness keeps for a break. Not levelled, for any reason
+    (ffmpeg missing or failing, a clip too short or unmeasurable, a result
+    off plan): the clip exactly as rendered and a record saying why -- the
+    announcement still airs, as before. Switched off: as rendered, no
+    record."""
+    if os.environ.get(LEVELLING_ENV, "").strip().lower() == "off":
+        return mp3, None
+    import program_loudness as PL
+    level = _deps.get("level") or PL.level
+    try:
+        frames, report = level(mp3)
+    except Exception as exc:  # noqa: BLE001 - the unlevelled clip still airs
+        return mp3, PL.log_outcome("announce_now", token, None, exc)
+    if not frames:
+        return mp3, PL.log_outcome("announce_now", token, None,
+                                   PL.LevelError(PL.R_TOOL_FAILED, "no audio"))
+    return frames, PL.log_outcome("announce_now", token, report)
 
 
 def _station_name() -> str | None:
@@ -1124,12 +1262,30 @@ def _before_hold(qid: str, hold: dict[str, Any], deadline: float | None, pid: st
     return LISTENER_PAUSED_BEFORE if kind == "paused" else LISTENER_STOPPED_BEFORE
 
 
+def _program_playing(rec: dict[str, Any], q: dict[str, Any]) -> str | None:
+    """OWNER 12-03: a typed announcement never cuts into ParlorWave audio that
+    Music Assistant is ACTUALLY playing (a DJ break, News, another
+    announcement), whatever the rows say yet; since Alpha 7 a calendar one
+    neither. Read from the queue the send gate already holds. Other
+    sources: None (unchanged)."""
+    if rec.get("source") not in SPEECH_WAITING_SOURCES or q.get("state") != "playing":
+        return None
+    item = q.get("current_item")
+    if not isinstance(item, dict):
+        return None
+    try:
+        import source_capabilities
+        return "break_ahead" if source_capabilities.is_program_item(item) else None
+    except Exception:  # noqa: BLE001 - unreadable is on air: wait, bounded by the deadline
+        return "break_ahead"
+
+
 def _ahead(rec: dict[str, Any], qid: str) -> str | None:
-    """A typed Request Line announcement plays only with nothing ahead of it
-    on its queue (announcements._program_ahead: News, or program audio
-    prepared, ready, queued or on air). E3 asked that before the hand-over;
-    asked again here, after any wait. Other sources: None."""
-    if rec.get("source") != SOURCE_REQUEST_LINE:
+    """A typed Request Line announcement (since Alpha 7 a calendar one too)
+    plays only with nothing ahead of it on the air on its queue
+    (announcements._program_ahead). Recheck after rendering or waiting,
+    before touching playback. Other sources: None."""
+    if rec.get("source") not in SPEECH_WAITING_SOURCES:
         return None
     try:
         if "program_ahead" in _deps:
@@ -1308,6 +1464,93 @@ def enabled() -> bool:
         return False
 
 
+#: THE ANNOUNCE-VOLUME CAP (Owner D2, 2026-12-06). Music Assistant clamps
+#: an announcement's volume to the player's "Maximum announcement volume"
+#: (config entry announce_volume_max, 75 by default in MA 2.10,
+#: controllers/players/announcements.py), even when ParlorWave passes the
+#: listener's own level. A listener above the cap hears Announce Now
+#: quieter than the music around it: at 100 the Lab measured it 15.5 LU
+#: below the music (Lab Audio Experience V1, 12-05). Readiness says so;
+#: ParlorWave never changes Music Assistant's settings itself.
+VOLUME_CAP_PROBLEM = "announce_volume_above_cap"
+#: MA's own default for announce_volume_max, used when the player's config
+#: does not report the entry: MA then clamps with this default too.
+MA_ANNOUNCE_VOLUME_MAX_DEFAULT = 75
+#: Bound on each read-only MA call the hint makes (it runs inside /health).
+HINT_TIMEOUT_S = 5.0
+
+
+def announce_volume_cap(player_id: str) -> tuple[int, str]:
+    """(cap, source) for one player, READ ONLY: its announce_volume_max from
+    Music Assistant's player config (`config/players/get`, the same read
+    ma_queue.player_flow_mode makes) -- the entry's value, else its
+    default_value -- with source "player_config"; MA's default
+    (MA_ANNOUNCE_VOLUME_MAX_DEFAULT) with source "ma_default" when the
+    config has no usable entry. Raises when the config cannot be read."""
+    conf = _api("config/players/get", {"player_id": player_id}, HINT_TIMEOUT_S)
+    values = conf.get("values") if isinstance(conf, dict) else None
+    entry = values.get("announce_volume_max") if isinstance(values, dict) else None
+    if isinstance(entry, dict):
+        for key in ("value", "default_value"):
+            v = entry.get(key)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 100:
+                return int(v), "player_config"
+    return MA_ANNOUNCE_VOLUME_MAX_DEFAULT, "ma_default"
+
+
+def _hint_speaker() -> str | None:
+    """The speaker an Announce Now would interrupt now: the active
+    station's queue (as the route picks it), else the queue the observer
+    follows (_active_queue)."""
+    if "active_queue" not in _deps:
+        try:
+            import station_live
+            qid = station_live.active_queue_id()
+            if qid:
+                return qid
+        except Exception:  # noqa: BLE001 - fall through to the observer
+            pass
+    return _active_queue()
+
+
+def volume_cap_problem() -> dict[str, Any] | None:
+    """The readiness WARNING `announce_volume_above_cap`, or None: Announce
+    Now is on, and the speaker it would interrupt is set above its
+    announce-volume cap. Two read-only MA calls (the player, its config);
+    no speaker, an unreadable volume or config, or any fault is no hint.
+    Never raises."""
+    try:
+        if not enabled():
+            return None
+        pid = _hint_speaker()
+        if not pid:
+            return None
+        vol = _player(pid).get("volume_level")
+        if not isinstance(vol, (int, float)) or isinstance(vol, bool):
+            return None
+        cap, source = announce_volume_cap(pid)
+        if vol <= cap:
+            return None
+        import config as _config
+        out = _config.problem(
+            VOLUME_CAP_PROBLEM, _config.SEVERITY_WARNING, "announcements",
+            f"Announcements may play quieter than your music: Music "
+            f"Assistant caps announcement volume at {cap}% on {pid}, and the "
+            f"speaker is set to {int(vol)}%"
+            + ("" if source == "player_config" else
+               " (Music Assistant's default cap; this speaker's own was not "
+               "reported)"),
+            "raise Maximum announcement volume for this speaker in Music "
+            "Assistant's player settings, or turn the speaker down; "
+            "ParlorWave Radio never changes Music Assistant's settings")
+        # the numbers the readiness copy says, beside the usual five keys
+        out.update(announce_volume_max=cap, volume=int(vol), cap_source=source)
+        return out
+    except Exception:  # noqa: BLE001 - a hint never breaks the report
+        logger.debug("announce_now: volume cap hint failed", exc_info=True)
+        return None
+
+
 def _fade_enabled() -> bool:
     try:
         import settings
@@ -1377,7 +1620,7 @@ def _deliver(rec: dict[str, Any], path: Path) -> dict[str, Any]:
         q = _queue(qid)
     except Exception:  # noqa: BLE001 - unknown is not safe: nothing touched
         return _park(rid, WAIT_UNREADABLE, from_sending=True)
-    why = _unsafe(q) or _ahead(rec, qid)
+    why = _unsafe(q) or _ahead(rec, qid) or _program_playing(rec, q)
     if why:
         return _park(rid, why, from_sending=True)
     hold: dict[str, Any] = {"enabled": was_playing and q.get("state") == "playing", "queue_id": qid,

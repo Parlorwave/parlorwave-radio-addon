@@ -97,6 +97,9 @@ MAX_STATION_NAME_LENGTH = 60
 SCHEMA_VERSION = 1
 
 SECTIONS = ("dj", "playback", "bulletins", "station", "services")
+#: bulletins.story_reuse_hours: the longest gap worth a setting (a feed's
+#: own freshness limit ends a story's life anyway).
+MAX_STORY_REUSE_HOURS = 48
 
 #: Fields that are CREDENTIALS. They are stored, never returned, never
 #: logged, and never exported. get_section redacts them on the way out and
@@ -105,6 +108,8 @@ SECTIONS = ("dj", "playback", "bulletins", "station", "services")
 SECRET_FIELDS = frozenset({
     ("services", "voice_engine", "api_key"),
     ("services", "writer", "api_key"),
+    # the fallback writer's own key (optional; see WRITER_OPTIONAL_SCHEMA)
+    ("services", "writer", "fallback", "api_key"),
 })
 
 BULLETIN_MODES = (news_bulletins.ORIGIN_PUBLISHER,
@@ -235,6 +240,12 @@ DEFAULTS: dict[str, Any] = {
         "talk_fact_rest_h": 4,
         "talk_album_evidence": "require",
         "talk_max_s": 55,
+        # Music Knowledge Discovery may ADD a streamed artist or album to
+        # the customer's Music Assistant library so MA can describe it
+        # (music_discovery). Opt-in (Owner 2026-12-21): off on a clean
+        # install and on every upgrade; reusing what the library already
+        # holds does not need it.
+        "talk_library_additions": False,
         "outputs": {
             # MA player_ids (players and/or groups). Empty = DJ nowhere.
             "enabled": [],
@@ -333,7 +344,7 @@ DEFAULTS: dict[str, Any] = {
             "break_length": "normal",
             "topics_per_break": 2,
         },
-        "content": {"weather": True, "news": True, "calendar": True},
+        "content": {"weather": True, "news": True, "calendar": True, "seasonal": True},
         "news": {"enabled": False, "sources": [], "window_minutes": [27, 37]},
         # What a break may SAY it remembers. Bounded independently of session
         # lifetime: a 24h session must never narrate 24h of counts. Narrative
@@ -381,18 +392,28 @@ DEFAULTS: dict[str, Any] = {
         # fresh install permits hygiene. An explicit false in a saved
         # document is the operator's choice and is never rewritten.
         "queue_hygiene": True,
-        # PROTOTYPE, off by default: hand ParlorWave's own DJ
+        # ON by default (Owner D1, 2026-12-06): hand ParlorWave's own DJ
         # breaks and bulletins to Music Assistant as SOUND EFFECTS instead of
         # tracks. MA 2.10 never records a sound effect as an Autoplay seed,
         # never analyses it into Sonic Similarity and never puts it in the
         # playlog, so program audio cannot steer or become a music
-        # recommendation. MA does not normalise a sound
-        # effect, so with this on the station levels each clip itself toward
-        # MA's -14 LUFS before it is servable, and only a levelled clip goes
-        # in as a sound effect (program_loudness). Off until testing has
-        # qualified Flow playback, grouping, loudness and the end of a queue
-        # with it (ma_queue.program_media_ref).
-        "program_audio_as_sound_effect": False,
+        # recommendation; and MA never crossfades a sound effect, so a
+        # queue with crossfade on no longer fades a break's first and last
+        # words under the songs (Lab Audio Experience V1, 12-05: TRACK hit
+        # in 3 of 5 breaks with crossfade on, sound effect clean in 15 of
+        # 15, normal and Flow playback). MA does not normalise a sound
+        # effect, so the station levels each clip itself toward MA's
+        # -14 LUFS before it is servable, and only a levelled clip goes in
+        # as a sound effect (program_loudness). The TRACK fallbacks stay:
+        # an unlevelled clip, a dynamic queue (program_audio_track_on_
+        # dynamic below), an MA without the media type
+        # (ma_queue.program_media_ref). Not yet qualified on a real Cast
+        # group. False restores the old track path
+        # byte for byte. A document saved by an earlier version stored the
+        # old default (false) whether or not anyone chose it; it is turned
+        # on ONCE (_migrate_program_audio_default), and a false saved after
+        # that is kept.
+        "program_audio_as_sound_effect": True,
         # Program audio on a DYNAMIC queue (an Endless Mix) as a TRACK,
         # because MA drops a sound effect sent there (ma_queue.TRACK_PREFIX).
         # Off by default: a track is analysed into MA's Sonic Similarity and
@@ -461,12 +482,15 @@ DEFAULTS: dict[str, Any] = {
         # request that is authorized takes precedence over it. It is a
         # PREFERENCE, not a grant: the voice must itself be scoped for
         # announcements (dj.voice_scopes) or the render refuses it.
-        # combine_with_dj: a plain
-        # ANNOUNCE rides the next ordinary DJ break -- the DJ's own voice,
-        # one queue item -- instead of airing as its own item. It waits for
-        # that break at most combine_wait_minutes past its start, then airs
-        # standalone exactly as before. ANNOUNCE EXACT is never combined.
-        # OFF by default: with it off every announcement path is unchanged.
+        # combine_with_dj: an
+        # announcement rides the next ordinary DJ break -- the DJ's own
+        # voice, one queue item -- instead of airing as its own item. It
+        # waits for that break at most combine_wait_minutes past its start
+        # (a typed line never past its own deadline), then airs standalone
+        # exactly as before. Exact words ride verbatim; ANNOUNCE NOW and an
+        # event's own voice request never ride. ON by default since Alpha 7;
+        # off, every announcement airs standalone. A document saved by an
+        # earlier version stores the old default (false) and keeps it.
         # now_enabled (ANNOUNCE NOW V1): POST /announcements/now, the HA
         # announce_now service and a calendar `ANNOUNCE NOW ...` event may
         # INTERRUPT the music (hold the queue, speak, resume). OFF by
@@ -482,7 +506,7 @@ DEFAULTS: dict[str, Any] = {
             "smart_rewriting": False,
             "late_air_minutes": 40,
             "default_voice_id": "",
-            "combine_with_dj": False,
+            "combine_with_dj": True,
             "combine_wait_minutes": 8,
             "now_enabled": False,
             "now_fade": True,
@@ -528,6 +552,12 @@ DEFAULTS: dict[str, Any] = {
         # never identity -- identity is the canonicalised feed URL. Empty
         # means "derive something honest from the feed host".
         "source_name": "",
+        # STORY REUSE (Owner 2026-12-07, three hours suggested): an aired
+        # story may air again this many hours after it last aired, while
+        # its feed still carries it fresh (the source's max age). New
+        # stories always go first. 0 = never again (only as an update with
+        # a new fact, the behaviour before this setting).
+        "story_reuse_hours": 3,
         # THE SOURCE LIST -- the Newsroom's real model since multi-source.
         # Each entry is {id, name, feed_url, enabled, target_minute} plus,
         # since RSS Newsroom M2, {kind, licence, feeds, profile,
@@ -617,6 +647,117 @@ WRITER_PROVIDERS = ("ollama",)
 #: is never accepted as a new choice (save) and never used to write a break
 #: (optional_services.effective_writer: provider_unsupported).
 LEGACY_WRITER_PROVIDERS = ("openai_compatible",)
+#: WRITER INFERENCE OPTIONS (Unified inference, Owner 2026-12-06). OPTIONAL
+#: keys of services.writer and of services.writer.fallback, deliberately NOT
+#: in DEFAULTS: a document that never names them is today's document, and
+#: every writer request is then exactly today's request (llm_adapter).
+#:   num_ctx     the context window EVERY writer-path call sends (the
+#:               free-text writer, the Smart planner, P2, story preparation
+#:               and the warm), so one resident model serves them all --
+#:               Ollama reloads a model whenever callers differ in it.
+#:   think       true/false sent top-level as Ollama's `think` (false stops
+#:               a reasoning model reasoning before it answers).
+#:   keep_alive  an Ollama duration ("10m", "-1m", "1h30m") or whole
+#:               seconds (-1 = keep loaded), sent on every call.
+#: `fallback` is a second Ollama writer ({base_url, model, provider?,
+#: api_key?, num_ctx?, think?, keep_alive?}) that ONE request is retried on
+#: when the primary fails at the transport level. null removes any of them.
+WRITER_NUM_CTX_MIN, WRITER_NUM_CTX_MAX = 2048, 32768
+WRITER_KEEP_ALIVE_MAX_S = 365 * 24 * 3600
+_KEEP_ALIVE_RE = re.compile(r"-?(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+|0")
+WRITER_INFERENCE_FIELDS = ("num_ctx", "think", "keep_alive")
+WRITER_FALLBACK_FIELDS = (("provider", "base_url", "model", "api_key")
+                          + WRITER_INFERENCE_FIELDS)
+#: The schema _reject_unknown admits beside DEFAULTS["services"]["writer"].
+WRITER_OPTIONAL_SCHEMA: dict[str, Any] = {
+    **{k: None for k in WRITER_INFERENCE_FIELDS},
+    "fallback": {k: None for k in WRITER_FALLBACK_FIELDS},
+}
+
+
+def writer_num_ctx_ok(value: Any) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and WRITER_NUM_CTX_MIN <= value <= WRITER_NUM_CTX_MAX)
+
+
+def writer_keep_alive_ok(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return -1 <= value <= WRITER_KEEP_ALIVE_MAX_S
+    return (isinstance(value, str) and len(value) <= 32
+            and _KEEP_ALIVE_RE.fullmatch(value) is not None)
+
+
+def writer_inference(node: Any) -> dict[str, Any]:
+    """The VALID inference options stated on a writer node (services.writer
+    or its fallback), for the runtime. A missing, null or damaged value is
+    simply not there -- an option the runtime cannot trust is the request
+    it always made, never a guess. validate() is what refuses a bad value
+    at Save."""
+    out: dict[str, Any] = {"num_ctx": None, "think": None, "keep_alive": None}
+    if not isinstance(node, dict):
+        return out
+    if writer_num_ctx_ok(node.get("num_ctx")):
+        out["num_ctx"] = node["num_ctx"]
+    if isinstance(node.get("think"), bool):
+        out["think"] = node["think"]
+    if writer_keep_alive_ok(node.get("keep_alive")):
+        out["keep_alive"] = node["keep_alive"]
+    return out
+
+
+def _validate_writer_inference(node: dict[str, Any], where: str) -> None:
+    if node.get("num_ctx") is not None:
+        _require(writer_num_ctx_ok(node["num_ctx"]),
+                 f"{where}.num_ctx must be an integer in "
+                 f"[{WRITER_NUM_CTX_MIN}, {WRITER_NUM_CTX_MAX}]")
+    if node.get("think") is not None:
+        _require(isinstance(node["think"], bool),
+                 f"{where}.think must be true or false (or null to not send it)")
+    if node.get("keep_alive") is not None:
+        _require(writer_keep_alive_ok(node["keep_alive"]),
+                 f"{where}.keep_alive must be an Ollama duration such as "
+                 f"\"10m\", \"-1m\" or \"1h30m\", or whole seconds from -1 to "
+                 f"{WRITER_KEEP_ALIVE_MAX_S}")
+
+
+def _validate_writer_fallback(wr: dict[str, Any]) -> None:
+    if "fallback" not in wr or wr["fallback"] is None:
+        return
+    fb = wr["fallback"]
+    where = "services.writer.fallback"
+    _require(isinstance(fb, dict), f"{where} must be an object, or null to remove it")
+    _require(fb.get("provider") in (None,) + WRITER_PROVIDERS,
+             f"{where}.provider must be one of " + ", ".join(WRITER_PROVIDERS))
+    _require_service_url(fb.get("base_url"), f"{where}.base_url")
+    _require(bool(fb["base_url"].strip()), f"{where} needs an address")
+    _require(isinstance(fb.get("model"), str) and bool(fb["model"].strip())
+             and len(fb["model"]) <= 120,
+             f"{where}.model must be a model name of at most 120 characters")
+    if fb.get("api_key") is not None:
+        _require(isinstance(fb["api_key"], str) and len(fb["api_key"]) <= 500,
+                 f"{where}.api_key must be a string of at most 500 characters")
+    _validate_writer_inference(fb, where)
+
+
+def _drop_unset_writer_options(doc: dict[str, Any]) -> None:
+    """A null optional writer key means ABSENT, and is stored as absent, so
+    the document a removal leaves behind is the document that never had
+    it."""
+    wr = (doc.get("services") or {}).get("writer")
+    if not isinstance(wr, dict):
+        return
+    for key in WRITER_OPTIONAL_SCHEMA:
+        if key in wr and wr[key] is None:
+            del wr[key]
+    fb = wr.get("fallback")
+    if isinstance(fb, dict):
+        for key in WRITER_FALLBACK_FIELDS:
+            if key in fb and fb[key] is None:
+                del fb[key]
+
+
 #: What a new choice of a legacy provider is told.
 WRITER_PROVIDER_REFUSED = (
     "services.writer.provider: this release writes breaks with Ollama only, "
@@ -677,6 +818,17 @@ VOICE_OWNED_PATHS: dict[tuple[str, ...], str] = {
 VOICE_OWNED_EXEMPT: frozenset[tuple[str, ...]] = frozenset({
     ("dj", "persona", "voice", "refs", "chatterbox_voice"),
 })
+
+
+def _allowed_schema(section: str) -> dict[str, Any]:
+    """The keys a patch to `section` may carry: DEFAULTS, plus the optional
+    writer keys that are deliberately absent from DEFAULTS
+    (WRITER_OPTIONAL_SCHEMA)."""
+    if section != "services":
+        return DEFAULTS[section]
+    allowed = deepcopy(DEFAULTS[section])
+    allowed["writer"].update(deepcopy(WRITER_OPTIONAL_SCHEMA))
+    return allowed
 
 
 def _reject_unknown(patch: Any, allowed: Any, path: tuple[str, ...]) -> None:
@@ -812,6 +964,8 @@ def validate(doc: dict[str, Any]) -> None:
         v = dj.get(key)
         _require(isinstance(v, int) and not isinstance(v, bool) and lo <= v <= hi,
                  f"dj.{key} must be a whole number from {lo} to {hi}")
+    _require(isinstance(dj.get("talk_library_additions"), bool),
+             "dj.talk_library_additions must be a boolean")
 
     out = dj.get("outputs")
     _require(isinstance(out, dict), "dj.outputs must be an object")
@@ -984,6 +1138,10 @@ def validate(doc: dict[str, Any]) -> None:
     _require(isinstance(con, dict), "dj.content must be an object")
     for key in ("weather", "news", "calendar"):
         _require(isinstance(con.get(key), bool), f"dj.content.{key} must be a boolean")
+    # Seasonal Awareness (Alpha 6): on by default; a settings file from
+    # before it has no key at all, which is "on"
+    _require(isinstance(con.get("seasonal", True), bool),
+             "dj.content.seasonal must be a boolean")
 
     news = dj.get("news")
     _require(isinstance(news, dict), "dj.news must be an object")
@@ -1134,6 +1292,8 @@ def validate(doc: dict[str, Any]) -> None:
              "services.writer needs an address before it can be switched on")
     _require(not wr["enabled"] or wr.get("model", "").strip(),
              "services.writer needs a model name before it can be switched on")
+    _validate_writer_inference(wr, "services.writer")
+    _validate_writer_fallback(wr)
 
     bl = doc.get("bulletins")
     _require(isinstance(bl, dict), "bulletins must be an object")
@@ -1146,6 +1306,11 @@ def validate(doc: dict[str, Any]) -> None:
              "bulletins.source_name must be a string of at most 60 characters")
     _require("\n" not in name and "\r" not in name,
              "bulletins.source_name must be a single line")
+    reuse = bl.get("story_reuse_hours", DEFAULTS["bulletins"]["story_reuse_hours"])
+    _require(isinstance(reuse, (int, float)) and not isinstance(reuse, bool)
+             and 0 <= reuse <= MAX_STORY_REUSE_HOURS,
+             "bulletins.story_reuse_hours must be a number of hours from 0 "
+             f"(never) to {MAX_STORY_REUSE_HOURS}")
     try:
         news_sources.validate_sources(bl.get("sources", []))
     except news_sources.SourceError as exc:
@@ -1297,6 +1462,7 @@ def _migrate(doc: dict[str, Any]) -> dict[str, Any]:
     appears with its default rather than erroring."""
     merged = _merge(DEFAULTS, doc or {})
     merged["version"] = SCHEMA_VERSION
+    _migrate_program_audio_default(doc or {}, merged)
     # Legacy persona ids (an older document's dry_jarvis) read as their
     # public id and are persisted canonical at the next write.
     per = (merged.get("dj") or {}).get("persona")
@@ -1304,6 +1470,56 @@ def _migrate(doc: dict[str, Any]) -> dict[str, Any]:
         per["profile"] = dj_persona.canonical_profile_id(per["profile"])
     _resolve_active_output(merged)
     return merged
+
+
+#: ONE-TIME DEFAULT MIGRATIONS already applied to this document, by name:
+#: a top-level object ({name: true}) beside the sections. Top level and not
+#: inside a section, so no settings route can send it (save_section nests
+#: every patch under its section) and no section a screen reads carries it;
+#: and an older build keeps it, because a stored document's unknown keys
+#: survive its merge (TestSchemaVersion), so a rollback and a later upgrade
+#: do not run a migration twice.
+MIGRATIONS_KEY = "migrations"
+#: Owner D1 (2026-12-06): playback.program_audio_as_sound_effect became ON.
+MIGRATION_PROGRAM_AUDIO_DEFAULT = "program_audio_as_sound_effect_default_on"
+
+
+def _migrate_program_audio_default(stored: dict[str, Any],
+                                   merged: dict[str, Any]) -> None:
+    """Turn ON, once, a stored playback.program_audio_as_sound_effect
+    `false` that was written as the OLD default.
+
+    WHAT THE DOCUMENT CAN TELL. save() persists the whole merged document,
+    defaults included, so every installation that saved ANY setting since
+    the key was added (2026-10) stores `false` -- and nothing records who
+    set a value. A person's false and the old default are the same bytes.
+    No screen ever offered this key (it was a prototype, reachable only
+    through the generic PUT /settings/playback or a hand edit), so a
+    stored false is taken for the old default, which is what nearly every
+    one of them is.
+
+    THE RULE. In a document with no record of this migration (MIGRATIONS_KEY
+    without MIGRATION_PROGRAM_AUDIO_DEFAULT), an exact stored `false` reads
+    as true; any other stored value is left exactly as it is (true stays
+    true; a damaged value stays damaged and reads as off, as before). The
+    record is written with the document at its next save, whatever the
+    value was, and from then on nothing is ever flipped: a false saved after
+    this build is a person's choice and is kept, across a rollback too.
+
+    RESIDUAL AMBIGUITY. A false someone deliberately set BEFORE this build
+    (through the API or by hand) is turned on once. Setting it false again
+    keeps it off for good. Applied in memory on every load until that save,
+    so every reader sees the same answer meanwhile."""
+    done = stored.get(MIGRATIONS_KEY)
+    done = dict(done) if isinstance(done, dict) else {}
+    if done.get(MIGRATION_PROGRAM_AUDIO_DEFAULT) is not True:
+        pb_stored = stored.get("playback")
+        pb = merged.get("playback")
+        if (isinstance(pb_stored, dict) and isinstance(pb, dict)
+                and pb_stored.get("program_audio_as_sound_effect") is False):
+            pb["program_audio_as_sound_effect"] = True
+        done[MIGRATION_PROGRAM_AUDIO_DEFAULT] = True
+    merged[MIGRATIONS_KEY] = done
 
 
 def _resolve_active_output(doc: dict[str, Any]) -> None:
@@ -1369,7 +1585,7 @@ def _default_malformed_speech(doc: dict[str, Any]) -> dict[str, Any]:
         dj["speech_enabled"] = DEFAULTS["dj"]["speech_enabled"]
     # the story switches: a damaged value reads as its default (preference
     # on, rollout gate OFF)
-    for key in ("stories_enabled", "stories_rollout", "atmosphere"):
+    for key in ("stories_enabled", "stories_rollout", "atmosphere", "talk_library_additions"):
         if isinstance(dj, dict) and not isinstance(dj.get(key), bool):
             dj[key] = DEFAULTS["dj"][key]
     if isinstance(dj, dict) and not _daily_limit_ok(dj.get("stories_daily_limit")):
@@ -1497,6 +1713,7 @@ def save(patch: dict[str, Any], path: Path | None = None) -> dict[str, Any]:
     if closed_before:
         _hold_announcements_closed(patch_copy, merged)
     _refuse_new_legacy_writer(load(path), merged)
+    _drop_unset_writer_options(merged)
     validate(merged)
     if touches_dial:
         try:
@@ -1564,7 +1781,7 @@ def save_section(section: str, patch: dict[str, Any],
         raise SettingsError("station.dial is saved through the Dial "
                             "Stations route, not the station settings")
     _keep_unchanged_secrets(section, patch, load(path))
-    _reject_unknown(patch, DEFAULTS[section], (section,))
+    _reject_unknown(patch, _allowed_schema(section), (section,))
     if generic:
         _refuse_voice_owned_change(section, patch, path)
     return redacted(save({section: patch}, path))[section]
@@ -1583,7 +1800,24 @@ def dj_allowed_for_queue(queue_id: str, path: Path | None = None) -> bool:
     if not queue_id:
         return False
     dj = load(path)["dj"]
-    return bool(dj.get("enabled")) and queue_id in (dj["outputs"]["enabled"] or [])
+    try:
+        import player_identity
+        outs = player_identity.listed_outputs(dj["outputs"])
+    except Exception:  # noqa: BLE001 - PI-1 mapping fails open
+        outs = dj["outputs"]
+    return bool(dj.get("enabled")) and queue_id in (outs.get("enabled") or [])
+
+
+def story_reuse_hours(path: Path | None = None) -> float:
+    """bulletins.story_reuse_hours, or the default when unreadable."""
+    try:
+        v = load(path)["bulletins"].get("story_reuse_hours")
+        if isinstance(v, (int, float)) and not isinstance(v, bool) \
+                and 0 <= v <= MAX_STORY_REUSE_HOURS:
+            return float(v)
+    except Exception:  # noqa: BLE001 - news never fails on a settings read
+        pass
+    return float(DEFAULTS["bulletins"]["story_reuse_hours"])
 
 
 def dj_stories_enabled(path: Path | None = None) -> bool:
@@ -1797,8 +2031,11 @@ def dynamic_queue_sound_effects(path: Path | None = None) -> str:
 
 def program_audio_as_sound_effect(path: Path | None = None) -> bool:
     """Is ParlorWave's program audio enqueued as a Music Assistant sound
-    effect (the prototype)? Settings failures read as False: the proven
-    track path."""
+    effect (ON by default since Owner D1)? Only an explicit true is on: a
+    damaged stored value reads as off, the track path. A missing or
+    unreadable document is the defaults, as for every setting (load), so
+    on. An exception reading settings reads as False: the track path,
+    which needs nothing from the station but the clip."""
     try:
         return load(path)["playback"].get("program_audio_as_sound_effect") is True
     except Exception:  # noqa: BLE001 - the safe answer is the old behaviour

@@ -873,7 +873,13 @@ def _run_job(cfg: dict[str, Any], slot: str, target_at: datetime, attempt: int,
         length = str(cfg.get("length") or "medium")
         if length not in news_editor.DURATIONS:
             length = "medium"
-        plan = news_editor.plan(res, views, target_at, length, station=station)
+        try:
+            import settings as _settings
+            reuse_h = _settings.story_reuse_hours()
+        except Exception:  # noqa: BLE001 - a settings read never stops News
+            reuse_h = 0.0
+        plan = news_editor.plan(res, views, target_at, length, station=station,
+                                reuse_after_h=reuse_h)
         plan["slot"] = slot
     if plan.get("kind") == "skip":
         return {"ok": False, "reason": plan.get("reason_code") or "nothing_new",
